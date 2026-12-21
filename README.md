@@ -37,10 +37,10 @@ auto-director/
     adapter.js       # 唯一宿主适配层：事件、独立 API（非酒馆主 API）、读卡/世界书、微标签、TauriTavern 兼容装饰
     ui.js            # 浮标 + 4 标签抽屉（路线图/导演对话/偏好学习/设置）
     index.js         # 入口、控制器、路线 DAG、路线重骰、tastePolicy 联动、低频学习、自动连播
-  tests/core.test.js       # 64 个纯 JS 核心不变量
-  tests/controller.test.js # 5 个控制器级 mock 集成测试
+  tests/core.test.js       # 65 个纯 JS 核心不变量
+  tests/controller.test.js # 9 个控制器级 mock 集成测试
   scripts/build.js         # 零依赖 ESM 单文件打包
-  dist/index.js            # 最终产物（683,994 bytes，gzip 164,927 bytes）
+  dist/index.js            # 最终产物（687,784 bytes，gzip 166,136 bytes）
 ```
 
 ## 极简 4 标签页
@@ -81,7 +81,7 @@ TauriTavern 2.5.0 的用户扩展目录：
 - **不会回退酒馆主 API**：`callLLM` 在后端永远走插件自己的 API；未填 Base URL 或 Model 时直接按配置错误静默降级，不调用 `generateRaw` / `generateQuietPrompt`。
 - Base URL 可填根域名、`/v1` 或完整 `/chat/completions`。该 API 由浏览器 `fetch` 直连，需要允许 CORS。
 - 连通性测试区分：**未配置独立 API** / **CORS 或网络失败**（没有拿到任何 HTTP 响应，含超时/429/5xx 降级）/ **Key、URL 或模型错误**（400/401/403/404/422）/ **模型拒答或空 JSON**（空响应、无法解析）。超时、CORS、坏 JSON 只静默降级，不弹窗、不阻塞主聊天；路线图页和设置页都会显示当前错误状态。
-- **打开旧聊天不会自动烧 token**：取消 hydrate 自动多批精读；路线图空状态提供显式按钮 `开始精读并生成路线图`，并显示精读/建档进度。用户发送新消息后的首轮自动建档仍保留。
+- **打开旧聊天不会自动烧 token**：取消 hydrate 自动多批精读；路线图空状态提供显式按钮 `开始精读并生成路线图`，并显示精读/建档进度。只有消息数 ≤2 的全新聊天才保留首轮自动建档；存量旧聊天即使继续发消息也只提示按钮，不自动调用 API。
 
 ## 宿主 API 适配（已探测版本）
 
@@ -89,12 +89,12 @@ TauriTavern 2.5.0 的用户扩展目录：
 
 | 能力 | 实际接口 | 版本敏感点 |
 | --- | --- | --- |
-| 生成前拦截 | manifest `generate_interceptor: "AutoDirectorGenerateInterceptor"`；宿主调用 `(coreChat, contextSize, abort, type)` | 旧版宿主缺少原生拦截能力时回退 `GENERATION_AFTER_COMMANDS` |
+| 生成前拦截 | manifest `generate_interceptor: "AutoDirectorGenerateInterceptor"`；宿主调用 `(coreChat, contextSize, abort, type)` | 仅走这一条原生路径，不再注册 `GENERATION_AFTER_COMMANDS`，避免重复准备；拦截器完全同步，只接受 normal/swipe/regenerate/continue，跳过 quiet/impersonate/first_message |
 | 临时提示词 | `setExtensionPrompt(key, value, IN_CHAT=1, depth=1, scan=false, SYSTEM=0)` | 生成结束、中断、切聊天清空；不写 `mes` |
 | 后台 LLM 通道 | **仅**前端 `fetch` 到用户填写的 OpenAI 兼容 API（`/chat/completions`）；带 `AbortController` 与超时 | 与酒馆主 API 完全解耦；未配置就静默停用，不回退主 API。不同转发服务的 CORS/参数兼容需自查 |
 | 前台自动连播 | `Generate('normal', { automatic_trigger: true })` | 签名与 `automatic_trigger` 行为版本相关，升级需回归 |
 | 事件 | `eventSource.on(event_types.*)`：`GENERATION_STARTED/STOPPED`、`MESSAGE_SENT/RECEIVED/EDITED/UPDATED/DELETED/SWIPED`、`CHAT_CHANGED/LOADED`、`CHARACTER_MESSAGE_RENDERED` | 事件名可能增减，缺失事件不硬依赖 |
-| 隐藏状态 | `message.extra`；`message.swipe_info[swipe_id].extra` | 读取时当前 swipe 副本优先于共享 `extra`；每楼保留当前 + 最近 4 个 swipe 副本，单楼仍受 4KB 上限约束 |
+| 隐藏状态 | `message.extra`；`message.swipe_info[swipe_id].extra` | 有 `swipe_info` 时必须读取当前 swipe 自己的副本；副本被淘汰时跳过该楼并向前一找，不回退共享 `extra`；每楼保留当前 + 最近 4 个 swipe 副本 |
 | 聊天冷存储 | `chat_metadata` + `getContext().saveChat()` | 按聊天隔离 |
 | 全局设置 | `extension_settings.autoDirector` + `saveSettings()` / `saveSettingsDebounced()` | 每次显式保存 |
 | 角色卡全字段 | `characters[characterId]`；`data.creator_notes / first_mes / alternate_greetings`、顶层 `creatorcomment / first_mes`、`tags` 等 | V2/V3 卡字段位置不同，做兼容回退 |
@@ -109,7 +109,7 @@ TauriTavern 2.5.0 的用户扩展目录：
 2. 自动连播依赖 `Generate('normal', { automatic_trigger: true })`，升级酒馆后先小号测试。
 3. 自动偏好学习受证据门槛限制，新偏好可能滞后 2~8 个实质轮次，不会单轮贴标签。
 4. 热快照目标 4KB；超长世界书/路线图/角色记忆会被压缩，冷存储不受此限。
-5. 路线图只由精读提取产生（角色卡 + 世界书 + 已有聊天记录 → spine 输出 route DAG）；未精读前为空。`arc.l1/l2` 作为旧版兼容字段保留读取/阶段文案，但不再作为路线图的未来来源；路线未来由 `roadmap`/`roadmapForecast` 驱动。`autoExtendRoadmap` 打开时，合体编剧/重算在 forecast<2、drift（判定/连平）或偏好复盘触发时回写未锁定 forecast；单站/整段重骰改走轻量 LLM 规划，不再只本地换标题。
+5. 路线图只由精读提取产生（角色卡 + 世界书 + 已有聊天记录 → spine 输出 route DAG）；未精读前为空。`arc.l1/l2` 作为旧版兼容字段保留读取/阶段文案，但不再作为路线图的未来来源；路线未来由 `roadmap`/`roadmapForecast` 驱动。`autoExtendRoadmap` 打开时，合体编剧/重算仅在 `forecast < 2`、`flatStreak >= 2`、判定 `fail`/`crit`、LLM 返回 `driftDetected: true` 或偏好复盘到期时回写未锁定 forecast；普通 `success` 不触发路线重写。单站/整段重骰改走轻量 LLM 规划，不再只本地换标题。
 6. 持久化：单卡 `cardTaste/cardProfile` 写角色卡扩展字段（防抖），群聊回退 `chat_metadata`；旧聊天打开只展示按钮，不自动调用多批 API；本轮仅在本地运行 Node 单元/mock 集成测试，未启动 TauriTavern、未推送 GitHub。
 
 ## 开发与验收
@@ -129,9 +129,9 @@ node --test --experimental-test-isolation=none tests/core.test.js
 
 当前验证：
 
-- **69 个测试全部通过**（64 个纯 JS 核心 + 5 个控制器级 mock）：路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、swipe 当前副本优先、四类 API 错误状态、卡级防抖唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
+- **74 个测试全部通过**（65 个纯 JS 核心 + 9 个控制器级 mock）：拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
 - 独立 API：设置 `api.useSecondary` 固定为 true（不回退主 API），UI 表单默认可见；`callLLM` 在未填 Base URL/Model 时直接按配置错误静默降级。
-- `dist/index.js` **683,994 bytes**，gzip **164,927 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，关闭性逻辑与新增测试支撑使净字节基本持平、gzip 略升。
+- `dist/index.js` **687,784 bytes**，gzip **166,136 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑与测试支撑使原始体积增加约 3.8KB。
 - CSS：非 `ad-` 类名 0，纯白颜色 0。
 - 用 Node ESM 宿主桩渲染了 4 标签页模板；本轮未操作 TauriTavern，真实宿主加载与点击需要用户在酒馆中确认。运行时无任何 npm 依赖。
 

@@ -212,8 +212,17 @@ export class AutoDirectorApp {
         this.ui.mount();
         this.bindEvents();
         this.registerInterceptor();
+        this.bindUnloadFlush();
         this.emit();
         return this;
+    }
+
+    bindUnloadFlush() {
+        try {
+            if (typeof window === 'undefined' || typeof window.addEventListener !== 'function' || this._unloadFlushHandler) return;
+            this._unloadFlushHandler = () => { try { this.flushCardPersist(); } catch { /* noop */ } };
+            window.addEventListener('beforeunload', this._unloadFlushHandler);
+        } catch { /* noop */ }
     }
 
     bindEvents() {
@@ -239,13 +248,9 @@ export class AutoDirectorApp {
         on('USER_MESSAGE_RENDERED', () => { try { adapter.decorateRollTags(); } catch { /* noop */ } });
         on('MORE_MESSAGES_LOADED', () => { try { adapter.decorateRollTags(); } catch { /* noop */ } });
         on('CHAT_CHANGED', () => { try { adapter.decorateRollTags(); } catch { /* noop */ } });
-        // Older hosts without the native interceptor path use the pre-generation event.
-        if (!adapter.capabilities.generateRaw) {
-            on('GENERATION_AFTER_COMMANDS', (type, _options, dryRun) => {
-                if (dryRun || !type || type === 'quiet') return;
-                this.onInterceptor(type);
-            });
-        }
+        // The manifest generate_interceptor is the one and only native path. Do
+        // not also subscribe to GENERATION_AFTER_COMMANDS: hosts that support the
+        // manifest hook would otherwise prepare the same turn twice.
     }
 
     onChatChanged() {
@@ -257,10 +262,27 @@ export class AutoDirectorApp {
     onGenerationStarted(type, _options, dryRun) {
         if (dryRun) return;
         if (!type) return;
-        if (type === 'quiet') return;
+        // Non-player generations must not roll dice, consume queues or move state.
+        if (type === 'quiet' || type === 'impersonate') return;
+        const chatId = adapter.getChatId();
+        const previous = this.pendingTurn;
+        // Hosts may call the interceptor before or after GENERATION_STARTED.
+        // Preserve a just-prepared turn instead of wiping the temp prompt/state.
+        const keepPrepared = !!previous
+            && previous.chatId === chatId
+            && previous.type === type
+            && previous.nonce === this.generationNonce
+            && (Date.now() - (previous.preparedAt || 0)) < 2000;
         this.generationNonce++;
         this.preparedNonce = -1;
-        this.pendingTurn = null;
+        if (keepPrepared) {
+            previous.nonce = this.generationNonce;
+            previous.preparedAt = Date.now();
+            this.pendingTurn = previous;
+            this.preparedNonce = this.generationNonce;
+        } else {
+            this.pendingTurn = null;
+        }
         this.cancelAutoTimer();
         this.cancelWishTimer();
         this.cancelAutoTasteTimer();
@@ -270,7 +292,7 @@ export class AutoDirectorApp {
         if (['swipe', 'regenerate'].includes(type)) {
             this.rollbackBehaviorFrom(adapter.getChat().length - 1);
         }
-        adapter.clearActorPrompt();
+        if (!keepPrepared) adapter.clearActorPrompt();
         this.alignLocks();
         this.emit();
     }
@@ -330,7 +352,9 @@ export class AutoDirectorApp {
 
     onInterceptor(type) {
         if (!type) return;
-        if (type === 'quiet' || type === 'impersonate' || type === 'first_message') return;
+        // Only real player-facing turns may roll dice and advance plugin state.
+        // quiet / impersonate / first_message and unknown internal types are skipped.
+        if (!['normal', 'swipe', 'regenerate', 'continue'].includes(type)) return;
         if (!this.settings.enabled) {
             adapter.clearActorPrompt();
             return;
@@ -604,6 +628,7 @@ export class AutoDirectorApp {
         const fitted = fitSnapshot(hotForTurn);
         this.pendingTurn = {
             nonce: this.generationNonce, chatId, type, hotForTurn: fitted, prompt, decision,
+            preparedAt: Date.now(),
             cueType: cue?.type || null, cueStop: cue?.stop === true, cueUsed: !!cue, consumedQueue,
             usedFallback, shortInput: shortInput || autoRound, autoRound, restActive: restEval.active, input, behavior,
         };
@@ -737,6 +762,7 @@ export class AutoDirectorApp {
             type,
             intimateContinuation: turn?.decision?.intimateContinuation === true,
             rolled: !!turn?.decision?.roll,
+            rollOutcome: turn?.decision?.roll?.outcome || null,
         };
         this.alignLocks();
         adapter.decorateRollTags();
@@ -748,7 +774,15 @@ export class AutoDirectorApp {
         let mode = null;
         let triggerReason = '';
         if (needsBootstrap(this.hot, this.cold)) {
-            mode = 'deep';
+            if (chat.length <= 2) {
+                mode = 'deep';
+            } else {
+                // Existing long chats must not burn multi-batch API calls just
+                // because a new message was sent. The explicit roadmap button is
+                // the only entry point for legacy chats.
+                this.setStatus('这是存量旧聊天：请到路线图页点“开始精读并生成路线图”', 'warn');
+                mode = null;
+            }
         } else {
             const trigger = shouldRunDirector({
                 hot: this.hot, cold: this.cold, settings: this.settings,
@@ -760,7 +794,7 @@ export class AutoDirectorApp {
             } else if (this.settings.autoExtendRoadmap && this.hot.roadmap?.nodes?.length) {
                 const profileDue = this.settings.autoLearnTaste !== false
                     && ((this.cold.turnsSinceProfile || 0) >= 8 || (this.cold.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
-                const drift = this.lastTurn?.rolled === true || (this.hot.pace?.flatStreak || 0) >= 2;
+                const drift = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || (this.hot.pace?.flatStreak || 0) >= 2;
                 if (this.roadmapUpdateDue({ profileReviewDue: profileDue, driftDetected: drift })) {
                     mode = 'combined';
                     triggerReason = 'roadmap-auto';
@@ -946,9 +980,10 @@ export class AutoDirectorApp {
 
     floorSnapshot(message) {
         const swipeId = Number.isInteger(message?.swipe_id) ? message.swipe_id : 0;
-        return message?.swipe_info?.[swipeId]?.extra?.autoDirector
-            || message?.extra?.autoDirector
-            || null;
+        if (Array.isArray(message?.swipe_info)) {
+            return message.swipe_info?.[swipeId]?.extra?.autoDirector || null;
+        }
+        return message?.extra?.autoDirector || null;
     }
 
     /** Explicit floor microtag feedback; ordinary swipes never call this. */
@@ -1878,7 +1913,7 @@ export class AutoDirectorApp {
     /* Combined daily director & replan                             */
     /* ------------------------------------------------------------ */
 
-    async runCombined({ reason = '', force = false } = {}) {
+    async runCombined({ reason = '', force = false, forceRoadmap = false } = {}) {
         if (!this.settings.enabled) return false;
         const ctx = this.prepareContext();
         if (!ctx.ok) return false;
@@ -1892,8 +1927,8 @@ export class AutoDirectorApp {
         const profileContext = this.getProfileContext();
         const profileReviewDue = this.settings.autoLearnTaste !== false
             && ((coldBase.turnsSinceProfile || 0) >= 8 || (coldBase.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
-        const driftDetected = this.lastTurn?.rolled === true || (hotBase.pace?.flatStreak || 0) >= 2;
-        const roadmapUpdateDue = this.roadmapUpdateDue({ profileReviewDue, driftDetected });
+        const driftDetected = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || (hotBase.pace?.flatStreak || 0) >= 2;
+        const roadmapUpdateDue = forceRoadmap || this.roadmapUpdateDue({ profileReviewDue, driftDetected });
         const recent = buildRecentDialogue(chat, { floors: 3, maxChars: 360 });
         const inputs = selectCombinedInputs({ hot: hotBase, cold: coldBase, settings, rng: Math.random, likes: taste.likes, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste) });
         const built = buildCombinedMessages({
@@ -1922,6 +1957,7 @@ export class AutoDirectorApp {
             this.scheduleAutoTurn({ delay: 900 });
             return false;
         }
+        const llmDrift = obj.driftDetected === true;
         if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
         const applied = applyDirectorResponse({
             hot: hotBase, cold: coldBase, settings, response: obj, rng: Math.random,
@@ -1994,6 +2030,16 @@ export class AutoDirectorApp {
         if (applied.flags.replanArc) {
             void this.runReplan({ reason: 'replanArc' }).catch((e) => logUnexpected('runReplan(replanArc)', e));
             return true;
+        }
+        if (llmDrift && this.settings.autoExtendRoadmap && !roadmapUpdateDue && this.hot.roadmap?.nodes?.length) {
+            // The LLM reported a real drift after the current call; run one
+            // explicit follow-up with the roadmap forecast request enabled.
+            setTimeout(() => {
+                if (!this.settings.enabled || !this.settings.autoExtendRoadmap) return;
+                if (!this.hot.roadmap?.nodes?.length) return;
+                if (this.dailyBusyKind || this.privateBusy || adapter.isGenerating()) return;
+                void this.runCombined({ reason: 'drift-llm', forceRoadmap: true }).catch((e) => logUnexpected('runCombined(drift-llm)', e));
+            }, 150);
         }
         this.scheduleAutoTurn({ delay: 900 });
         return true;
@@ -2222,8 +2268,9 @@ export class AutoDirectorApp {
         if (profileReviewDue || driftDetected) return true;
         const forecast = rm.nodes.filter((n) => n.status === 'forecast');
         if (forecast.length < 2) return true;
-        // A scripted rollback/re-roll or a long flat streak is a local drift proxy.
-        return (this.hot.pace?.flatStreak || 0) >= 2 || this.lastTurn?.rolled === true;
+        // Only a failed/critical roll, a long flat streak, or an explicit LLM
+        // drift signal may force a future rewrite; ordinary success does not.
+        return (this.hot.pace?.flatStreak || 0) >= 2 || ['fail', 'crit'].includes(this.lastTurn?.rollOutcome);
     }
 
     syncRoadmapHot(hot, { autoExtend = true } = {}) {

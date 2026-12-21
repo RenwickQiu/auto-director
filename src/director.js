@@ -225,9 +225,10 @@ const COMBINED_SYSTEM = `你是 AutoDirector 的冷血场务兼唯一合体编�
 - 当 prompt 标记 roadmapUpdateDue=true 时，输出 roadmapForecast：2~8 个新的 forecast 节点，替换未锁定的旧未来节点。必须保留已发生/进行中/锁定节点；用 fromNodeIds 数组表达多线汇合（可多亲）；order 拓扑递增；每条角色路线至少保留一个节点；无效/被拒绝站点标题不得复用；必须根据最近已发生事实、当前角色关系、wish 与最新偏好重推，不能只改标题换皮。
 - 新节点格式：{"id":"","order":1,"title":"","spoiler":"","status":"forecast","lineIds":["main","char:角色名"],"fromNodeIds":["当前节点id"],"origin":"director","locked":false,"stale":false,"branchSeed":"","triggerHint":""}。
 - 若 prompt 没有要求 roadmapUpdateDue，或没有路线图（尚未精读提取），roadmapForecast 必须为 null。
+- 同时必须输出布尔 driftDetected：仅当最近已发生事实明显偏离当前 roadmap（换幕、关系/事件失控、玩家拒绝当前未来）时为 true；普通成功或平稳推进必须为 false。它是下一轮路线重推的触发信号。
 
 输出 JSON（未提到的字段可保持空数组/null）：
-{"pace":{"tension":0,"heat":0,"cooldown":0},"l1Done":[],"l2":[{"id":"n1","text":"","done":false}],"cast":{"角色名":{"rel":"guarded","affDelta":0,"guardDelta":0,"gateMet":false,"flawHit":false,"gate":"","flaw":"","truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","stage":"plant","ttl":3,"note":"","resolved":false}],"queue":[{"type":"tease","cue":"","stop":false}],"choices":[{"label":"","text":"","tone":"soft","check":{"enabled":true,"domain":"social","target":"","label":"","dc":55,"stakes":""}}],"pendingCheck":null,"sceneTag":{"mode":"daily","loc":"","activity":"","register":"","intimate":false},"intimateTag":null,"offscreen":"","newEvents":[],"replanArc":false,"customFitUpdate":null,"profileReview":null,"roadmapForecast":null}`;
+{"pace":{"tension":0,"heat":0,"cooldown":0},"l1Done":[],"l2":[{"id":"n1","text":"","done":false}],"cast":{"角色名":{"rel":"guarded","affDelta":0,"guardDelta":0,"gateMet":false,"flawHit":false,"gate":"","flaw":"","truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","stage":"plant","ttl":3,"note":"","resolved":false}],"queue":[{"type":"tease","cue":"","stop":false}],"choices":[{"label":"","text":"","tone":"soft","check":{"enabled":true,"domain":"social","target":"","label":"","dc":55,"stakes":""}}],"pendingCheck":null,"sceneTag":{"mode":"daily","loc":"","activity":"","register":"","intimate":false},"intimateTag":null,"offscreen":"","newEvents":[],"replanArc":false,"customFitUpdate":null,"profileReview":null,"roadmapForecast":null,"driftDetected":false}`;
 
 const REPLAN_SYSTEM = `你是 AutoDirector 的重排大纲编剧。用户要求结合历史与记忆重新规划后续走向。
 硬规则：
@@ -237,10 +238,10 @@ const REPLAN_SYSTEM = `你是 AutoDirector 的重排大纲编剧。用户要求�
 - 避开用户已经表示讨厌的支线，体面地收束，不硬拗。
 - 保护作者本意：authorIntent 若未锁定可微调，但不得脱离原卡基调；storyBible 只读。
 - queue 2~3 拍，摄影机可见；choices 3~4 条（若 showChoicesBar）；checks 只写 DC，不写骰点。newEvents 仅当 prompt 给出缺口时给 4~6 张。
-- 路线图是唯一未来计划：重算/换幕时必须输出 roadmapForecast（若当前已有路线图），替换未锁定的 forecast，保留 past/current/locked；用 fromNodeIds 表达交汇，order 拓扑递增，每条角色线至少一个节点；禁止复用 rejectedDrafts 标题；根据最新已发生事实与偏好重推，不得只改标题换皮。
+- 路线图是唯一未来计划：重算/换幕时必须输出 roadmapForecast（若当前已有路线图），替换未锁定的 forecast，保留 past/current/locked；用 fromNodeIds 表达交汇，order 拓扑递增，每条角色线至少一个节点；禁止复用 rejectedDrafts 标题；根据最新已发生事实与偏好重推，不得只改标题换皮。若本轮事实明显偏离当前路线，同时输出 driftDetected=true，否则 false。
 - 若 prompt 给出画像/口味本或 arc.customFit：把抽象偏好本土化翻译进当前卡（势力/规则/道具/人物反差），不得违背 authorIntent 或强改题材底色，不照搬上一张卡专名；customFit 未锁定时输出 customFitUpdate（含 surpriseSlot）；locked=true 时不要输出或原样返回空。推荐同时给出 deckTilt（未来补牌偏好，可选）。
 ${JSON_ONLY}
-输出 JSON：{"authorIntent":{"premise":"","tone":"","hookSeeds":[]},"l0":"","endgame":"","secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFitUpdate":null,"deckTilt":null,"roadmapForecast":null,"cast":{"角色名":{"truth":"","gate":"","flaw":"","actorMask":"","vibe":"","voice":{"speech":"","coreDrive":"","taboo":"","contrast":""}}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"queue":[],"choices":[],"pendingCheck":null,"offscreen":"","newEvents":[]}`;
+输出 JSON：{"authorIntent":{"premise":"","tone":"","hookSeeds":[]},"l0":"","endgame":"","secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFitUpdate":null,"deckTilt":null,"roadmapForecast":null,"driftDetected":false,"cast":{"角色名":{"truth":"","gate":"","flaw":"","actorMask":"","vibe":"","voice":{"speech":"","coreDrive":"","taboo":"","contrast":""}}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"queue":[],"choices":[],"pendingCheck":null,"offscreen":"","newEvents":[]}`;
 
 const PRIVATE_SYSTEM = `你是 AutoDirector 的独立导演私聊助手，与正文演员完全隔离；这里可以谈剧透、底牌与红线，因为内容只保存在 directorChat。
 你唯一能做的是：用人话回复用户，并给出待用户确认的修改补丁。不要直接改正文，不写骰点，不写续写。
@@ -667,6 +668,7 @@ export function buildCombinedMessages({
     if (roadmapUpdateDue) {
         lines.push(`【路线图更新 roadmapUpdateDue=true】路线图是唯一未来计划。请输出 roadmapForecast：替换未锁定的 forecast 节点，保留 past/current/locked；用 fromNodeIds 表达交汇/多亲，order 拓扑递增，每条角色线至少一个节点；禁止复用 rejectedDrafts 标题；必须结合已发生事实、wish 与最新偏好重推，不能只换标题。已被否草稿：${JSON.stringify(cold.rejectedDrafts || [])}`);
     }
+    lines.push('【路线漂移判定】若本轮已发生事实明显偏离当前 roadmap（换幕/关系/事件失控/玩家拒绝当前未来），必须输出 driftDetected=true；否则 false。它只作为下一轮路线重推信号，不替代 roadmapForecast。');
     if (sb) {
         lines.push(`【故事圣经·相关世界核心规则摘要（只读）】\n${sb.coreRules.slice(0, 6).map((r) => `- ${r}`).join('\n') || '（无）'}\n【作者埋下的钩子】\n${sb.hooks.slice(0, 6).map((r) => `- ${r}`).join('\n') || '（无）'}`);
     }

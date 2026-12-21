@@ -342,9 +342,11 @@ export function writeSnapshotAt(floor, snapshot) {
 export function readRollFromMessage(message) {
     if (!message) return null;
     try {
-        // Current swipe snapshot wins; shared message.extra is only the fallback.
-        const snap = message.swipe_info?.[message.swipe_id ?? 0]?.extra?.[SNAPSHOT_KEY]
-            || message.extra?.[SNAPSHOT_KEY];
+        // Current swipe snapshot only when swipe_info exists. Do not fall back to
+        // shared message.extra after an early swipe snapshot was evicted.
+        const snap = Array.isArray(message.swipe_info)
+            ? message.swipe_info?.[message.swipe_id ?? 0]?.extra?.[SNAPSHOT_KEY]
+            : message.extra?.[SNAPSHOT_KEY];
         return snap?.lastRoll || null;
     } catch {
         return null;

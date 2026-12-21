@@ -1,7 +1,8 @@
-﻿const state = globalThis.__autoDirectorMock || (globalThis.__autoDirectorMock = defaultState());
+const state = globalThis.__autoDirectorMock || (globalThis.__autoDirectorMock = defaultState());
 function defaultState() {
     return {
         settings: {}, cold: {}, chat: [], chatId: 'mock-chat', cardStoreId: 0, cardTaste: null, cardProfile: null,
+        cardTastes: {}, cardProfiles: {},
         characters: { primary: {}, characters: [], coreCastCount: 1, playerName: '你' }, worldEntries: [],
         calls: [], actorPrompt: '', snapshots: [], llmHandler: null, testResult: { ok: true, message: 'ok' },
         generating: false, inputText: '', strategy: null, capabilities: { generateRaw: true, generateQuietPrompt: true },
@@ -32,8 +33,16 @@ export function readWorldEntries() { return Promise.resolve(JSON.parse(JSON.stri
 export function getCardStoreId() { return state.cardStoreId; }
 export function readCardTaste() { return state.cardTaste ? JSON.parse(JSON.stringify(state.cardTaste)) : null; }
 export function readCardProfile() { return state.cardProfile ? JSON.parse(JSON.stringify(state.cardProfile)) : null; }
-export function writeCardTasteFor(id, taste) { if (id === state.cardStoreId) state.cardTaste = JSON.parse(JSON.stringify(taste)); return 'card'; }
-export function writeCardProfileFor(id, profile) { if (id === state.cardStoreId) state.cardProfile = JSON.parse(JSON.stringify(profile)); return 'card'; }
+export function writeCardTasteFor(id, taste) {
+    state.cardTastes[id] = JSON.parse(JSON.stringify(taste));
+    if (id === state.cardStoreId) state.cardTaste = JSON.parse(JSON.stringify(taste));
+    return 'card';
+}
+export function writeCardProfileFor(id, profile) {
+    state.cardProfiles[id] = JSON.parse(JSON.stringify(profile));
+    if (id === state.cardStoreId) state.cardProfile = JSON.parse(JSON.stringify(profile));
+    return 'card';
+}
 export function writeSnapshotAt(floor, snapshot) {
     const index = Number(floor);
     if (!Number.isInteger(index) || index < 0 || index >= state.chat.length) return false;

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import { normalizeTaste, compileTastePolicy, reconcileBehaviorDigest, textSig } from '../src/taste.js';
+import { normalizeHotState } from '../src/schema.js';
 
 register('./mock-loader.mjs', import.meta.url);
 const { AutoDirectorApp } = await import('../src/index.js');
@@ -204,4 +205,156 @@ test('controller mock: roadmap reroll goes through the lightweight LLM plan, not
     assert.equal(node.title, '新未来');
     assert.equal(node.origin, 'reroll');
     assert.equal(app.cold.rejectedDrafts.some((d) => d.title === '午夜的试探'), true);
+});
+
+test('controller mock: interceptor is sync, type-filtered, idempotent and survives either host ordering', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' }, chat: baseChat(),
+    });
+    const app = new AutoDirectorApp();
+    app.start();
+    const nonce = app.generationNonce;
+    app.onInterceptor('quiet');
+    app.onInterceptor('impersonate');
+    app.onInterceptor('first_message');
+    app.onInterceptor('unknown-internal');
+    app.onGenerationStarted('impersonate');
+    assert.equal(app.pendingTurn, null);
+    assert.equal(app.generationNonce, nonce, 'non-player generations must not advance state/counters');
+
+    app.onInterceptor('normal');
+    assert.ok(app.pendingTurn);
+    const prepared = app.pendingTurn;
+    app.onInterceptor('normal');
+    assert.strictEqual(app.pendingTurn, prepared, 'duplicate interceptor call is a no-op');
+    app.onGenerationStarted('normal');
+    assert.strictEqual(app.pendingTurn, prepared, 'prepare before GENERATION_STARTED is preserved');
+    assert.equal(prepared.nonce, app.generationNonce);
+    app.onInterceptor('normal');
+    assert.strictEqual(app.pendingTurn, prepared, 'interceptor after generation start cannot prepare twice');
+
+    app.onGenerationStopped();
+    app.onGenerationStarted('normal');
+    assert.equal(app.pendingTurn, null);
+    app.onInterceptor('normal');
+    assert.ok(app.pendingTurn, 'host may call interceptor after GENERATION_STARTED');
+    assert.equal(mock.calls.length, 0);
+});
+
+test('controller mock: ordinary success roll does not force a future rewrite; fail/crit and LLM drift do', async () => {
+    const fake = {
+        settings: { autoExtendRoadmap: true },
+        hot: { roadmap: { nodes: [{ status: 'forecast', locked: false }, { status: 'forecast', locked: false }] }, pace: { flatStreak: 0 } },
+        lastTurn: { rollOutcome: 'success' },
+    };
+    assert.equal(AutoDirectorApp.prototype.roadmapUpdateDue.call(fake, { profileReviewDue: false, driftDetected: false }), false);
+    fake.lastTurn.rollOutcome = 'fail';
+    assert.equal(AutoDirectorApp.prototype.roadmapUpdateDue.call(fake, { profileReviewDue: false, driftDetected: false }), true);
+    fake.lastTurn.rollOutcome = 'crit';
+    assert.equal(AutoDirectorApp.prototype.roadmapUpdateDue.call(fake, { profileReviewDue: false, driftDetected: false }), true);
+    fake.lastTurn.rollOutcome = 'success';
+    fake.hot.pace.flatStreak = 2;
+    assert.equal(AutoDirectorApp.prototype.roadmapUpdateDue.call(fake, { profileReviewDue: false, driftDetected: false }), true);
+    fake.hot.pace.flatStreak = 0;
+    assert.equal(AutoDirectorApp.prototype.roadmapUpdateDue.call(fake, { profileReviewDue: true, driftDetected: false }), true);
+    fake.settings.autoExtendRoadmap = false;
+    assert.equal(AutoDirectorApp.prototype.roadmapUpdateDue.call(fake, { profileReviewDue: true, driftDetected: true }), false);
+
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        worldEntries: [{ uid: 'w1', world: '旧钟楼', key: ['钟楼'], content: '旧钟楼在午夜停摆。', comment: '', constant: false, disable: false, order: 1, position: 0 }],
+        chat: baseChat(),
+    });
+    mock.llmHandler = (req) => {
+        if (req.purpose === 'spine') return JSON.stringify(spineFixture());
+        if (req.purpose === 'events') return JSON.stringify({ newEvents: [] });
+        throw new Error('unexpected ' + req.purpose);
+    };
+    const app = new AutoDirectorApp();
+    app.start();
+    assert.equal(await app.runDeepRead({ reread: false }), true);
+    app.hot = normalizeHotState({
+        ...app.hot,
+        roadmap: {
+            ...app.hot.roadmap,
+            nodes: [...app.hot.roadmap.nodes, { id: 'f2', order: 50, title: '第二未来', spoiler: '另一个分支', status: 'forecast', lineIds: ['main'], fromNodeIds: ['st1'], origin: 'extract', locked: false, stale: false, branchSeed: '', triggerHint: '' }],
+        },
+    });
+    app.lastTurn = { rollOutcome: 'success' };
+    assert.equal(app.roadmapUpdateDue(), false, 'success with two forecasts stays put');
+
+    let combinedCount = 0;
+    mock.llmHandler = (req) => {
+        if (req.purpose === 'combined') {
+            combinedCount++;
+            return JSON.stringify(combinedCount === 1 ? { queue: [], choices: [], driftDetected: true } : combinedFixture({ driftDetected: false }));
+        }
+        if (req.purpose === 'events') return JSON.stringify({ newEvents: [] });
+        throw new Error('unexpected ' + req.purpose);
+    };
+    const before = app.hot.roadmap.nodes.map((n) => n.title).sort();
+    assert.equal(await app.runCombined({ reason: 'success-drift-test' }), true);
+    const first = mock.calls.filter((c) => c.purpose === 'combined')[0];
+    assert.equal(/roadmapUpdateDue=true/.test(first.prompt), false, 'ordinary success asks for no rewrite');
+    assert.deepEqual(app.hot.roadmap.nodes.map((n) => n.title).sort(), before);
+    await sleep(350);
+    const calls = mock.calls.filter((c) => c.purpose === 'combined');
+    assert.ok(calls.length >= 2, 'LLM driftDetected schedules one follow-up roadmap update');
+    assert.ok(calls.some((c) => /roadmapUpdateDue=true/.test(c.prompt)));
+    assert.ok(app.hot.roadmap.nodes.some((n) => n.title === '钥匙的下落'));
+});
+
+test('controller mock: legacy chat (>2 messages) does not auto deep-read after a new message', async () => {
+    const chat = [...baseChat(),
+        { is_user: true, is_system: false, mes: '旧聊天的第二问。', send_date: '3', extra: {}, swipe_id: 0, swipe_info: [{}] },
+        { is_user: false, is_system: false, mes: '旧聊天的第二答。', send_date: '4', extra: {}, swipe_id: 0, swipe_info: [{}] },
+    ];
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' }, chat,
+    });
+    mock.llmHandler = () => { throw new Error('legacy chat must not call deep-read'); };
+    const app = new AutoDirectorApp();
+    app.start();
+    app.prepareTurn('normal');
+    mock.chat.push({ is_user: false, is_system: false, mes: '新回复', send_date: '5', extra: {}, swipe_id: 0, swipe_info: [{}] });
+    await app.finalizeMessage(mock.chat.length - 1, 'normal');
+    assert.equal(mock.calls.length, 0);
+    assert.match(app.status.text, /存量旧聊天/);
+});
+
+test('controller mock: cardTaste debounce captures the old character and flushes on chat switch/unload', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(), cardStoreId: 0,
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' }, chat: baseChat(),
+    });
+    const app = new AutoDirectorApp();
+    app.start();
+    app.setCardTaste(normalizeTaste({ tropes: [{ tag: '人物0偏好', perspective: 'protagonist_active', polarity: 'prefer' }] }), { emit: false });
+    assert.equal(mock.cardTastes[0], undefined, 'debounced write has not fired yet');
+    mock.cardStoreId = 1;
+    mock.cardTaste = normalizeTaste({ tropes: [{ tag: '人物1偏好', perspective: 'protagonist_active', polarity: 'prefer' }] });
+    app.hydrateFromChat({ silent: true });
+    assert.equal(mock.cardTastes[0].tropes[0].tag, '人物0偏好', 'pending write keeps captured characterId and copy');
+    assert.equal(app.cardTaste.tropes[0].tag, '人物1偏好', 'new card reads its own store');
+
+    const handlers = {};
+    const oldWindow = globalThis.window;
+    globalThis.window = { addEventListener: (name, fn) => { handlers[name] = fn; } };
+    try {
+        const mock2 = __resetMock({
+            settings: fixtureSettings(), cardStoreId: 0,
+            characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' }, chat: baseChat(),
+        });
+        const app2 = new AutoDirectorApp();
+        app2.start();
+        assert.equal(typeof handlers.beforeunload, 'function');
+        app2.setCardTaste(normalizeTaste({ tropes: [{ tag: '卸载前写入', perspective: 'protagonist_active', polarity: 'prefer' }] }), { emit: false });
+        handlers.beforeunload();
+        assert.equal(mock2.cardTastes[0].tropes[0].tag, '卸载前写入');
+    } finally {
+        globalThis.window = oldWindow;
+    }
 });

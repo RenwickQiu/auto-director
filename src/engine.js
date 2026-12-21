@@ -80,16 +80,17 @@ export function pickActor(hotRaw, cueText = '') {
 
 export function readMessageSnapshot(message) {
     if (!message || typeof message !== 'object') return null;
-    const candidates = [];
     const swipeId = Number.isInteger(message.swipe_id) ? message.swipe_id : 0;
-    // Current swipe wins over the shared message.extra copy; otherwise swiping
-    // back can replay the previous swipe's lock/turn state.
-    const fromSwipe = message.swipe_info?.[swipeId]?.extra?.autoDirector;
-    if (isPlainObject(fromSwipe)) candidates.push(fromSwipe);
-    if (isPlainObject(message.extra?.autoDirector)) candidates.push(message.extra.autoDirector);
-    for (const raw of candidates) {
-        if (isPlainObject(raw) && (raw.v || raw.arc || raw.roadmap)) return normalizeHotState(raw);
+    // A message with swipe data must resolve from the current swipe's own copy.
+    // If that copy was evicted, do NOT fall back to shared extra (it may belong
+    // to another swipe); return null so callers skip this floor.
+    if (Array.isArray(message.swipe_info)) {
+        const fromSwipe = message.swipe_info[swipeId]?.extra?.autoDirector;
+        if (isPlainObject(fromSwipe) && (fromSwipe.v || fromSwipe.arc || fromSwipe.roadmap)) return normalizeHotState(fromSwipe);
+        return null;
     }
+    const fromExtra = message.extra?.autoDirector;
+    if (isPlainObject(fromExtra) && (fromExtra.v || fromExtra.arc || fromExtra.roadmap)) return normalizeHotState(fromExtra);
     return null;
 }
 
@@ -143,7 +144,7 @@ function escapeRegex(s) {
  * Hidden director data plus banned terms. `hard` entries may be as short as one
  * character (redlines / banned words); `hidden` entries are at least 2 chars.
  */
-export function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], extraHidden = [], extraHard = [], includeVoice = false } = {}) {
+export function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], extraHidden = [], extraHard = [] } = {}) {
     const hot = normalizeHotState(hotRaw);
     const settings = normalizeSettings(settingsRaw || {});
     const hidden = new Set();
@@ -153,11 +154,6 @@ export function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], e
     for (const cast of Object.values(hot.cast)) {
         for (const value of [cast.truth, cast.gate, cast.flaw]) {
             if (Array.from(String(value ?? '')).length >= 2) hidden.add(String(value));
-        }
-        if (includeVoice && cast.voice) {
-            for (const value of Object.values(cast.voice)) {
-                if (Array.from(String(value ?? '')).length >= 2) hidden.add(String(value));
-            }
         }
     }
     for (const cue of futureQueue || []) {
@@ -204,9 +200,9 @@ function scrubWithTerms(text, { hidden = [], hard = [] } = {}) {
     return out.replace(/…{2,}/g, '…').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-export function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [], includeVoice = true } = {}) {
+export function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [] } = {}) {
     if (!text) return '';
-    const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden, includeVoice });
+    const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden });
     return scrubWithTerms(text, terms).trim();
 }
 

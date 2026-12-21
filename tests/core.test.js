@@ -1867,7 +1867,12 @@ test('v8 preference editing supports tag/note edits and rejects duplicates; acto
     const voiceLine = hot.cast['林晚'].voice.speech;
     const actorPrompt = buildActorPrompt({ hot, cue: voiceLine, actorName: '林晚' });
     assert.ok(actorPrompt.includes(voiceLine), 'voice remains an intentional actor anchor');
-    assert.equal(sanitizeActorCue(voiceLine, { hot }).includes(voiceLine), false, 'sanitizeActorCue covers voice leakage');
+    assert.equal(sanitizeActorCue(voiceLine, { hot }).includes(voiceLine), true, 'normal voice anchor is not deleted');
+    const voiceWithSecret = '短句直给，幕后黑手是公爵';
+    const hotWithSecretVoice = makeHot({ castOverride: { 林晚: cast({ voice: { speech: voiceWithSecret, coreDrive: '护住底盘', taboo: '不认输', contrast: '嘴硬手软' } }) } });
+    const scrubbedVoice = sanitizeActorCue(voiceWithSecret, { hot: hotWithSecretVoice });
+    assert.equal(scrubbedVoice.includes('幕后黑手是公爵'), false);
+    assert.equal(scrubbedVoice.includes('短句直给'), true);
 });
 
 test('v8 bagu scan yields to explicit style preference instead of overriding it', () => {
@@ -1912,4 +1917,29 @@ test('lightweight roadmap reroll prompt carries branchSeed/rejected drafts, and 
     const future = parseRoadmapRerollResponse('{"seeds":[{"title":"A","spoiler":"a"},{"title":"B","spoiler":"b"}]}', 'future');
     assert.equal(future.seeds.length, 2);
     assert.equal(parseRoadmapRerollResponse('{"title":"","spoiler":""}', 'node'), null);
+});
+
+test('swipe eviction: missing current-swipe snapshot skips the floor and never falls back to shared extra', () => {
+    const snap = (label) => ({
+        v: 8,
+        arc: { authorIntent: { premise: '', tone: '' }, l0: label, endgame: '', act: 1, l1: [], l2: [], customFit: {} },
+        cast: {}, roadmap: { lines: [], nodes: [] }, choices: [], optionalReplies: [],
+    });
+    const swipeMessage = {
+        swipe_id: 0,
+        extra: { autoDirector: snap('shared-from-another-swipe') },
+        swipe_info: Array.from({ length: 7 }, (_, i) => ({ extra: i >= 3 ? { autoDirector: snap(`swipe-${i}`) } : {} })),
+    };
+    assert.equal(readMessageSnapshot(swipeMessage), null, 'evicted early swipe must not read shared extra');
+    const current = {
+        ...swipeMessage,
+        swipe_info: swipeMessage.swipe_info.map((entry, i) => (i === 0 ? { extra: { autoDirector: snap('current-swipe') } } : entry)),
+    };
+    assert.equal(readMessageSnapshot(current).arc.l0, 'current-swipe');
+    const legacy = { extra: { autoDirector: snap('legacy-no-swipe-info') } };
+    assert.equal(readMessageSnapshot(legacy).arc.l0, 'legacy-no-swipe-info');
+    const previous = { swipe_id: 0, swipe_info: [{ extra: { autoDirector: snap('previous-floor') } }] };
+    const found = findLatestSnapshot([previous, swipeMessage]);
+    assert.equal(found?.index, 0);
+    assert.equal(found?.snapshot.arc.l0, 'previous-floor');
 });
