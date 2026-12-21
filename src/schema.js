@@ -10,7 +10,7 @@ import {
 export const SNAPSHOT_VERSION = 8;
 export const SNAPSHOT_BUDGET_BYTES = 4096;
 
-export const ROADMAP_LIMITS = Object.freeze({ lines: 4, forecast: 4, pastHot: 6, title: 30, spoiler: 80, horizon: 3 });
+export const ROADMAP_LIMITS = Object.freeze({ lines: 9, forecast: 8, pastHot: 6, title: 30, spoiler: 80, horizon: 3 });
 export const ROADMAP_LINE_TYPES = Object.freeze(['main', 'char', 'side']);
 export const ROADMAP_STATUSES = Object.freeze(['past', 'current', 'forecast']);
 export const ROADMAP_PALETTE = Object.freeze(['#7aa8e8', '#7ec49c', '#d995e8', '#e78f8f', '#8fd6d0']);
@@ -74,7 +74,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
     bannedWords: [],
     loreFilterKeywords: [],
     api: {
-        useSecondary: false,
+        useSecondary: true,
         baseUrl: '',
         apiKey: '',
         model: '',
@@ -467,6 +467,8 @@ function normalizeRoadmapLine(raw, index) {
 
 function normalizeRoadmapNode(raw, index, lineIds) {
     if (!isPlainObject(raw)) return null;
+    // height aliases from model outputs
+    const parentRaw = cleanString(raw.parentId ?? raw.parent ?? '', 16, '');
     const id = cleanString(raw.id, 16, '') || `st${index + 1}`;
     const title = cleanString(raw.title, ROADMAP_LIMITS.title, '');
     const spoiler = cleanString(raw.spoiler, ROADMAP_LIMITS.spoiler, '');
@@ -483,6 +485,7 @@ function normalizeRoadmapNode(raw, index, lineIds) {
         status,
         lineIds: nodeLines,
         origin: cleanString(raw.origin, 16, 'auto') || 'auto',
+        parentId: parentRaw,
         locked: raw.locked === true,
         stale: raw.stale === true,
         branchSeed: cleanString(raw.branchSeed, 40, ''),
@@ -542,22 +545,24 @@ function generatedRoadmapNodes(arc) {
     return nodes.map((n, i) => ({ ...n, order: i + 1, id: `st${i + 1}` }));
 }
 
-/** Normalize a v8 roadmap. Generates a route from the legacy timeline if absent. */
+/** Normalize a v8 extraction-produced roadmap. No fallback generation: an
+ * unextracted chat has no route at all until worldbook/card/chat history has
+ * actually been read by the director. */
 export function normalizeRoadmap(raw, { cast = {}, arc = null } = {}) {
     const r = isPlainObject(raw) ? raw : {};
     let lines = Array.isArray(r.lines) ? r.lines.map(normalizeRoadmapLine).filter(Boolean) : [];
-    if (!lines.length) lines = generatedRoadmapLines(cast);
-    if (!lines.some((l) => l.id === 'main')) lines.unshift({ id: 'main', type: 'main', label: '主线', color: '#e2a856' });
     const seenLineIds = new Set();
     lines = lines.filter((l) => (seenLineIds.has(l.id) ? false : (seenLineIds.add(l.id), true))).slice(0, ROADMAP_LIMITS.lines);
-    if (!lines.some((l) => l.id === 'main')) lines[0] = { id: 'main', type: 'main', label: '主线', color: '#e2a856' };
 
     let nodes;
     if (Array.isArray(r.nodes) && r.nodes.length) {
         nodes = r.nodes.map((n, i) => normalizeRoadmapNode(n, i, seenLineIds)).filter(Boolean);
     } else {
-        const legacyArc = isPlainObject(arc) ? { ...arc, __castLines: [...seenLineIds].filter((id) => id.startsWith('char:')) } : arc;
-        nodes = generatedRoadmapNodes(legacyArc);
+        nodes = [];
+    }
+    if (nodes.length && !seenLineIds.has('main')) {
+        lines.unshift({ id: 'main', type: 'main', label: '主线', color: '#e2a856' });
+        seenLineIds.add('main');
     }
     const seenNodeIds = new Set();
     nodes = nodes.sort((a, b) => a.order - b.order).map((n, i) => {
@@ -565,6 +570,21 @@ export function normalizeRoadmap(raw, { cast = {}, arc = null } = {}) {
         while (seenNodeIds.has(id)) id = `${n.id}_${i}`;
         seenNodeIds.add(id);
         return { ...n, id, order: i + 1 };
+    });
+    nodes = nodes.map((n) => {
+        if (n.parentId === n.id || (n.parentId && !seenNodeIds.has(n.parentId))) return { ...n, parentId: '' };
+        return n;
+    });
+    // Break any parent cycles by walking ancestors; cycle nodes become roots.
+    const parentById = new Map(nodes.map((n) => [n.id, n.parentId]));
+    nodes = nodes.map((n) => {
+        let cur = n.parentId;
+        let guard = 0;
+        while (cur && guard++ < 64) {
+            if (cur === n.id) return { ...n, parentId: '' };
+            cur = parentById.get(cur) || '';
+        }
+        return n;
     });
     // At most one current.
     let currentSeen = false;
@@ -574,7 +594,21 @@ export function normalizeRoadmap(raw, { cast = {}, arc = null } = {}) {
         return { ...n, status: 'forecast' };
     });
     const past = nodes.filter((n) => n.status === 'past').slice(-ROADMAP_LIMITS.pastHot);
-    const open = nodes.filter((n) => n.status !== 'past').slice(0, ROADMAP_LIMITS.forecast + 1);
+    const openAll = nodes.filter((n) => n.status !== 'past');
+    const required = [];
+    for (const line of lines.filter((l) => l.type === 'char')) {
+        const first = openAll.find((n) => (n.lineIds || []).includes(line.id));
+        if (first && !required.includes(first)) required.push(first);
+    }
+    const head = [...new Set([
+        ...openAll.filter((n) => n.status === 'current'),
+        ...openAll.filter((n) => n.locked),
+        ...required,
+    ])];
+    const rest = openAll.filter((n) => !head.includes(n));
+    // Every character line gets at least one open station before generic future
+    // stations compete for the forecast slots.
+    const open = [...head, ...rest].slice(0, ROADMAP_LIMITS.forecast + 1);
     nodes = [...past, ...open].sort((a, b) => a.order - b.order).map((n, i) => ({ ...n, order: i + 1 }));
     return {
         lines,
@@ -582,6 +616,50 @@ export function normalizeRoadmap(raw, { cast = {}, arc = null } = {}) {
         autoExtendedAt: Number.isFinite(Number(r.autoExtendedAt)) ? Number(r.autoExtendedAt) : 0,
         horizonCount: clampInt(r.horizonCount, 2, 4, ROADMAP_LIMITS.horizon),
     };
+}
+
+/** After extraction only: guarantee a branch line/starting station for every
+ * core character. This is never called for an unextracted chat. */
+export function ensureCharacterRoutes(roadmapRaw, castNames = []) {
+    const rm = normalizeRoadmap(roadmapRaw);
+    const names = [...new Set((Array.isArray(castNames) ? castNames : []).map((n) => cleanString(n, 24, '')).filter(Boolean))].slice(0, LIMITS.cast);
+    if (!names.length && !rm.nodes.length) return rm;
+    const lines = rm.lines.map((l) => ({ ...l }));
+    let nextOrder = rm.nodes.reduce((m, n) => Math.max(m, n.order), 0) + 1;
+    const nodes = rm.nodes.map((n) => ({ ...n }));
+    for (const name of names) {
+        const lineId = `char:${name}`;
+        if (!lines.some((l) => l.id === lineId) && lines.length < ROADMAP_LIMITS.lines) {
+            lines.push({ id: lineId, type: 'char', label: name, color: ROADMAP_PALETTE[(lines.length) % ROADMAP_PALETTE.length] });
+        }
+    }
+    let root = nodes.find((n) => !n.parentId) || nodes.find((n) => n.status === 'current') || nodes.find((n) => n.status === 'past') || null;
+    if (!nodes.length && (lines.length || names.length)) {
+        // A single root station, then one branch per character. The branch stations
+        // are forecasts (not fabricated past facts) and will be fleshed out by
+        // subsequent director calls.
+        const rootId = 'st1';
+        nodes.push({
+            id: rootId, order: 1, title: '故事起点', spoiler: '从原卡开场与已发生记录出发', status: 'current',
+            lineIds: ['main'], origin: 'extract', parentId: '', locked: false, stale: false, branchSeed: '', triggerHint: '',
+        });
+        root = nodes[0];
+        nextOrder = 2;
+    }
+    for (const name of names) {
+        const lineId = `char:${name}`;
+        if (!lines.some((l) => l.id === lineId)) continue;
+        if (nodes.some((n) => (n.lineIds || []).includes(lineId))) continue;
+        // Attach the branch to the current root/current node so the map remains a tree.
+        const parentId = root?.id || '';
+        nodes.push({
+            id: `st${nextOrder}`, order: nextOrder, title: `${name}·路线起点`,
+            spoiler: `等待${name}的路线在剧情中展开`, status: 'forecast', lineIds: ['main', lineId],
+            origin: 'extract', parentId, locked: false, stale: false, branchSeed: '', triggerHint: '',
+        });
+        nextOrder++;
+    }
+    return normalizeRoadmap({ ...rm, lines, nodes });
 }
 
 /** Split old past nodes out before normalization (controller writes them to cold.pastArchive). */
@@ -942,7 +1020,9 @@ export function normalizeSettings(raw) {
         bannedWords: textLines(r.bannedWords, 100, 40),
         loreFilterKeywords: textLines(r.loreFilterKeywords, 50, 40),
         api: {
-            useSecondary: api.useSecondary === true,
+            // AutoDirector always uses its own OpenAI-compatible API now; it must
+            // never silently fall back to the SillyTavern main API.
+            useSecondary: true,
             baseUrl: cleanString(api.baseUrl, 500, ''),
             apiKey: cleanString(api.apiKey, 500, ''),
             model: cleanString(api.model, 120, ''),
@@ -1030,7 +1110,15 @@ function roadmapSqueeze(state, { title = 30, spoiler = 80, past = 6, forecast = 
     const rm = state.roadmap;
     if (!rm || !Array.isArray(rm.nodes)) return;
     const pastNodes = rm.nodes.filter((n) => n.status === 'past').slice(-past);
-    const openNodes = rm.nodes.filter((n) => n.status !== 'past').slice(0, forecast + 1);
+    const openAll = rm.nodes.filter((n) => n.status !== 'past');
+    const required = [];
+    for (const line of rm.lines.filter((l) => l.type === 'char')) {
+        const first = openAll.find((n) => (n.lineIds || []).includes(line.id));
+        if (first && !required.includes(first)) required.push(first);
+    }
+    const head = [...new Set([...openAll.filter((n) => n.status === 'current'), ...openAll.filter((n) => n.locked), ...required])];
+    const rest = openAll.filter((n) => !head.includes(n));
+    const openNodes = [...head, ...rest].slice(0, Math.max(forecast + 1, head.length));
     rm.lines = rm.lines.slice(0, ROADMAP_LIMITS.lines).map((l) => ({ ...l, label: short(l.label, label) }));
     rm.nodes = [...pastNodes, ...openNodes].sort((a, b) => a.order - b.order).map((n, i) => ({
         ...n,

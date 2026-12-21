@@ -965,31 +965,6 @@ function raceWithAbort(promise, signal) {
     });
 }
 
-/** Main API (current character), silent raw/quiet generation; no world info added. */
-export async function callMainLLM({ systemPrompt = '', prompt = '', maxTokens = 800, signal = null, timeoutMs = 120000 } = {}) {
-    const length = Math.max(64, Number(maxTokens) || 800);
-    let job;
-    if (typeof st.generateRaw === 'function') {
-        // generateRaw is the current host's raw prompt API. It does not emit
-        // GENERATION_STARTED or run front-stage generation interceptors.
-        job = st.generateRaw({ prompt: String(prompt ?? ''), systemPrompt: String(systemPrompt ?? ''), responseLength: length, trimNames: false });
-    } else if (typeof st.generateQuietPrompt === 'function') {
-        job = st.generateQuietPrompt({ quietPrompt: `${systemPrompt}\n\n${prompt}`, skipWIAN: true, responseLength: length, quietName: 'AutoDirector' });
-    } else {
-        throw Object.assign(new Error('当前 SillyTavern 版本没有可用的静默生成接口'), { code: 'NO_MAIN_API' });
-    }
-    let timer = null;
-    const raw = await Promise.race([Promise.resolve(job), new Promise((_, rej) => {
-        // generateRaw has no AbortSignal; this failsafe rejects the caller and
-        // lets the triple lock silently discard a late result.
-        timer = setTimeout(() => rej(timeoutError()), Math.max(3000, Number(timeoutMs) || 120000));
-        timer?.unref?.();
-    })]).finally(() => { if (timer) clearTimeout(timer); });
-    const text = typeof raw === 'string' ? raw : (raw?.text ?? '');
-    if (!text.trim()) throw Object.assign(new Error('主 API 返回空内容'), { name: 'BadResponse' });
-    return text.trim();
-}
-
 function minTokensFor(api, purpose, minTokens) {
     const base = Math.max(100, Number(api.maxTokens) || 800);
     const floor = Math.max(Number(PURPOSE_MIN_TOKENS[purpose] || 0), Number(minTokens) || 0);
@@ -997,24 +972,26 @@ function minTokensFor(api, purpose, minTokens) {
 }
 
 /**
- * Dual-channel LLM entry. Secondary API when enabled/configured, otherwise the
- * current main API via generateRaw. Errors are thrown for the runner to absorb.
+ * AutoDirector LLM entry: ALWAYS its own configured OpenAI-compatible API.
+ * No fallback to the SillyTavern main API. Missing config throws a config error
+ * which the caller absorbs; the front-stage chat remains untouched.
  */
 export async function callLLM({
     systemPrompt = '', prompt = '', settings = null, signal = null, purpose = 'combined', minTokens = 0,
 } = {}) {
     const api = settings?.api || {};
-    const useSecondary = api.useSecondary === true && String(api.baseUrl || '').trim() && String(api.model || '').trim();
-    const maxTokens = minTokensFor(api, purpose, minTokens);
-    if (useSecondary) {
-        return requestChatCompletion({ api, systemPrompt, prompt, maxTokens, signal });
-    }
-    if (signal?.aborted) {
-        const err = new Error('aborted');
-        err.name = 'AbortError';
+    const baseUrl = String(api.baseUrl || '').trim();
+    const model = String(api.model || '').trim();
+    if (!baseUrl || !model) {
+        const err = new Error('AutoDirector 尚未配置自己的 API：请在“设置”里填写 Base URL、API Key（本地可留空）和 Model');
+        err.name = 'ApiConfig';
+        err.code = 'CONFIG';
         throw err;
     }
-    return callMainLLM({ systemPrompt, prompt, maxTokens, signal, timeoutMs: Math.max(3000, Number(api.timeoutMs) || 30000) });
+    const maxTokens = minTokensFor(api, purpose, minTokens);
+    // Deliberately NO fallback to the SillyTavern main API: AutoDirector only
+    // uses its own configured OpenAI-compatible endpoint.
+    return requestChatCompletion({ api, systemPrompt, prompt, maxTokens, signal });
 }
 
 function classifyFetchFailure(error) {

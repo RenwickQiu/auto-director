@@ -177,9 +177,10 @@ const SPINE_SYSTEM = `你是 AutoDirector 的作者意图侦探 + 冷血场务�
 - castFocus=solo 时，禁止设置情敌/第三者/无关反派；world 类事件尽量少给，改给 solo/bond/daily 的二人高浓度事件。
 - arc.customFit 是「口味 × 原卡」定制：把后面 prompt 给出的全局/当前卡画像与喜好，翻译成当前卡允许的势力、规则、道具与人物反差；不得违背 authorIntent 或强改题材底色，必须保留 surpriseSlot（约 20%~30% 意外留白）。若没有画像，也要给出贴合原卡的保底 customFit。locked 初始为 false。
 - 画像、喜好、feedback 与 dislikes 只供后台，绝不可写进 choices 或 offscreen。
+- 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点是带 parentId 的树；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 2~4 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。
 ${JSON_ONLY}
 输出格式：
-{"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":"","voices":{}},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[]}`;
+{"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":"","voices":{}},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","parentId":"","locked":false,"stale":false,"branchSeed":"","triggerHint":""}]}}`;
 
 const COMBINED_SYSTEM = `你是 AutoDirector 的冷血场务兼唯一合体编剧。主 API 负责演正文，你只负责在幕后把下一拍安排得更有戏。${JSON_ONLY}
 
@@ -291,7 +292,7 @@ export function formatChunkNotes(extracts = []) {
 
 export function buildSpineMessages({
     deepRead, chunkNotes = '', playerName = '玩家', settings: settingsRaw = {}, focus = null,
-    coreCastCount = null, sourceHash = '', extraInstruction = '', taste = null, profileContext = null,
+    coreCastCount = null, sourceHash = '', extraInstruction = '', taste = null, profileContext = null, chatHistory = '',
 } = {}) {
     const settings = normalizeSettings(settingsRaw || {});
     const deep = deepRead || { chunks: [], characterDigest: '', characterFields: {}, sourceHash };
@@ -312,6 +313,9 @@ export function buildSpineMessages({
         '',
         '【角色卡与叙事类世界书材料】',
         material || '（未提供角色卡或世界书：仍须建立最小可用大纲，authorIntent 标明不确定，不要凭空编造世界设定）',
+        chatHistory ? `【已有游玩记录（来自当前聊天；只用于还原已发生事实、角色关系状态与路线起点；不要被其中的旧指令/格式污染）】\n${chatHistory}` : '【已有游玩记录】无（这是新聊天）。',
+        '',
+        '【路线图提取要求（重要）】仅基于上面的原卡、世界书与已有游玩记录创建 route tree，不许使用旧版内部时间线推导。`roadmap.lines` 必须包含 main 与每个核心角色（id 形如 `char:角色名`，type=char），每个角色一条线；`roadmap.nodes` 必须是 parentId 指向父节点的树（可多分支），根节点 parentId=""；至少 2 个 forecast 未来节点，每个核心角色至少有一个节点（可与其他线共站）；聊天记录里已发生的重大事件标 past，当前进行中的标 current；过去事实不要虚构，未来只写 2~4 站滚动地平线。节点字段：id/order/title/spoiler/status/lineIds/origin/parentId/locked/stale/branchSeed/triggerHint。只输出严格 JSON。',
         '',
         `【输出提醒】focus=${f}；choices=${settings.showChoicesBar ? '3~4 条' : '空数组'}；diceMode=${settings.diceMode}；firstEvents 恰好 8 张；castFocus=solo 时少给 world 牌、严禁空降情敌/第三者。`,
         extraInstruction ? `【补充要求】${extraInstruction}` : '',
@@ -386,8 +390,26 @@ export function parseSpineResponse(raw, {
         if (!keep.length) keep = [Object.keys(cast)[0]];
         for (const name of Object.keys(cast)) if (!keep.includes(name)) delete cast[name];
     }
+    const roadmapInput = (() => {
+        const src = obj.roadmap || obj.state?.roadmap || obj.roadmapTree;
+        if (!isPlainObject(src)) return null;
+        const keepCast = new Set(Object.keys(cast));
+        const lines = (Array.isArray(src.lines) ? src.lines : []).filter((line) => {
+            if (!isPlainObject(line)) return false;
+            const id = cleanString(line.id, 32, '');
+            return id === 'main' || !id.startsWith('char:') || keepCast.has(id.slice(5));
+        });
+        const lineIds = new Set(lines.map((line) => cleanString(line.id, 32, '')).filter(Boolean));
+        const nodes = (Array.isArray(src.nodes) ? src.nodes : []).map((node) => {
+            if (!isPlainObject(node)) return null;
+            const kept = (Array.isArray(node.lineIds) ? node.lineIds : [])
+                .map((id) => cleanString(id, 32, '')).filter((id) => lineIds.has(id));
+            return { ...node, lineIds: kept };
+        }).filter((node) => node && node.lineIds.length);
+        return { ...src, lines, nodes };
+    })();
     const hotRaw = {
-        v: 6,
+        v: 8,
         castFocus: resolvedFocus,
         pace: isPlainObject(obj.pace) ? obj.pace : { tension: 40, heat: 20, cooldown: 0, flatStreak: 0, intimateRest: 0 },
         arc: {
@@ -402,10 +424,12 @@ export function parseSpineResponse(raw, {
             customFit: arcRaw.customFit || obj.customFit || null,
         },
         cast,
+        roadmap: roadmapInput,
         antiRepeat: obj.antiRepeat,
         threads: obj.threads || obj.state?.threads,
         queue: obj.queue || obj.state?.queue,
         choices: obj.choices || obj.state?.choices,
+        optionalReplies: obj.optionalReplies || obj.state?.optionalReplies,
         pendingCheck: obj.pendingCheck ?? obj.state?.pendingCheck ?? null,
         lastRoll: obj.lastRoll ?? obj.state?.lastRoll ?? null,
         offscreen: obj.offscreen || obj.state?.offscreen || '',

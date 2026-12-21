@@ -2201,6 +2201,19 @@ input.ad-input {
     border: 2px solid rgba(8, 13, 20, 0.8);
 }
 
+.ad-rm-branch {
+    display: grid;
+    gap: 6px;
+}
+
+.ad-rm-children {
+    display: grid;
+    gap: 6px;
+    margin-left: 18px;
+    padding-left: 10px;
+    border-left: 1px dashed rgba(156, 190, 230, 0.22);
+}
+
 .ad-rm-body {
     border: 1px solid var(--ad-border);
     border-radius: 10px;

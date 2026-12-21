@@ -9,7 +9,7 @@ import {
     normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll,
     LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node,
     normalizeRoadmap, rerollRoadmapNode as rerollRoadmapNodePure, rerollRoadmapFuture as rerollRoadmapFuturePure,
-    makeRoadmapUndo, undoRoadmap as undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast,
+    makeRoadmapUndo, undoRoadmap as undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes,
 } from './schema.js';
 import {
     findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision,
@@ -104,6 +104,7 @@ export class AutoDirectorApp {
         this.autoTurns = 0;
         this.autoTimer = null;
         this.wishTimer = null;
+        this.bootstrapTimer = null;
         this.lastTurn = null;
         this.lastFinalizedKey = '';
         this.lastSnapshotFloor = null;
@@ -257,6 +258,7 @@ export class AutoDirectorApp {
         this.cancelAutoTimer();
         this.cancelWishTimer();
         this.cancelAutoTasteTimer();
+        this.cancelBootstrapTimer();
         try { this.dailyRunner.abort(); } catch { /* noop */ }
         try { this.tasteRunner.abort(); } catch { /* noop */ }
         if (['swipe', 'regenerate'].includes(type)) {
@@ -281,6 +283,7 @@ export class AutoDirectorApp {
         this.cancelAutoTimer();
         this.cancelWishTimer();
         this.cancelAutoTasteTimer();
+        this.cancelBootstrapTimer();
         try { this.dailyRunner.abort(); } catch { /* noop */ }
         try { this.tasteRunner.abort(); } catch { /* noop */ }
         this.alignLocks();
@@ -382,6 +385,7 @@ export class AutoDirectorApp {
         this.cancelAutoTimer();
         this.cancelWishTimer();
         this.cancelAutoTasteTimer();
+        this.cancelBootstrapTimer();
         try { this.tasteRunner.abort(); } catch { /* noop */ }
         this.tasteOp++;
         this.tasteBusy = false;
@@ -430,6 +434,18 @@ export class AutoDirectorApp {
         };
         setTimeout(redecorate, 700);
         setTimeout(redecorate, 1800);
+        // Existing chats installed later: extract card + worldbook + chat history
+        // first, then build the route tree. Never invent a roadmap before this.
+        if (this.settings.enabled && chat.length > 0 && needsBootstrap(this.hot, this.cold)) {
+            const bootstrapChatId = this.chatId;
+            this.bootstrapTimer = setTimeout(() => {
+                this.bootstrapTimer = null;
+                if (this.chatId !== bootstrapChatId || !this.settings.enabled) return;
+                if (!needsBootstrap(this.hot, this.cold)) return;
+                if (this.dailyBusyKind || this.privateBusy || adapter.isGenerating()) return;
+                void this.runDeepRead({ reread: false }).catch((e) => logUnexpected('initialBootstrap', e));
+            }, 1200);
+        }
         if (!silent) this.emit();
     }
 
@@ -1499,6 +1515,7 @@ export class AutoDirectorApp {
                     ? sanitizeChoices(parsed.hot.choices, { hot: parsed.hot, settings, ensureMinimum: true, rng: Math.random })
                     : [],
             });
+            newHot.arc.customFit = normalizeCustomFit(newHot.arc.customFit);
             const fit = newHot.arc.customFit;
             if (!fit.tropeBlend && !fit.coreTwist && !fit.pacingStyle && !fit.castAngle) {
                 newHot.arc.customFit = buildLocalCustomFit({
@@ -1506,6 +1523,9 @@ export class AutoDirectorApp {
                     cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
                 });
             }
+            // Route tree comes only from this extraction; merge nothing from the
+            // old L1/L2 timeline. ensureCharacterRoutes only fills missing character branches.
+            newHot.roadmap = ensureCharacterRoutes(newHot.roadmap, Object.keys(newHot.cast || {}));
             newHot = fitSnapshot(newHot);
             this.hot = newHot;
             if (parsed.events?.length) this.cold = normalizeColdState({ ...this.cold, eventDeck: this.cold.eventDeck });
@@ -1539,6 +1559,9 @@ export class AutoDirectorApp {
                 const fit = incomingFit && (incomingFit.tropeBlend || incomingFit.coreTwist || incomingFit.pacingStyle || incomingFit.castAngle) ? incomingFit : localFit;
                 const merged = mergeCustomFit(this.hot.arc.customFit, fit);
                 if (merged.ok) newHot.arc.customFit = merged.customFit;
+            }
+            if (parsed.hot.roadmap?.nodes?.length) {
+                newHot.roadmap = ensureCharacterRoutes(parsed.hot.roadmap, Object.keys(newHot.cast || {}));
             }
             this.hot = fitSnapshot(newHot);
         }
@@ -1620,10 +1643,14 @@ export class AutoDirectorApp {
             }
 
             const chunkNotes = formatChunkNotes(extracts);
+            const chatHistory = buildRecentDialogue(adapter.getChat(), {
+                floors: Math.min(80, Math.max(20, settings.memorySources.recentFloorsForReplan || 20)),
+                maxChars: 12000,
+            });
             const spineReq = buildSpineMessages({
                 deepRead: deep, chunkNotes, playerName: info.playerName, settings, focus,
                 coreCastCount: info.coreCastCount, sourceHash: deep.sourceHash,
-                taste: this.getTasteContext(), profileContext: this.getProfileContext(),
+                taste: this.getTasteContext(), profileContext: this.getProfileContext(), chatHistory,
             });
             const finalOut = await this.runDailyRequest({
                 kind: 'deep', chatId: ctx.chatId, floorId: ctx.floorId, owner,
@@ -1978,6 +2005,13 @@ export class AutoDirectorApp {
         }
     }
 
+    cancelBootstrapTimer() {
+        if (this.bootstrapTimer) {
+            clearTimeout(this.bootstrapTimer);
+            this.bootstrapTimer = null;
+        }
+    }
+
     scheduleAutoTurn({ delay = 1100 } = {}) {
         this.cancelAutoTimer();
         if (!this.settings.autoPlay || !this.settings.enabled) return;
@@ -2029,23 +2063,9 @@ export class AutoDirectorApp {
         if (archived.archived?.length && Array.isArray(this.cold?.pastArchive)) {
             this.cold.pastArchive = [...this.cold.pastArchive, ...archived.archived].slice(-40);
         }
-        let rm = normalizeRoadmap(archived.roadmap, { cast: hot.cast, arc });
-        if (autoExtend && this.settings.autoExtendRoadmap !== false && rm.nodes.length) {
-            const generated = normalizeRoadmap(null, { cast: hot.cast, arc });
-            const past = rm.nodes.filter((n) => n.status === 'past').slice(-6);
-            const keptOpen = rm.nodes.filter((n) => n.status !== 'past' && (n.status === 'current' || n.locked || n.origin === 'reroll'));
-            const titles = new Set([...keptOpen, ...past].map((n) => n.title));
-            const incoming = generated.nodes.filter((n) => n.status !== 'past' && !titles.has(n.title));
-            // Existing rerolled/locked/current stations win; otherwise follow the
-            // latest legacy timeline forecast so the map never remains a placeholder.
-            const merged = keptOpen.some((n) => n.status === 'current')
-                ? [...keptOpen, ...incoming.filter((n) => n.status === 'forecast')]
-                : [...incoming, ...keptOpen];
-            if (merged.length >= 2 || !generated.nodes.length) {
-                rm = normalizeRoadmap({ ...rm, nodes: [...past, ...merged] });
-            }
-        }
-        return { ...hot, roadmap: rm };
+        // Roadmap is extraction-produced. Never synthesize a route from old
+        // internal timelines: an unextracted chat must legitimately have none.
+        return { ...hot, roadmap: normalizeRoadmap(archived.roadmap) };
     }
 
     refreshRoadmap({ autoExtend = true, persist = true } = {}) {

@@ -6,7 +6,7 @@ import {
     repairJson, applyDirectorPatches, undoDirectorPatches, normalizeChoice, normalizeChoices, normalizeCheck,
     SNAPSHOT_VERSION, SNAPSHOT_BUDGET_BYTES, LIMITS, ROADMAP_LIMITS,
     normalizeRoadmap, archiveRoadmapPast, roadmapForecastCount, shouldExtendRoadmap, rerollRoadmapNode, rerollRoadmapFuture,
-    makeRoadmapUndo, undoRoadmap,
+    makeRoadmapUndo, undoRoadmap, ensureCharacterRoutes,
 } from '../src/schema.js';
 import {
     TEMPLATES, TEMPLATE_CATEGORIES, INTIMATE_MATRIX, BASE_WEIGHTS, getTemplateWeights, drawIntimateVariation,
@@ -1561,7 +1561,7 @@ test('v8 settings default to zero-config: no quick bar, silent dice, auto learni
     assert.equal(s.diceNotify, 'silent');
     assert.equal(s.autoLearnTaste, true);
     assert.equal(s.autoExtendRoadmap, true);
-    assert.equal(s.api.useSecondary, false);
+    assert.equal(s.api.useSecondary, true);
     assert.equal(s.storyTone, 'auto');
     assert.equal(s.romancePace, 'auto');
     assert.equal(s.api.maxTokens, 900);
@@ -1571,16 +1571,11 @@ test('v8 settings default to zero-config: no quick bar, silent dice, auto learni
     assert.equal(mapped.showChoicesBar, true);
 });
 
-test('v8 roadmap derives a multi-line transfer map from the legacy timeline and preserves forecast/past caps', () => {
+test('v8 roadmap is extraction-only: no route before reading, tree branches per character and caps hold', () => {
     const hot = makeHot({ castFocus: 'ensemble' });
     assert.equal(hot.v, 8);
-    assert.ok(hot.roadmap.lines.some((l) => l.id === 'main'));
-    assert.ok(hot.roadmap.nodes.length >= 3);
-    assert.ok(hot.roadmap.nodes.some((n) => n.lineIds.length >= 2), 'expected at least one transfer station');
-    assert.ok(hot.roadmap.nodes.filter((n) => n.status === 'forecast').length >= 2);
-    assert.ok(hot.roadmap.nodes.filter((n) => n.status === 'forecast').length <= 4);
-    assert.ok(hot.roadmap.nodes.some((n) => n.status === 'current'));
-    assert.ok(hot.roadmap.nodes.every((n, i, arr) => i === 0 || n.order > arr[i - 1].order));
+    assert.equal(hot.roadmap.lines.length, 0, 'unextracted chat must not invent routes/lines');
+    assert.equal(hot.roadmap.nodes.length, 0);
 
     const raw = {
         lines: [
@@ -1589,18 +1584,28 @@ test('v8 roadmap derives a multi-line transfer map from the legacy timeline and 
             { id: 'char:B', type: 'char', label: 'B' },
             { id: 'char:C', type: 'char', label: 'C' },
             { id: 'char:D', type: 'char', label: 'D' },
-            { id: 'char:E', type: 'char', label: 'E' },
         ],
         nodes: [
-            ...Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, order: i + 1, title: `已发生${i}`, spoiler: '事实', status: 'past', lineIds: ['main', 'char:A'] })),
-            { id: 'cur', order: 9, title: '此刻', spoiler: '进行中', status: 'current', lineIds: ['main'] },
-            ...Array.from({ length: 6 }, (_, i) => ({ id: `f${i}`, order: 10 + i, title: `未来${i}`, spoiler: '未发生', status: 'forecast', lineIds: ['main', 'char:B'] })),
+            ...Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, order: i + 1, title: `已发生${i}`, spoiler: '事实', status: 'past', lineIds: ['main', 'char:A'], parentId: i === 0 ? '' : `p${i - 1}` })),
+            { id: 'cur', order: 9, title: '此刻', spoiler: '进行中', status: 'current', lineIds: ['main'], parentId: 'p7' },
+            ...Array.from({ length: 6 }, (_, i) => ({ id: `f${i}`, order: 10 + i, title: `未来${i}`, spoiler: '未发生', status: 'forecast', lineIds: ['main', 'char:B'], parentId: i === 0 ? 'cur' : `f${i - 1}` })),
         ],
     };
-    const rm = normalizeRoadmap(raw, { cast: { A: {}, B: {} } });
-    assert.equal(rm.lines.length, ROADMAP_LIMITS.lines);
+    const rm = normalizeRoadmap(raw);
+    assert.ok(rm.lines.length <= ROADMAP_LIMITS.lines);
     assert.equal(rm.nodes.filter((n) => n.status === 'past').length, ROADMAP_LIMITS.pastHot);
     assert.ok(rm.nodes.filter((n) => n.status === 'forecast').length <= ROADMAP_LIMITS.forecast);
+    assert.ok(rm.nodes.some((n) => n.parentId), 'extracted nodes keep tree parent links');
+    assert.ok(rm.nodes.some((n) => n.lineIds.length >= 2), 'multi-line stations remain possible');
+
+    const ensured = ensureCharacterRoutes(rm, ['A', 'B', 'C', 'D']);
+    for (const name of ['A', 'B', 'C', 'D']) {
+        const lineId = `char:${name}`;
+        assert.ok(ensured.lines.some((l) => l.id === lineId), `${name} has a line`);
+        assert.ok(ensured.nodes.some((n) => (n.lineIds || []).includes(lineId)), `${name} has at least one station`);
+    }
+    assert.ok(ensured.nodes.some((n) => !n.parentId), 'tree has a root');
+
     const split = archiveRoadmapPast(raw);
     assert.equal(split.archived.length, 2);
     assert.equal(split.roadmap.nodes.filter((n) => n.status === 'past').length, 6);
@@ -1754,4 +1759,59 @@ test('v8 preference review commit applies evidence-gated tropes and consumes the
     assert.equal(done.behaviorDigest.length, 0);
     assert.equal(done.turnsSinceProfile, 0);
     assert.equal(done.acceptedPreferences.length, 1);
+});
+
+test('v8 spine extraction consumes worldbook/chat history and only then yields a per-character roadmap tree', () => {
+    const deepRead = { chunks: [{ text: '世界观：旧钟楼会在午夜停摆。角色A是钟楼守门人。' }], characterDigest: '', characterFields: {}, sourceHash: 'h' };
+    const prompt = buildSpineMessages({
+        deepRead, chatHistory: '第1轮：玩家主动试探守门人。第2轮：守门人承认钥匙被调换。', focus: 'ensemble',
+        coreCastCount: 1, settings: quietSettings(), profileContext: null,
+    });
+    assert.match(prompt.prompt, /旧钟楼会在午夜停摆/);
+    assert.match(prompt.prompt, /已有游玩记录/);
+    assert.match(prompt.prompt, /玩家主动试探守门人/);
+    assert.match(prompt.prompt, /每个核心角色/);
+
+    const raw = {
+        storyBible: { authorIntent: { premise: '旧钟楼的秘密', tone: '微悬疑' }, summary: '守门人与旧钟楼', voices: { 守门人: { speech: '短句', coreDrive: '守住钥匙', taboo: '不认输', contrast: '嘴硬手软' } } },
+        arc: { l0: '公开旧钟楼的秘密', endgame: '午夜钟声前交出钥匙', act: 1, secrets: ['钥匙被调换'], l1: [{ id: 'a1', act: 1, goal: '试探守门人', done: false }], l2: [{ id: 'n1', text: '靠近钟楼', done: false }], customFit: { tropeBlend: '把旧钟楼规则落到钥匙上', pacingStyle: '压缩过渡', castAngle: '放大守门人反差', surpriseSlot: '保留变数', locked: false } },
+        cast: { 守门人: { rel: 'guarded', aff: 20, guard: 85, gate: '拿到备用钥匙', voice: { speech: '短句', coreDrive: '守住钥匙', taboo: '不认输', contrast: '嘴硬手软' }, flaw: '不信外人', truth: '钥匙并非他调换' } },
+        roadmap: {
+            lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:守门人', type: 'char', label: '守门人', color: '#7aa8e8' }],
+            nodes: [
+                { id: 'root', order: 1, title: '钟楼门前', spoiler: '玩家第一次接近钟楼', status: 'past', lineIds: ['main'], parentId: '' },
+                { id: 'cur', order: 2, title: '钥匙被调换', spoiler: '守门人正在隐瞒什么', status: 'current', lineIds: ['main', 'char:守门人'], parentId: 'root' },
+                { id: 'f1', order: 3, title: '午夜前的试探', spoiler: '守门人给出一个条件', status: 'forecast', lineIds: ['char:守门人'], parentId: 'cur' },
+                { id: 'f2', order: 4, title: '钟声后的代价', spoiler: '旧事被当众翻开', status: 'forecast', lineIds: ['main'], parentId: 'cur' },
+            ],
+        },
+        firstEvents: [],
+    };
+    const parsed = parseSpineResponse(JSON.stringify(raw), { coreNames: ['守门人'], focus: 'ensemble', sourceHash: 'h' });
+    assert.ok(parsed);
+    assert.ok(parsed.hot.roadmap.nodes.length >= 2);
+    const cur = parsed.hot.roadmap.nodes.find((n) => n.id === 'cur');
+    assert.equal(cur.parentId, 'root');
+    assert.equal(parsed.hot.roadmap.lines.some((l) => l.id === 'char:守门人'), true);
+});
+
+test('v8 extracted route tree keeps a branch station for every character even under snapshot budget', () => {
+    const names = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛'];
+    const castMap = Object.fromEntries(names.map((n) => [n, cast({})]));
+    const lines = [{ id: 'main', type: 'main', label: '主线' }, ...names.map((n) => ({ id: `char:${n}`, type: 'char', label: n }))];
+    const nodes = [
+        { id: 'root', order: 1, title: '故事起点', spoiler: '开场', status: 'current', lineIds: ['main'], parentId: '', origin: 'extract' },
+        ...names.map((n, i) => ({ id: `s${i + 2}`, order: i + 2, title: `${n}线`, spoiler: '角色路线', status: 'forecast', lineIds: ['main', `char:${n}`], parentId: 'root', origin: 'extract' })),
+    ];
+    let hot = normalizeHotState({
+        arc: { authorIntent: { premise: '旧钟楼的秘密', tone: '微悬疑' }, l0: '主线', endgame: '终点', act: 1, l1: [{ id: 'a1', act: 1, goal: '旧事' }], l2: [] },
+        cast: castMap, roadmap: { lines, nodes },
+    });
+    hot.roadmap = ensureCharacterRoutes(hot.roadmap, names);
+    const fitted = fitSnapshot({ ...hot, arc: { ...hot.arc, authorIntent: { ...hot.arc.authorIntent, premise: '长'.repeat(70) }, l1: [{ id: 'a1', act: 1, goal: '长'.repeat(90) }] } });
+    assert.ok(snapshotBytes(fitted) <= SNAPSHOT_BUDGET_BYTES);
+    assert.equal(fitted.roadmap.nodes.filter((n) => !n.parentId).length >= 1, true);
+    for (const n of names) {
+        assert.equal(fitted.roadmap.nodes.some((x) => (x.lineIds || []).includes(`char:${n}`)), true, `${n} branch must survive`);
+    }
 });

@@ -485,12 +485,49 @@ class AutoDirectorUI {
         const lines = rm.lines || [];
         const lineById = Object.fromEntries(lines.map((l) => [l.id, l]));
         const filter = this.local.roadmapLine || 'all';
-        const nodes = (rm.nodes || []).filter((n) => filter === 'all' || (n.lineIds || []).includes(filter));
+        const allNodes = rm.nodes || [];
         const blurFuture = settings.spoilerBlur;
         const legend = [`<button type="button" class="ad-tab-mini ${filter === 'all' ? 'ad-is-active' : ''}" data-ad-action="roadmap-filter" data-value="all">全部</button>`,
             ...lines.map((l) => `<button type="button" class="ad-tab-mini ${filter === l.id ? 'ad-is-active' : ''}" data-ad-action="roadmap-filter" data-value="${esc(l.id)}"><span class="ad-line-dot" style="--ad-line-color:${esc(l.color || '#7aa8e8')}"></span>${esc(l.label)}</button>`)].join('');
         const statusLabel = ROADMAP_STATUS_LABELS;
-        const nodeHtml = nodes.length ? nodes.map((n) => {
+        // True tree rendering: nodes are connected by parentId, not a flat list.
+        const nodeMap = new Map(allNodes.map((n) => [n.id, n]));
+        const childrenMap = new Map();
+        const roots = [];
+        for (const n of allNodes) {
+            const parent = n.parentId && nodeMap.has(n.parentId) && n.parentId !== n.id ? n.parentId : null;
+            if (parent) {
+                if (!childrenMap.has(parent)) childrenMap.set(parent, []);
+                childrenMap.get(parent).push(n);
+            } else {
+                roots.push(n);
+            }
+        }
+        for (const list of childrenMap.values()) list.sort((a, b) => a.order - b.order);
+        roots.sort((a, b) => a.order - b.order);
+        const visible = new Set();
+        if (filter === 'all') {
+            for (const n of allNodes) visible.add(n.id);
+        } else {
+            for (const n of allNodes) {
+                if (!(n.lineIds || []).includes(filter)) continue;
+                let cur = n;
+                let guard = 0;
+                while (cur && guard++ < 128) {
+                    visible.add(cur.id);
+                    cur = cur.parentId && nodeMap.has(cur.parentId) ? nodeMap.get(cur.parentId) : null;
+                }
+            }
+        }
+        const visibleRoots = roots.filter((n) => visible.has(n.id));
+        // If a filtered branch's root is outside the filter, still show its top visible node.
+        for (const n of allNodes) {
+            if (!visible.has(n.id)) continue;
+            const p = n.parentId && nodeMap.has(n.parentId) ? nodeMap.get(n.parentId) : null;
+            if (!p || !visible.has(p.id)) visibleRoots.push(n);
+        }
+        const uniqueRoots = [...new Map(visibleRoots.map((n) => [n.id, n])).values()].sort((a, b) => a.order - b.order);
+        const renderNode = (n, depth) => {
             const isPast = n.status === 'past';
             const isOpen = this.local.roadmapOpenId === n.id;
             const isEditing = this.local.roadmapEditId === n.id;
@@ -507,18 +544,23 @@ class AutoDirectorUI {
                     <button type="button" class="ad-mini" data-ad-action="roadmap-discuss" data-id="${esc(n.id)}">讨论调整</button>
                 `}
             </div>`;
-            return `<article class="ad-rm-node ad-rm-${esc(n.status)} ${n.stale ? 'ad-is-stale' : ''} ${n.locked ? 'ad-is-locked' : ''}">
-                <div class="ad-rm-marker">${dots}</div>
-                <div class="ad-rm-body">
-                    <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
-                        <span class="ad-rm-title">${esc(n.title)}</span>
-                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
-                    </button>
-                    <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(n.spoiler || '尚未展开')}</p>
-                    ${isOpen ? actions : ''}
-                </div>
-            </article>`;
-        }).join('') : '<p class="ad-empty">路线图还没有站点。继续聊天，后台会读取原卡并生成可延伸的下一站。</p>';
+            const kids = (childrenMap.get(n.id) || []).filter((k) => visible.has(k.id)).sort((a, b) => a.order - b.order);
+            return `<div class="ad-rm-branch" style="--ad-depth:${depth}">
+                <article class="ad-rm-node ad-rm-${esc(n.status)} ${n.stale ? 'ad-is-stale' : ''} ${n.locked ? 'ad-is-locked' : ''}">
+                    <div class="ad-rm-marker">${dots}</div>
+                    <div class="ad-rm-body">
+                        <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
+                            <span class="ad-rm-title">${esc(n.title)}</span>
+                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                        </button>
+                        <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(n.spoiler || '尚未展开')}</p>
+                        ${isOpen ? actions : ''}
+                    </div>
+                </article>
+                ${kids.length ? `<div class="ad-rm-children">${kids.map((k) => renderNode(k, depth + 1)).join('')}</div>` : ''}
+            </div>`;
+        };
+        const nodeHtml = uniqueRoots.length ? uniqueRoots.map((n) => renderNode(n, 0)).join('') : '<p class="ad-empty">路线图尚未建立。打开有游玩记录的聊天时，后台会先读取角色卡、世界书和聊天记录，再提取真正的路线树；也可以点下方“重新精读世界书”。</p>';
         const ai = hot.arc.authorIntent || {};
         const fit = hot.arc.customFit || {};
         const aiLocked = ai.locked === true;
@@ -616,7 +658,7 @@ class AutoDirectorUI {
         const testing = this.view.apiTest?.kind === 'testing';
         const testResult = this.view.apiTest && !testing
             ? `<div class="ad-test-result ad-test-${esc(this.view.apiTest.kind || 'unknown')}">${esc(this.view.apiTest.message || '')}</div>` : '';
-        const apiForm = api.useSecondary ? `<div class="ad-api-form">
+        const apiForm = `<div class="ad-api-form">
             <label class="ad-label">Base URL</label>
             <input type="text" class="ad-input" data-ad-field="api.baseUrl" data-ad-focus="api.baseUrl" value="${esc(this._fieldValue('api.baseUrl', api.baseUrl))}" placeholder="https://api.deepseek.com" autocomplete="off" spellcheck="false">
             <label class="ad-label">API Key</label>
@@ -634,8 +676,8 @@ class AutoDirectorUI {
             </div>
             <div class="ad-inline-actions"><button type="button" class="ad-btn" data-ad-action="test-api" ${testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试连通性'}</button></div>
             ${testResult}
-            <p class="ad-hint">备用 API 由浏览器直接请求，必须允许 CORS。超时/429/503/CORS 只静默降级，不会弹窗或阻塞聊天。</p>
-        </div>` : '';
+            <p class="ad-hint">AutoDirector 只使用这里配置的独立 API，<strong>不会默认复用酒馆主模型</strong>。如果你不填 Base URL 与 Model，后台编排会静默停用，只保留本地搜索；聊天表面不会受影响。该 API 由浏览器直接请求，必须允许 CORS。</p>
+        </div>`;
         return `<section class="ad-pane ad-pane-settings">
             <section class="ad-card">
                 <div class="ad-card-head"><span class="ad-card-title">核心开关</span></div>
@@ -645,11 +687,7 @@ class AutoDirectorUI {
                 <label class="ad-field-row"><span>判定骰子</span><select class="ad-select" data-ad-select="diceNotify"><option value="silent" ${settings.diceNotify === 'silent' ? 'selected' : ''}>后台静默</option><option value="pop" ${settings.diceNotify === 'pop' ? 'selected' : ''}>关键提示</option><option value="off" ${settings.diceNotify === 'off' ? 'selected' : ''}>关闭提示</option></select></label>
             </section>
             <section class="ad-card">
-                <div class="ad-card-head"><span class="ad-card-title">API 来源</span></div>
-                <div class="ad-api-source">
-                    <button type="button" class="ad-tab-mini ${!api.useSecondary ? 'ad-is-active' : ''}" data-ad-action="set-api-source" data-value="main">使用酒馆当前模型</button>
-                    <button type="button" class="ad-tab-mini ${api.useSecondary ? 'ad-is-active' : ''}" data-ad-action="set-api-source" data-value="secondary">使用备用 API</button>
-                </div>
+                <div class="ad-card-head"><span class="ad-card-title">插件 API（OpenAI 兼容）</span><span class="ad-card-sub">必须自己设置 · 不使用酒馆主 API</span></div>
                 ${apiForm}
             </section>
             <details class="ad-details"><summary>高级设置</summary>
@@ -666,7 +704,7 @@ class AutoDirectorUI {
                     <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="clear-card-data">清空本卡学习数据</button>
                     <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="reset-settings">恢复默认设置</button>
                 </div>
-                <p class="ad-hint">默认只复用当前酒馆模型；备用 API 表单仅在选中时出现。所有学习数据保存在本地酒馆存储。</p>
+                <p class="ad-hint">AutoDirector 使用上方独立 API；不填写时后台编排静默停用。所有学习数据保存在本地酒馆存储。</p>
             </details>
         </section>`;
     }
