@@ -1,0 +1,2397 @@
+/**
+ * AutoDirector entry — mounts UI, binds SillyTavern events and runs all
+ * foreground preparation / background orchestration. Host access goes through
+ * adapter.js; core logic is pure and unit-tested.
+ */
+import * as adapter from './adapter.js';
+import { createUI } from './ui.js';
+import {
+    normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll,
+    LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node,
+} from './schema.js';
+import {
+    findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision,
+    shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue,
+    canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices,
+    makeFallbackCue, pickActor, evaluateIntimateRest,
+} from './engine.js';
+import {
+    buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
+} from './lore.js';
+import { diagnoseBagu } from './bagu.js';
+import { drawFallbackChoices, drawTemplate } from './templates.js';
+import {
+    buildSpineMessages, parseSpineResponse, buildFallbackBootstrap, buildChunkExtractMessages, parseChunkExtractResponse,
+    formatChunkNotes, buildEventBatchMessages, parseEventBatchResponse, buildReplanMessages, applyReplanResponse,
+    buildCombinedMessages, parseCombinedResponse, selectCombinedInputs, buildDirectorChatMessages, parseDirectorChatResponse,
+    buildL1RerollMessages, applyL1RerollResult, createDirectorLock, createDirectorRunner, invalidateDirectorLock,
+} from './director.js';
+import {
+    appendFeedback, makeFloorFeedback, makeDirectFeedback, makeDirectorPreferenceFeedback, makeInferredCandidateFeedback, normalizeFeedbackQueue,
+    normalizeTaste, normalizePlayProfile, normalizeCustomFit, normalizeDeckTilt, normalizeDismissedGuesses, TASTE_CATEGORIES,
+    applyProfileUpdate, applyProfileReview, commitProfileReview, buildLocalCustomFit, mergeCustomFit, updateProfileField, dismissProfileGuess,
+    promoteProfileToGlobal, promoteToGlobal, buildProfileReviewMessages, buildTasteDistillMessages, applyTastePatches,
+    updateTasteRule, deleteTasteRule, toggleTastePinned, positiveStyleRules, mergedTasteRules, importTasteBundle, exportTasteBundle,
+    isSubstantivePlayerInput, extractUserDelta, summarizeCustomInput, mapChoiceTone, summarizeOutcome, makeBehaviorRecord,
+    textSig, reconcileBehaviorDigest, rollbackBehaviorDigest, appendBehaviorDigest, DISTILL_THRESHOLD, emptyPlayProfile,
+} from './taste.js';
+
+function mergeDeep(base, patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return patch;
+    const out = (base && typeof base === 'object' && !Array.isArray(base)) ? { ...base } : {};
+    for (const [k, v] of Object.entries(patch)) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = mergeDeep(out[k], v);
+        else out[k] = v;
+    }
+    return out;
+}
+
+function logUnexpected(context, e) {
+    console.warn(`[AutoDirector] ${context}`, e);
+}
+
+function tasteErrorText(reason) {
+    if (reason === 'duplicate') return '已有相同规则，未覆盖。';
+    if (reason === 'empty-rule') return '规则不能为空。';
+    if (reason === 'bad-category') return '规则分类不合法。';
+    return '规则未能保存。';
+}
+
+export class AutoDirectorApp {
+    constructor() {
+        this.settings = normalizeSettings(adapter.readGlobalSettings() || {});
+        this.hot = normalizeHotState({});
+        this.cold = normalizeColdState(adapter.readChatCold() || {});
+        this.chatId = '';
+        this.charInfo = null;
+        this.coreCastCount = 1;
+        this.directorLock = createDirectorLock();
+        this.privateLock = createDirectorLock();
+        this.tasteLock = createDirectorLock();
+        this.dailyRunner = createDirectorRunner({
+            lock: this.directorLock,
+            callLLM: (req) => adapter.callLLM({ ...req, settings: this.settings }),
+        });
+        this.privateRunner = createDirectorRunner({
+            lock: this.privateLock,
+            callLLM: (req) => adapter.callLLM({ ...req, settings: this.settings }),
+        });
+        this.tasteRunner = createDirectorRunner({
+            lock: this.tasteLock,
+            callLLM: (req) => adapter.callLLM({ ...req, settings: this.settings }),
+        });
+
+        this.cardTaste = normalizeTaste({});
+        this.cardProfile = normalizePlayProfile({});
+        this.tasteBusy = false;
+        this.tasteOp = 0;
+        this.autoTasteTimer = null;
+        this.profileAutoRunning = false;
+        this.tasteNotice = null;
+
+        this.pendingTurn = null;
+        this.generationNonce = 0;
+        this.preparedNonce = -1;
+        this.baguNote = '';
+        this.wishDirty = false;
+        this.skipNextRoll = false;
+        this.pendingChoiceId = null;
+        this.lastChoiceBase = '';
+        this.autoTurns = 0;
+        this.autoTimer = null;
+        this.wishTimer = null;
+        this.lastTurn = null;
+        this.lastFinalizedKey = '';
+        this.lastSnapshotFloor = null;
+        this.lastWorldEntries = [];
+
+        this.dailyOp = 0;
+        this.privateOp = 0;
+        this.dailyBusyKind = null;
+        this.dailyOwner = null;
+        this.privateBusy = false;
+        this.dailyIdleWaiters = [];
+        this.deepRunning = false;
+
+        this.listeners = new Set();
+        this.emitQueued = false;
+        this.ui = null;
+        this.started = false;
+        this.status = { text: '就绪', kind: 'idle', at: 0 };
+        this.privateError = null;
+        this.apiTest = null;
+        this._interceptor = null;
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Pub/sub + view                                               */
+    /* ------------------------------------------------------------ */
+
+    subscribe(listener) {
+        this.listeners.add(listener);
+        return () => this.listeners.delete(listener);
+    }
+
+    emit() {
+        if (this.emitQueued) return;
+        this.emitQueued = true;
+        queueMicrotask(() => {
+            this.emitQueued = false;
+            const view = this.getView();
+            for (const fn of [...this.listeners]) {
+                try { fn(view); } catch (e) { logUnexpected('listener', e); }
+            }
+        });
+    }
+
+    getView() {
+        return {
+            settings: this.settings,
+            hot: this.hot,
+            cold: this.cold,
+            cardTaste: this.cardTaste,
+            cardProfile: this.cardProfile,
+            tasteBusy: this.tasteBusy,
+            tasteNotice: this.tasteNotice,
+            feedbackCount: Array.isArray(this.cold.feedbackQueue) ? this.cold.feedbackQueue.length : 0,
+            characters: this.charInfo,
+            chatId: this.chatId,
+            busyKind: this.dailyBusyKind,
+            privateBusy: this.privateBusy,
+            status: this.status,
+            privateError: this.privateError,
+            apiTest: this.apiTest,
+            pendingChoiceId: this.pendingChoiceId,
+            skipNextRoll: this.skipNextRoll,
+            autoTurns: this.autoTurns,
+            maxAutoTurns: getAutoTurnLimit(this.settings),
+            stateFloor: this.stateFloor(),
+            hasMessages: adapter.getChat().length > 0,
+        };
+    }
+
+    setStatus(text, kind = 'idle') {
+        this.status = { text, kind, at: Date.now() };
+        this.emit();
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Boot / host events                                           */
+    /* ------------------------------------------------------------ */
+
+    start() {
+        if (this.started) return this;
+        this.started = true;
+        this.hot = normalizeHotState(this.hot);
+        this.cold = normalizeColdState(this.cold);
+        this.charInfo = adapter.readCharacterCards();
+        this.coreCastCount = this.charInfo.coreCastCount;
+        adapter.writeGlobalSettings(this.settings);
+        void adapter.persistSettings();
+        adapter.registerFloorFeedback({
+            onFeedback: (payload) => this.rateFloor(payload?.floorId, payload?.verdict, payload?.note),
+            getState: (floorId) => {
+                const entry = normalizeFeedbackQueue(this.cold.feedbackQueue)
+                    .find((e) => (e.kind === 'floor_up' || e.kind === 'floor_down') && e.floorId === Number(floorId));
+                return entry ? { verdict: entry.kind === 'floor_up' ? 'up' : 'down', note: entry.note } : null;
+            },
+        });
+        this.hydrateFromChat({ silent: true });
+        this.ui = createUI(this);
+        this.ui.mount();
+        this.bindEvents();
+        this.registerInterceptor();
+        this.emit();
+        return this;
+    }
+
+    bindEvents() {
+        const es = adapter.getEventSource();
+        const ev = adapter.getEvents();
+        if (!es || !ev) {
+            console.warn('[AutoDirector] eventSource/event_types unavailable; extension runs in reduced mode');
+            return;
+        }
+        const on = (name, fn) => { if (ev[name]) es.on(ev[name], fn); };
+        on('CHAT_CHANGED', () => this.onChatChanged());
+        on('CHAT_LOADED', () => this.onChatChanged());
+        on('GENERATION_STARTED', (type, options, dryRun) => this.onGenerationStarted(type, options, dryRun));
+        on('GENERATION_STOPPED', () => this.onGenerationStopped());
+        on('MESSAGE_SENT', () => this.onMessageSent());
+        on('MESSAGE_RECEIVED', (id, type) => {
+            void this.finalizeMessage(id, type).catch((e) => logUnexpected('finalizeMessage', e));
+        });
+        for (const name of ['MESSAGE_DELETED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'CHAT_DELETED', 'GROUP_CHAT_DELETED']) {
+            on(name, () => this.onChatMutated());
+        }
+        on('CHARACTER_MESSAGE_RENDERED', () => { try { adapter.decorateRollTags(); this.ui?.scheduleDockRetry?.(); } catch { /* noop */ } });
+        on('USER_MESSAGE_RENDERED', () => { try { adapter.decorateRollTags(); } catch { /* noop */ } });
+        on('MORE_MESSAGES_LOADED', () => { try { adapter.decorateRollTags(); } catch { /* noop */ } });
+        on('CHAT_CHANGED', () => { try { adapter.decorateRollTags(); } catch { /* noop */ } });
+        // Older hosts without the native interceptor path use the pre-generation event.
+        if (!adapter.capabilities.generateRaw) {
+            on('GENERATION_AFTER_COMMANDS', (type, _options, dryRun) => {
+                if (dryRun || !type || type === 'quiet') return;
+                this.onInterceptor(type);
+            });
+        }
+    }
+
+    onChatChanged() {
+        this.dailyRunner.abort();
+        this.privateRunner.abort();
+        this.hydrateFromChat();
+    }
+
+    onGenerationStarted(type, _options, dryRun) {
+        if (dryRun) return;
+        if (!type) return;
+        if (type === 'quiet') return;
+        this.generationNonce++;
+        this.preparedNonce = -1;
+        this.pendingTurn = null;
+        this.cancelAutoTimer();
+        this.cancelWishTimer();
+        this.cancelAutoTasteTimer();
+        try { this.dailyRunner.abort(); } catch { /* noop */ }
+        try { this.tasteRunner.abort(); } catch { /* noop */ }
+        if (['swipe', 'regenerate'].includes(type)) {
+            this.rollbackBehaviorFrom(adapter.getChat().length - 1);
+        }
+        adapter.clearActorPrompt();
+        this.alignLocks();
+        this.emit();
+    }
+
+    onGenerationStopped() {
+        adapter.clearActorPrompt();
+        this.cancelAutoTimer();
+        this.pendingTurn = null;
+        this.preparedNonce = -1;
+        this.autoTurns = 0;
+        this.emit();
+    }
+
+    onMessageSent() {
+        this.autoTurns = 0;
+        this.cancelAutoTimer();
+        this.cancelWishTimer();
+        this.cancelAutoTasteTimer();
+        try { this.dailyRunner.abort(); } catch { /* noop */ }
+        try { this.tasteRunner.abort(); } catch { /* noop */ }
+        this.alignLocks();
+        this.emit();
+    }
+
+    onChatMutated() {
+        if (adapter.isGenerating()) {
+            this.dailyRunner.abort();
+            this.privateRunner.abort();
+            this.tasteRunner.abort();
+            this.alignLocks();
+            this.emit();
+            return;
+        }
+        this.dailyRunner.abort();
+        this.privateRunner.abort();
+        this.tasteRunner.abort();
+        this.hydrateFromChat();
+    }
+
+    registerInterceptor() {
+        if (this._interceptor) return;
+        this._interceptor = (coreChat, contextSize, abort, type) => {
+            try {
+                this.onInterceptor(type);
+            } catch (e) {
+                logUnexpected('generation interceptor', e);
+                adapter.clearActorPrompt();
+            }
+        };
+        try {
+            globalThis.AutoDirectorGenerateInterceptor = this._interceptor;
+        } catch (e) {
+            logUnexpected('registerInterceptor', e);
+        }
+    }
+
+    onInterceptor(type) {
+        if (!type) return;
+        if (type === 'quiet' || type === 'impersonate' || type === 'first_message') return;
+        if (!this.settings.enabled) {
+            adapter.clearActorPrompt();
+            return;
+        }
+        if (this.pendingTurn && this.pendingTurn.nonce === this.generationNonce) return;
+        if (this.preparedNonce === this.generationNonce) return;
+        try {
+            this.prepareTurn(type);
+        } catch (e) {
+            logUnexpected('prepareTurn', e);
+            adapter.clearActorPrompt();
+        }
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Context, locks, hydration                                    */
+    /* ------------------------------------------------------------ */
+
+    stateFloor() {
+        const chat = adapter.getChat();
+        for (let i = chat.length - 1; i >= 0; i--) {
+            const m = chat[i];
+            if (m && !m.is_user && !m.is_system) return i;
+        }
+        return -1;
+    }
+
+    alignLocks() {
+        const chatId = adapter.getChatId();
+        const floorId = this.stateFloor();
+        this.chatId = chatId;
+        invalidateDirectorLock(this.directorLock, { chatId, floorId });
+        invalidateDirectorLock(this.privateLock, { chatId, floorId });
+        invalidateDirectorLock(this.tasteLock, { chatId, floorId });
+        return { chatId, floorId };
+    }
+
+    isContext(chatId, floorId) {
+        return this.chatId === chatId
+            && this.directorLock.chatId === chatId
+            && this.directorLock.floorId === floorId
+            && Number.isInteger(floorId) && floorId >= 0;
+    }
+
+    prepareContext() {
+        const chatId = adapter.getChatId();
+        const floorId = this.stateFloor();
+        this.chatId = chatId;
+        if (this.directorLock.chatId !== chatId || this.directorLock.floorId !== floorId) {
+            invalidateDirectorLock(this.directorLock, { chatId, floorId });
+            invalidateDirectorLock(this.privateLock, { chatId, floorId });
+            invalidateDirectorLock(this.tasteLock, { chatId, floorId });
+        }
+        return { chatId, floorId, ok: floorId >= 0 };
+    }
+
+    hydrateFromChat({ silent = false } = {}) {
+        this.cancelAutoTimer();
+        this.cancelWishTimer();
+        this.cancelAutoTasteTimer();
+        try { this.tasteRunner.abort(); } catch { /* noop */ }
+        this.tasteOp++;
+        this.tasteBusy = false;
+        this.chatId = adapter.getChatId();
+        this.charInfo = adapter.readCharacterCards();
+        this.coreCastCount = this.charInfo.coreCastCount;
+        this.cold = normalizeColdState(adapter.readChatCold() || {});
+        const chat = adapter.getChat();
+        // Card-scoped profile/taste live in the character card when available;
+        // the cold metadata copy is the fallback for groups/older hosts.
+        this.cardTaste = normalizeTaste(adapter.readCardTaste() || this.cold.cardTaste || {});
+        this.cardProfile = normalizePlayProfile(adapter.readCardProfile() || this.cold.cardProfile || {});
+        this.cold.cardTaste = deepClone(this.cardTaste);
+        this.cold.cardProfile = deepClone(this.cardProfile);
+        const reconciled = reconcileBehaviorDigest({
+            digest: this.cold.behaviorDigest, turnsSinceProfile: this.cold.turnsSinceProfile, messages: chat,
+        });
+        this.cold.behaviorDigest = reconciled.digest;
+        this.cold.turnsSinceProfile = reconciled.turnsSinceProfile;
+        const found = findLatestSnapshot(chat);
+        this.hot = fitSnapshot(found ? found.snapshot : defaultHotState());
+        this.hot.castFocus = resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
+        this.lastSnapshotFloor = found ? found.index : null;
+        this.pendingTurn = null;
+        this.preparedNonce = -1;
+        this.baguNote = '';
+        this.autoTurns = 0;
+        this.lastTurn = null;
+        this.lastFinalizedKey = '';
+        this.skipNextRoll = false;
+        this.pendingChoiceId = null;
+        this.lastChoiceBase = '';
+        this.privateError = null;
+        if (chat.length > 0 && this.settings.showChoicesBar) this.seedChoicesInMemory();
+        this.alignLocks();
+        adapter.decorateRollTags();
+        if (!silent) this.emit();
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Choices / hot persistence                                    */
+    /* ------------------------------------------------------------ */
+
+    /** Fill missing choices locally (cheap, zero-token). Does not call an LLM. */
+    seedChoicesInMemory() {
+        if (!this.settings.showChoicesBar) {
+            if (this.hot.choices.length) {
+                this.hot = fitSnapshot({ ...this.hot, choices: [] });
+                return true;
+            }
+            return false;
+        }
+        if (this.hot.choices.length >= LIMITS.choicesMin) return false;
+        const settings = this.settings;
+        const rng = Math.random;
+        const fallback = drawFallbackChoices({ hot: this.hot, settings, rng, count: LIMITS.choicesMax });
+        const merged = sanitizeChoices([...this.hot.choices, ...fallback], {
+            hot: this.hot, settings, futureQueue: this.hot.queue, ensureMinimum: false, rng,
+        });
+        this.hot = fitSnapshot({ ...this.hot, choices: merged.slice(0, LIMITS.choicesMax) });
+        return true;
+    }
+
+    ensureChoicesMinimum({ persist = false } = {}) {
+        const changed = this.seedChoicesInMemory();
+        if (changed && persist) this.persistHot();
+        return changed;
+    }
+
+    /** Persist the current hot snapshot to the latest AI floor and save the chat. */
+    persistHot({ hot = null, floor = null, save = true } = {}) {
+        if (hot) this.hot = fitSnapshot(hot);
+        const target = floor !== null ? floor : this.stateFloor();
+        let ok = false;
+        if (target !== null && target >= 0) {
+            ok = adapter.writeSnapshotAt(target, this.hot);
+            if (ok) this.lastSnapshotFloor = target;
+        }
+        adapter.writeChatCold(this.cold);
+        if (save) void adapter.persistChat();
+        this.emit();
+        return ok;
+    }
+
+    preemptDailyForEdit() {
+        this.cancelWishTimer();
+        try { this.dailyRunner.abort(); } catch { /* noop */ }
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Foreground preparation (send-time, millisecond budget)       */
+    /* ------------------------------------------------------------ */
+
+    prepareTurn(type) {
+        const chat = adapter.getChat();
+        const chatId = adapter.getChatId();
+        this.chatId = chatId;
+        const last = chat[chat.length - 1] || null;
+        const isRewrite = ['swipe', 'regenerate', 'continue'].includes(type);
+        const autoRound = type === 'normal' && !!last && !last.is_user && !last.is_system;
+        const excludeIndex = isRewrite ? chat.length - 1 : null;
+        const found = findLatestSnapshot(chat, { excludeIndex });
+        this.cold = normalizeColdState(adapter.readChatCold() || this.cold);
+        const base = found ? found.snapshot : normalizeHotState(this.hot);
+
+        let input = '';
+        if (autoRound) {
+            input = '';
+        } else if (type === 'normal') {
+            input = last && last.is_user ? String(last.mes ?? '') : '';
+        } else {
+            for (let i = chat.length - 2; i >= 0; i--) {
+                if (chat[i]?.is_user) {
+                    input = String(chat[i].mes ?? '');
+                    break;
+                }
+            }
+        }
+        const shortInput = autoRound ? true : (isShortInputSafe(input));
+
+        const decision = decideTurnRoll({
+            hot: base, settings: this.settings, input, pendingChoiceId: this.pendingChoiceId,
+            skipRoll: this.skipNextRoll, autoRound, rng: Math.random,
+        });
+        let hotForTurn = applyTurnDecision(base, decision);
+        hotForTurn.castFocus = resolveCastFocus({ hot: hotForTurn, settings: this.settings, coreCastCount: this.coreCastCount });
+        const restEval = evaluateIntimateRest(hotForTurn, { settings: this.settings, input, wish: hotForTurn.wish, choice: decision.choice });
+
+        let cue = null;
+        let consumedQueue = false;
+        let usedFallback = false;
+        if (hotForTurn.queue.length) {
+            cue = hotForTurn.queue[0];
+            hotForTurn.queue = hotForTurn.queue.slice(1);
+            consumedQueue = true;
+        } else if (hotForTurn.pace.flatStreak >= 2 || autoRound) {
+            const fallback = makeFallbackCue({ hot: hotForTurn, settings: this.settings, rng: Math.random, focus: hotForTurn.castFocus });
+            if (fallback?.cue) {
+                cue = fallback;
+                usedFallback = true;
+            }
+        }
+
+        // Per-floor feedback context (which cue/choice produced this reply).
+        hotForTurn.turn = {
+            cueType: cue?.type || null,
+            choiceTone: decision.choice ? mapChoiceTone(decision.choice.tone) : null,
+            choiceLabel: decision.choice?.label || null,
+            sceneTag: hotForTurn.antiRepeat.recentScenes.slice(-1)[0] || null,
+        };
+
+        const actor = pickActor(hotForTurn, cue?.cue || '');
+        const dislikes = mergedTasteRules(this.cardTaste, this.settings.globalTaste, 'dislikes').map((r) => r.rule);
+        const stylePrefs = positiveStyleRules(this.cardTaste, this.settings.globalTaste, 2);
+        const prompt = buildActorPrompt({
+            cue: cue?.cue || '', hot: hotForTurn, settings: this.settings, actorName: actor?.name || null,
+            futureQueue: hotForTurn.queue, baguNote: this.baguNote, roll: decision.roll,
+            shortInput: shortInput || autoRound, autoRound, intimateRest: restEval.active,
+            stylePrefs, dislikes,
+        });
+        if (prompt) adapter.setActorPrompt(prompt);
+        else adapter.clearActorPrompt();
+
+        // High-signal behaviour record (0 token). Pure continue/empty/auto-play
+        // turns are not recorded and do not advance the profile counter.
+        let behavior = null;
+        if (!autoRound) {
+            if (decision.choice) {
+                behavior = {
+                    substantive: true,
+                    choiceTone: mapChoiceTone(decision.choice.tone),
+                    userDelta: extractUserDelta(decision.choice.text, input),
+                };
+            } else if (isSubstantivePlayerInput(input)) {
+                behavior = { substantive: true, choiceTone: 'custom', userDelta: summarizeCustomInput(input) };
+            }
+        }
+
+        const fitted = fitSnapshot(hotForTurn);
+        this.pendingTurn = {
+            nonce: this.generationNonce, chatId, type, hotForTurn: fitted, prompt, decision,
+            cueType: cue?.type || null, cueStop: cue?.stop === true, cueUsed: !!cue, consumedQueue,
+            usedFallback, shortInput: shortInput || autoRound, autoRound, restActive: restEval.active, input, behavior,
+        };
+        this.preparedNonce = this.generationNonce;
+
+        this.skipNextRoll = false;
+        this.pendingChoiceId = null;
+        this.lastChoiceBase = '';
+        this.emit();
+        if (decision.roll) {
+            try { this.ui?.showRoll?.(decision.roll, { animate: this.settings.diceAnim }); } catch (e) { logUnexpected('showRoll', e); }
+        }
+        return this.pendingTurn;
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Message finalisation                                         */
+    /* ------------------------------------------------------------ */
+
+    async finalizeMessage(messageId, type) {
+        if (!this.settings.enabled) {
+            adapter.clearActorPrompt();
+            return;
+        }
+        const chat = adapter.getChat();
+        const chatId = adapter.getChatId();
+        const id = Number(messageId);
+        const msg = chat[id];
+        if (!msg || msg.is_user) return;
+        const allowed = ['normal', 'swipe', 'regenerate', 'continue', 'first_message'];
+        if (!allowed.includes(type)) return;
+
+        let turn = this.pendingTurn;
+        if (turn && (turn.chatId !== chatId || turn.nonce !== this.generationNonce || !['normal', 'swipe', 'regenerate', 'continue'].includes(type))) {
+            turn = null;
+        }
+        if (!turn && type === 'first_message') {
+            adapter.clearActorPrompt();
+            adapter.decorateRollTags();
+            return;
+        }
+        if (!turn && type !== 'normal' && type !== 'swipe' && type !== 'regenerate' && type !== 'continue') return;
+
+        const swipeId = Number.isInteger(msg.swipe_id) ? msg.swipe_id : 0;
+        const key = `${chatId}:${id}:${type}:${swipeId}`;
+        if (!turn && this.lastFinalizedKey === key) return;
+        this.lastFinalizedKey = key;
+
+        let baseHot;
+        if (turn) {
+            baseHot = turn.hotForTurn;
+        } else {
+            const found = findLatestSnapshot(chat, { excludeIndex: id });
+            baseHot = found ? found.snapshot : normalizeHotState(this.hot);
+        }
+
+        const post = postGenerationUpdate(baseHot, { cueUsed: !!turn?.cueUsed, cueType: turn?.cueType || null });
+        let hot = post.hot;
+        hot.lastRoll = turn?.decision?.roll ? normalizeRoll(turn.decision.roll) : null;
+        const chosen = turn?.decision?.choice || null;
+        hot.turn = {
+            cueType: turn?.cueType || null,
+            choiceTone: chosen ? mapChoiceTone(chosen.tone) : null,
+            choiceLabel: chosen?.label || null,
+            sceneTag: hot.antiRepeat.recentScenes.slice(-1)[0] || null,
+        };
+        // Ensure the turn context cannot drift to null before fitSnapshot.
+        if (!hot.turn.cueType && !hot.turn.choiceTone && !hot.turn.choiceLabel && !hot.turn.sceneTag) hot.turn = null;
+        this.hot = hot;
+        this.cold = normalizeColdState(adapter.readChatCold() || this.cold);
+        this.cold.cardTaste = deepClone(this.cardTaste);
+        this.cold.cardProfile = deepClone(this.cardProfile);
+        this.pendingTurn = null;
+
+        // Local writing-health scan (current reply + previous for class-5 repetition).
+        const prevText = getRecentAssistantTexts(chat.slice(0, id), 1)[0] || '';
+        const currentText = String(msg.mes ?? '');
+        let baguNote = '';
+        try {
+            baguNote = diagnoseBagu(currentText, { previousText: prevText }).note;
+        } catch (e) {
+            logUnexpected('bagu', e);
+        }
+
+        // Memory-style behaviour digest (0 token): only substantive player input
+        // or an explicitly selected Galgame option is recorded.
+        if (turn?.behavior?.substantive) {
+            try {
+                const outcome = summarizeOutcome({
+                    assistantText: currentText,
+                    choiceLabel: chosen?.label || '',
+                    roll: turn.decision?.roll || null,
+                });
+                const record = makeBehaviorRecord({
+                    turn: id,
+                    choiceTone: turn.behavior.choiceTone,
+                    userDelta: turn.behavior.userDelta,
+                    outcome,
+                    sig: textSig(currentText),
+                });
+                if (record) {
+                    const appended = appendBehaviorDigest(this.cold.behaviorDigest, record);
+                    this.cold.behaviorDigest = appended.digest;
+                    this.cold.turnsSinceProfile = Math.min(999, (this.cold.turnsSinceProfile || 0) + 1);
+                }
+            } catch (e) {
+                logUnexpected('behaviorDigest', e);
+            }
+        }
+
+        this.hot = fitSnapshot({ ...hot, castFocus: resolveCastFocus({ hot, settings: this.settings, coreCastCount: this.coreCastCount }) });
+        adapter.clearActorPrompt();
+        adapter.writeSnapshotAt(id, this.hot);
+        adapter.writeChatCold(this.cold);
+        this.lastSnapshotFloor = id;
+        this.lastFinalizedKey = key;
+        this.baguNote = baguNote;
+        this.lastTurn = {
+            stop: turn?.cueStop === true,
+            cueUsed: !!turn?.cueUsed,
+            cueType: turn?.cueType || null,
+            choiceTone: chosen ? mapChoiceTone(chosen.tone) : null,
+            choiceLabel: chosen?.label || null,
+            type,
+            intimateContinuation: turn?.decision?.intimateContinuation === true,
+            rolled: !!turn?.decision?.roll,
+        };
+        this.alignLocks();
+        adapter.decorateRollTags();
+        this.emit();
+        try { await adapter.persistChat(); } catch { /* silent */ }
+
+        if (this.chatId !== chatId) return;
+
+        let mode = null;
+        let triggerReason = '';
+        if (needsBootstrap(this.hot, this.cold)) {
+            mode = 'deep';
+        } else {
+            const trigger = shouldRunDirector({
+                hot: this.hot, cold: this.cold, settings: this.settings,
+                force: this.wishDirty, forceReason: 'wish',
+            });
+            if (trigger.run) {
+                mode = trigger.reason === 'bootstrap' ? 'deep' : 'combined';
+                triggerReason = trigger.reason;
+            }
+        }
+
+        // The auto-play timer is armed now; it waits briefly for background work.
+        this.scheduleAutoTurn({ delay: 1000 });
+        if (mode === 'deep') {
+            void this.runDeepRead({ reread: false }).catch((e) => logUnexpected('runDeepRead', e));
+        } else if (mode === 'combined') {
+            void this.runCombined({ reason: triggerReason, force: this.wishDirty }).catch((e) => logUnexpected('runCombined', e));
+        }
+        // Low-frequency background learning; never blocks or pops up.
+        void this.runAutoTasteJobs({ skipProfile: mode === 'combined' });
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Taste / profile / customFit learning                         */
+    /* ------------------------------------------------------------ */
+
+    getTasteContext() {
+        const cardTaste = normalizeTaste(this.cardTaste);
+        const globalTaste = normalizeTaste(this.settings.globalTaste);
+        return {
+            cardTaste, globalTaste,
+            likes: mergedTasteRules(cardTaste, globalTaste, 'likes'),
+            dislikes: mergedTasteRules(cardTaste, globalTaste, 'dislikes'),
+            stylePref: positiveStyleRules(cardTaste, globalTaste, 6),
+        };
+    }
+
+    getProfileContext() {
+        const sb = this.cold.storyBible || {};
+        return {
+            behaviorDigest: this.cold.behaviorDigest,
+            cardProfile: this.cardProfile,
+            globalProfile: this.settings.globalProfile,
+            dismissedGuesses: this.cold.dismissedGuesses,
+            authorIntent: this.hot.arc.authorIntent,
+            storyBible: {
+                authorIntent: sb.authorIntent || this.hot.arc.authorIntent,
+                summary: sb.summary || '', coreRules: sb.coreRules || [], hooks: sb.hooks || [],
+                relationMap: sb.relationMap || '',
+            },
+            customFit: this.hot.arc.customFit,
+        };
+    }
+
+    setCardTaste(taste, { persist = true, emit = true } = {}) {
+        this.cardTaste = normalizeTaste(taste);
+        this.cold.cardTaste = deepClone(this.cardTaste);
+        if (persist) {
+            adapter.writeChatCold(this.cold);
+            void adapter.writeCardTaste(this.cardTaste);
+            void adapter.persistChat();
+        }
+        if (emit) this.emit();
+    }
+
+    setCardProfile(profile, { persist = true, emit = true } = {}) {
+        this.cardProfile = normalizePlayProfile(profile);
+        this.cold.cardProfile = deepClone(this.cardProfile);
+        if (persist) {
+            adapter.writeChatCold(this.cold);
+            void adapter.writeCardProfile(this.cardProfile);
+            void adapter.persistChat();
+        }
+        if (emit) this.emit();
+    }
+
+    setGlobalTaste(taste) {
+        this.settings = normalizeSettings({ ...this.settings, globalTaste: normalizeTaste(taste) });
+        adapter.writeGlobalSettings(this.settings);
+        void adapter.persistSettings();
+        this.emit();
+    }
+
+    setGlobalProfile(profile) {
+        this.settings = normalizeSettings({ ...this.settings, globalProfile: normalizePlayProfile(profile) });
+        adapter.writeGlobalSettings(this.settings);
+        void adapter.persistSettings();
+        this.emit();
+    }
+
+    recordEditFeedback(kind, before, after, note = '') {
+        if (String(before ?? '') === String(after ?? '')) return false;
+        const entry = makeDirectFeedback({ kind, before, after, note, scope: 'card' });
+        if (!entry) return false;
+        const res = appendFeedback(this.cold.feedbackQueue, entry);
+        if (!res.entry) return false;
+        this.cold.feedbackQueue = res.queue;
+        this.scheduleTasteAuto();
+        return true;
+    }
+
+    rollbackBehaviorFrom(fromTurn) {
+        const res = rollbackBehaviorDigest({
+            digest: this.cold.behaviorDigest, turnsSinceProfile: this.cold.turnsSinceProfile, fromTurn,
+        });
+        if (!res.removed) return false;
+        this.cold.behaviorDigest = res.digest;
+        this.cold.turnsSinceProfile = res.turnsSinceProfile;
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        return true;
+    }
+
+    floorSnapshot(message) {
+        return message?.extra?.autoDirector
+            || message?.swipe_info?.[Number.isInteger(message?.swipe_id) ? message.swipe_id : 0]?.extra?.autoDirector
+            || null;
+    }
+
+    /** Explicit floor microtag feedback; ordinary swipes never call this. */
+    rateFloor(floorId, verdict, note = null) {
+        const id = Number(floorId);
+        const chat = adapter.getChat();
+        const message = chat[id];
+        if (!message || message.is_user || !['up', 'down'].includes(verdict)) return false;
+        const snap = this.floorSnapshot(message);
+        const latest = id === this.stateFloor();
+        const fallback = latest && this.lastTurn ? {
+            cueType: this.lastTurn.cueType || null,
+            choiceTone: this.lastTurn.choiceTone || null,
+            choiceLabel: this.lastTurn.choiceLabel || null,
+            sceneTag: this.hot.antiRepeat.recentScenes.slice(-1)[0] || null,
+        } : null;
+        const ctx = snap?.turn || fallback || {};
+        const textSlice = Array.from(String(message.mes ?? '').replace(/\s+/g, ' ').trim()).slice(0, 80).join('');
+        const entry = makeFloorFeedback({
+            verdict, note: note ?? '', floorId: id,
+            cueType: ctx.cueType || null,
+            choiceTone: ctx.choiceTone || null,
+            choiceLabel: ctx.choiceLabel || null,
+            sceneTag: ctx.sceneTag || snap?.antiRepeat?.recentScenes?.slice(-1)[0] || null,
+            textSlice,
+        });
+        if (!entry) return false;
+        const res = appendFeedback(this.cold.feedbackQueue, entry);
+        if (!res.entry) return false;
+        this.cold.feedbackQueue = res.queue;
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.tasteNotice = null;
+        this.scheduleTasteAuto();
+        this.emit();
+        return true;
+    }
+
+    cancelAutoTasteTimer() {
+        if (this.autoTasteTimer) {
+            clearTimeout(this.autoTasteTimer);
+            this.autoTasteTimer = null;
+        }
+    }
+
+    scheduleTasteAuto(delay = 5000) {
+        if (!this.settings.enabled || (this.cold.feedbackQueue?.length || 0) < DISTILL_THRESHOLD) return;
+        this.cancelAutoTasteTimer();
+        this.autoTasteTimer = setTimeout(() => {
+            this.autoTasteTimer = null;
+            void this.maybeAutoDistill();
+        }, Math.max(300, delay));
+    }
+
+    async maybeAutoDistill() {
+        if (!this.settings.enabled || this.tasteBusy) return false;
+        if ((this.cold.feedbackQueue?.length || 0) < DISTILL_THRESHOLD) return false;
+        if (this.dailyBusyKind) await this.waitForDailyIdle(6000);
+        if (this.dailyBusyKind || this.tasteBusy || adapter.isGenerating()) return false;
+        return this.distillTaste({ manual: false });
+    }
+
+    /** Sequential low-frequency auto jobs: review first, then distill. */
+    async runAutoTasteJobs({ skipProfile = false } = {}) {
+        if (!this.settings.enabled) return;
+        if (this.dailyBusyKind) await this.waitForDailyIdle(6000);
+        if (this.tasteBusy || this.dailyBusyKind) return;
+        if (!skipProfile && this.settings.autoAnalyzeProfile
+            && (this.cold.turnsSinceProfile || 0) >= 8 && (this.cold.behaviorDigest?.length || 0) >= 2) {
+            await this.reviewProfile({ manual: false, tune: false });
+        }
+        if (this.tasteBusy) return;
+        if ((this.cold.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD) await this.distillTaste({ manual: false });
+    }
+
+    async distillTaste({ manual = false } = {}) {
+        if (!this.settings.enabled || this.tasteBusy) return false;
+        let queue = normalizeFeedbackQueue(this.cold.feedbackQueue);
+        if (!queue.length || (!manual && queue.length < DISTILL_THRESHOLD)) return false;
+        if (this.dailyBusyKind) {
+            const idle = await this.waitForDailyIdle(6000);
+            if (!idle) {
+                this.tasteNotice = { kind: 'warn', text: '后台正忙，稍后再沉淀口味。' };
+                this.emit();
+                return false;
+            }
+        }
+        if (this.tasteBusy) return false;
+        const chatId = adapter.getChatId();
+        const floorId = this.stateFloor();
+        if (!chatId || floorId < 0) return false;
+        if (this.tasteLock.chatId !== chatId || this.tasteLock.floorId !== floorId) {
+            invalidateDirectorLock(this.tasteLock, { chatId, floorId });
+        }
+        const consumedIds = queue.map((e) => e.id);
+        const built = buildTasteDistillMessages({ cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste, feedbackQueue: queue });
+        const opId = ++this.tasteOp;
+        this.tasteBusy = true;
+        this.tasteNotice = { kind: 'info', text: '正在沉淀口味…' };
+        this.emit();
+        try {
+            const out = await this.tasteRunner.run({
+                chatId, floorId, request: { ...built, purpose: 'taste', minTokens: 1000 },
+            });
+            if (opId !== this.tasteOp) return false;
+            if (!out || out.stale || out.aborted) return false;
+            if (out.error) {
+                this.tasteNotice = { kind: 'warn', text: '口味沉淀失败（超时/服务错误），反馈已保留。' };
+                this.markBackgroundError(out.error, '口味沉淀');
+                return false;
+            }
+            const parsed = repairJson(out.result);
+            const patches = isPlainObject(parsed?.patches) ? parsed.patches : parsed;
+            const result = applyTastePatches(this.cardTaste, patches);
+            const allEmpty = isPlainObject(patches)
+                && TASTE_CATEGORIES.every((cat) => Array.isArray(patches[cat]) && patches[cat].length === 0);
+            if (!result.valid || (!result.applied.length && !allEmpty)) {
+                this.tasteNotice = { kind: 'warn', text: '蒸馏结果没有可用的规则 JSON，反馈已保留。' };
+                return false;
+            }
+            const consumed = new Set(consumedIds);
+            this.cardTaste = normalizeTaste(result.taste);
+            this.cold.cardTaste = deepClone(this.cardTaste);
+            this.cold.feedbackQueue = normalizeFeedbackQueue(this.cold.feedbackQueue.filter((e) => !consumed.has(e.id)));
+            adapter.writeChatCold(this.cold);
+            void adapter.writeCardTaste(this.cardTaste);
+            void adapter.persistChat();
+            this.tasteNotice = { kind: 'ok', text: `已沉淀 ${result.applied.length} 条口味变更` };
+            this.clearBackgroundError();
+            this.emit();
+            return true;
+        } catch (e) {
+            logUnexpected('distillTaste', e);
+            this.tasteNotice = { kind: 'warn', text: '口味沉淀失败，反馈已保留。' };
+            return false;
+        } finally {
+            if (opId === this.tasteOp) {
+                this.tasteBusy = false;
+                this.emit();
+            }
+        }
+    }
+
+    applyReviewL2(rawL2) {
+        const incoming = [];
+        const seen = new Set();
+        const locked = this.hot.arc.l2.filter((n) => n.locked);
+        for (const raw of Array.isArray(rawL2) ? rawL2 : []) {
+            if (locked.some((l) => l.id === raw?.id)) continue;
+            const node = normalizeL2Node(raw, incoming.length);
+            if (!node || seen.has(node.id)) continue;
+            seen.add(node.id);
+            incoming.push({ ...node, locked: false });
+            if (incoming.length >= LIMITS.l2) break;
+        }
+        if (!incoming.length) return false;
+        this.hot.arc.l2 = [...locked, ...incoming].slice(0, LIMITS.l2);
+        return true;
+    }
+
+    /** Standalone low-frequency semantic review; failure keeps digest/turns untouched. */
+    async reviewProfile({ manual = false, tune = false } = {}) {
+        if (!this.settings.enabled || this.tasteBusy) return false;
+        if (!manual && (!this.settings.autoAnalyzeProfile || (this.cold.turnsSinceProfile || 0) < 8)) return false;
+        if (!manual && (this.cold.behaviorDigest?.length || 0) < 2) return false;
+        if (this.dailyBusyKind) {
+            const idle = await this.waitForDailyIdle(8000);
+            if (!idle) {
+                this.tasteNotice = { kind: 'warn', text: '后台正忙，稍后再分析喜好。' };
+                this.emit();
+                return false;
+            }
+        }
+        if (this.tasteBusy || adapter.isGenerating()) return false;
+        const chatId = adapter.getChatId();
+        const floorId = this.stateFloor();
+        if (!chatId || floorId < 0) return false;
+        if (this.tasteLock.chatId !== chatId || this.tasteLock.floorId !== floorId) {
+            invalidateDirectorLock(this.tasteLock, { chatId, floorId });
+        }
+        const ctx = this.getProfileContext();
+        const built = buildProfileReviewMessages({
+            behaviorDigest: ctx.behaviorDigest, cardProfile: ctx.cardProfile, globalProfile: ctx.globalProfile,
+            dismissedGuesses: ctx.dismissedGuesses, authorIntent: ctx.authorIntent, storyBible: ctx.storyBible,
+            customFit: ctx.customFit, manual, includeL2: manual || tune,
+        });
+        const opId = ++this.tasteOp;
+        this.tasteBusy = true;
+        this.tasteNotice = { kind: 'info', text: '正在分析游玩喜好并定制剧情…' };
+        this.emit();
+        try {
+            const out = await this.tasteRunner.run({
+                chatId, floorId, request: { ...built, purpose: 'profile', minTokens: 1100 },
+            });
+            if (opId !== this.tasteOp) return false;
+            if (!out || out.stale || out.aborted) return false;
+            if (out.error) {
+                this.tasteNotice = { kind: 'warn', text: '喜好分析失败（超时/服务错误），行为记录已保留。' };
+                this.markBackgroundError(out.error, '画像复盘');
+                return false;
+            }
+            const parsed = repairJson(out.result);
+            if (!isPlainObject(parsed)) {
+                this.tasteNotice = { kind: 'warn', text: '复盘结果不是合法 JSON，行为记录已保留。' };
+                return false;
+            }
+            const review = isPlainObject(parsed.profileReview) ? parsed.profileReview : parsed;
+            const known = ['profileUpdate', 'tasteCandidates', 'customFitUpdate', 'deckTilt', 'l2'].some((k) => k in review)
+                || ['profileUpdate', 'tasteCandidates', 'customFitUpdate', 'deckTilt', 'l2'].some((k) => k in parsed);
+            if (!known) {
+                this.tasteNotice = { kind: 'warn', text: '复盘结果缺少画像字段，行为记录已保留。' };
+                return false;
+            }
+            const committed = commitProfileReview({
+                cardProfile: this.cardProfile, behaviorDigest: this.cold.behaviorDigest, turnsSinceProfile: this.cold.turnsSinceProfile,
+                dismissedGuesses: this.cold.dismissedGuesses, review, feedbackQueue: this.cold.feedbackQueue,
+            });
+            const reviewed = committed;
+            this.cardProfile = normalizePlayProfile(committed.cardProfile);
+            this.cold.cardProfile = deepClone(this.cardProfile);
+            this.cold.feedbackQueue = normalizeFeedbackQueue(reviewed.feedbackQueue);
+            let hotChanged = false;
+            const fitSource = isPlainObject(review.customFitUpdate) ? review.customFitUpdate : (isPlainObject(parsed.customFitUpdate) ? parsed.customFitUpdate : null);
+            if (fitSource) {
+                const merged = mergeCustomFit(this.hot.arc.customFit, fitSource);
+                if (merged.ok) { this.hot.arc.customFit = merged.customFit; hotChanged = true; }
+            } else if (reviewed.accepted.length && !this.hot.arc.customFit.locked) {
+                const local = buildLocalCustomFit({
+                    authorIntent: this.hot.arc.authorIntent, cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile,
+                    cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
+                });
+                const merged = mergeCustomFit(this.hot.arc.customFit, local);
+                if (merged.ok) { this.hot.arc.customFit = merged.customFit; hotChanged = true; }
+            }
+            const tiltSource = isPlainObject(review.deckTilt) ? review.deckTilt : (isPlainObject(parsed.deckTilt) ? parsed.deckTilt : null);
+            if (tiltSource) this.cold.deckTilt = normalizeDeckTilt(tiltSource);
+            if ((manual || tune) && Array.isArray(review.l2)) hotChanged = this.applyReviewL2(review.l2) || hotChanged;
+            if (hotChanged) this.hot = fitSnapshot(this.hot);
+            // A successful review consumes the evidence window and resets the counter.
+            this.cold.behaviorDigest = committed.behaviorDigest;
+            this.cold.turnsSinceProfile = committed.turnsSinceProfile;
+            this.cold.cardTaste = deepClone(this.cardTaste);
+            adapter.writeChatCold(this.cold);
+            void adapter.writeCardProfile(this.cardProfile);
+            void adapter.writeCardTaste(this.cardTaste);
+            if (hotChanged && floorId >= 0) adapter.writeSnapshotAt(floorId, this.hot);
+            void adapter.persistChat();
+            this.tasteNotice = {
+                kind: 'ok',
+                text: `画像复盘完成：采纳 ${reviewed.accepted.length} 项推测，候选 ${reviewed.candidates.length} 条${hotChanged ? '，已更新定制剧情' : ''}`,
+            };
+            this.clearBackgroundError();
+            this.emit();
+            this.scheduleTasteAuto(1200);
+            return true;
+        } catch (e) {
+            logUnexpected('reviewProfile', e);
+            this.tasteNotice = { kind: 'warn', text: '喜好分析失败，行为记录已保留。' };
+            return false;
+        } finally {
+            if (opId === this.tasteOp) {
+                this.tasteBusy = false;
+                this.emit();
+            }
+        }
+    }
+
+    async analyzeProfileAndTune() {
+        return this.reviewProfile({ manual: true, tune: true });
+    }
+
+    /* ---- taste book editing ---------------------------------- */
+
+    updateTasteRule(scope, category, id, rule) {
+        if (scope === 'global') {
+            const res = updateTasteRule(this.settings.globalTaste, category, id, rule);
+            if (!res.ok) { this.tasteNotice = { kind: 'warn', text: tasteErrorText(res.reason) }; this.emit(); return false; }
+            this.setGlobalTaste(res.taste);
+            this.tasteNotice = null;
+            return true;
+        }
+        const res = updateTasteRule(this.cardTaste, category, id, rule);
+        if (!res.ok) { this.tasteNotice = { kind: 'warn', text: tasteErrorText(res.reason) }; this.emit(); return false; }
+        this.setCardTaste(res.taste);
+        this.tasteNotice = null;
+        return true;
+    }
+
+    deleteTasteRule(scope, category, id) {
+        const res = deleteTasteRule(scope === 'global' ? this.settings.globalTaste : this.cardTaste, category, id);
+        if (!res.ok) return false;
+        if (scope === 'global') this.setGlobalTaste(res.taste);
+        else this.setCardTaste(res.taste);
+        return true;
+    }
+
+    toggleTastePinned(scope, category, id, pinned = null) {
+        const res = toggleTastePinned(scope === 'global' ? this.settings.globalTaste : this.cardTaste, category, id, pinned);
+        if (!res.ok) return false;
+        if (scope === 'global') this.setGlobalTaste(res.taste);
+        else this.setCardTaste(res.taste);
+        return true;
+    }
+
+    promoteTasteRule(category, id) {
+        const res = promoteToGlobal({ cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste, category, id });
+        if (!res.ok) {
+            this.tasteNotice = { kind: 'warn', text: res.reason === 'global-full' ? '全局口味本该分类已满，请先清理。' : '无法升格这条规则。' };
+            this.emit();
+            return false;
+        }
+        this.settings = normalizeSettings({ ...this.settings, globalTaste: res.globalTaste });
+        adapter.writeGlobalSettings(this.settings);
+        void adapter.persistSettings();
+        this.setCardTaste(res.cardTaste);
+        this.tasteNotice = { kind: 'ok', text: res.alreadyGlobal ? '全局已有同款规则，已移除当前卡重复项。' : '已升格为全局规则。' };
+        this.emit();
+        return true;
+    }
+
+    exportTaste() {
+        return exportTasteBundle({
+            cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
+            cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile, dismissedGuesses: this.cold.dismissedGuesses,
+        });
+    }
+
+    importTaste(text) {
+        const res = importTasteBundle(text);
+        if (!res.ok) {
+            this.tasteNotice = { kind: 'warn', text: `导入失败：${res.errors[0] || '结构不合法'}` };
+            this.emit();
+            return res;
+        }
+        this.settings = normalizeSettings({ ...this.settings, globalTaste: res.globalTaste, globalProfile: res.globalProfile });
+        this.cardTaste = normalizeTaste(res.cardTaste);
+        this.cardProfile = normalizePlayProfile(res.cardProfile);
+        this.cold.cardTaste = deepClone(this.cardTaste);
+        this.cold.cardProfile = deepClone(this.cardProfile);
+        this.cold.dismissedGuesses = normalizeDismissedGuesses(res.dismissedGuesses);
+        adapter.writeGlobalSettings(this.settings);
+        void adapter.persistSettings();
+        adapter.writeChatCold(this.cold);
+        void adapter.writeCardTaste(this.cardTaste);
+        void adapter.writeCardProfile(this.cardProfile);
+        void adapter.persistChat();
+        this.tasteNotice = { kind: 'ok', text: '口味本与画像 JSON 已导入（当前卡 + 全局）。' };
+        this.emit();
+        return res;
+    }
+
+    /* ---- profile editing ------------------------------------- */
+
+    editProfileField(field, value) {
+        const res = updateProfileField(this.cardProfile, field, value);
+        if (!res.ok) return false;
+        this.setCardProfile(res.profile);
+        this.tasteNotice = null;
+        return true;
+    }
+
+    dismissProfileField(field) {
+        const res = dismissProfileGuess(this.cardProfile, this.cold.dismissedGuesses, field);
+        if (!res.ok) return false;
+        this.cardProfile = normalizePlayProfile(res.profile);
+        this.cold.cardProfile = deepClone(this.cardProfile);
+        this.cold.dismissedGuesses = normalizeDismissedGuesses(res.dismissedGuesses);
+        adapter.writeChatCold(this.cold);
+        void adapter.writeCardProfile(this.cardProfile);
+        void adapter.persistChat();
+        this.tasteNotice = { kind: 'ok', text: '已划掉该推测，之后复盘不会再写入同一条。' };
+        this.emit();
+        return true;
+    }
+
+    promoteCardProfile() {
+        const res = promoteProfileToGlobal({ cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile });
+        if (!res.ok) {
+            this.tasteNotice = { kind: 'warn', text: '当前卡还没有可升格的画像。' };
+            this.emit();
+            return false;
+        }
+        this.setGlobalProfile(res.globalProfile);
+        this.tasteNotice = { kind: 'ok', text: '已把当前卡画像合并进全局画像。' };
+        this.emit();
+        return true;
+    }
+
+    /* ---- customFit editing ----------------------------------- */
+
+    editCustomFit(field, value) {
+        if (!['coreTwist', 'pacingStyle', 'castAngle', 'surpriseSlot'].includes(field)) return false;
+        if (this.hot.arc.customFit.locked) {
+            this.setStatus('本卡定制方案已锁定，请先解锁再改。', 'warn');
+            return false;
+        }
+        const merged = mergeCustomFit(this.hot.arc.customFit, { [field]: value });
+        if (!merged.ok) return false;
+        this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, customFit: merged.customFit } });
+        this.persistHot();
+        this.tasteNotice = null;
+        return true;
+    }
+
+    toggleCustomFitLock() {
+        this.hot = fitSnapshot({
+            ...this.hot,
+            arc: { ...this.hot.arc, customFit: { ...this.hot.arc.customFit, locked: !this.hot.arc.customFit.locked } },
+        });
+        this.persistHot();
+        return this.hot.arc.customFit.locked;
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Background request plumbing                                  */
+    /* ------------------------------------------------------------ */
+
+    markBackgroundError(error, kind = '') {
+        const code = error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT'
+            ? '超时'
+            : (error?.status ? `HTTP ${error.status}` : (error?.code === 'CORS_OR_NETWORK' ? 'CORS/网络' : (error?.code === 'CONFIG' ? '配置缺失' : (error?.name === 'BadResponse' ? '响应异常' : '请求失败'))));
+        this.status = { text: `后台静默降级（${kind || '合体编剧'}）：${code}，保留本地兜底`, kind: 'warn', at: Date.now() };
+        console.debug('[AutoDirector] background degraded', kind, code, error?.message || error);
+        this.emit();
+    }
+
+    clearBackgroundError() {
+        if (this.status.kind === 'warn') this.status = { text: '就绪', kind: 'idle', at: Date.now() };
+    }
+
+    beginDailyBusy(kind) {
+        const owner = Symbol(kind || 'daily');
+        this.dailyOwner = owner;
+        this.dailyBusyKind = kind;
+        this.deepRunning = kind === 'deep';
+        this.emit();
+        return owner;
+    }
+
+    endDailyBusy(owner) {
+        if (this.dailyOwner !== owner) return false;
+        this.dailyOwner = null;
+        this.dailyBusyKind = null;
+        this.deepRunning = false;
+        this.flushDailyWaiters();
+        this.emit();
+        return true;
+    }
+
+    flushDailyWaiters() {
+        const waiters = this.dailyIdleWaiters.splice(0);
+        for (const resolve of waiters) {
+            try { resolve(!this.dailyBusyKind); } catch { /* noop */ }
+        }
+    }
+
+    waitForDailyIdle(timeoutMs = 3500) {
+        if (!this.dailyBusyKind) return Promise.resolve(true);
+        return new Promise((resolve) => {
+            let done = false;
+            const timer = setTimeout(() => {
+                if (done) return;
+                done = true;
+                this.dailyIdleWaiters = this.dailyIdleWaiters.filter((w) => w !== onIdle);
+                resolve(!this.dailyBusyKind);
+            }, Math.max(300, timeoutMs));
+            const onIdle = (idle) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                resolve(!!idle);
+            };
+            this.dailyIdleWaiters.push(onIdle);
+        });
+    }
+
+    async runDailyRequest({ kind, chatId, floorId, request, owner = null }) {
+        if (floorId < 0 || !this.isContext(chatId, floorId)) {
+            return { stale: true, aborted: true, error: null, result: null };
+        }
+        const externalOwner = owner !== null;
+        const myOwner = externalOwner ? owner : this.beginDailyBusy(kind);
+        const opId = ++this.dailyOp;
+        if (!externalOwner) this.emit();
+        try {
+            const out = await this.dailyRunner.run({ chatId, floorId, request });
+            if (opId !== this.dailyOp) return { stale: true, aborted: true, error: null, result: null };
+            if (out.error) this.markBackgroundError(out.error, kind);
+            return out;
+        } catch (e) {
+            if (opId === this.dailyOp) this.markBackgroundError(e, kind);
+            return { stale: false, aborted: false, error: e, result: null };
+        } finally {
+            // A multi-step deep read reuses its owner and clears it once, at the end.
+            if (!externalOwner && this.dailyOwner === myOwner) this.endDailyBusy(myOwner);
+        }
+    }
+
+    async runPrivateRequest({ chatId, floorId, request }) {
+        if (floorId < 0 || this.privateLock.chatId !== chatId || this.privateLock.floorId !== floorId) {
+            invalidateDirectorLock(this.privateLock, { chatId, floorId });
+        }
+        const opId = ++this.privateOp;
+        this.privateBusy = true;
+        this.privateError = null;
+        this.emit();
+        try {
+            const out = await this.privateRunner.run({ chatId, floorId, request });
+            if (opId !== this.privateOp) return { stale: true, aborted: true, error: null, result: null };
+            if (out.error) {
+                this.privateError = `私聊请求失败（${out.error.status ? `HTTP ${out.error.status}` : (out.error.name === 'TimeoutError' ? '超时' : '网络/配置')}），已保留当前记录。`;
+            }
+            return out;
+        } catch (e) {
+            if (opId === this.privateOp) this.privateError = `私聊请求失败：${e?.message || '未知错误'}`;
+            return { stale: false, aborted: false, error: e, result: null };
+        } finally {
+            if (opId === this.privateOp) {
+                this.privateBusy = false;
+                this.emit();
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Deep read / opening story bible                              */
+    /* ------------------------------------------------------------ */
+
+    applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor, settings }) {
+        if (!this.isContext(this.chatId, targetFloor)) return false;
+        if (this.hot.arc.l0) return false;
+        const fb = buildFallbackBootstrap({
+            character: info.primary, deepRead: deep, focus, settings,
+            playerName: info.playerName, sourceHash: deep.sourceHash, rng: Math.random,
+        });
+        const localFit = buildLocalCustomFit({
+            authorIntent: fb.hot.arc.authorIntent, cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile,
+            cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
+        });
+        this.hot = fitSnapshot({
+            ...fb.hot,
+            arc: { ...fb.hot.arc, customFit: localFit },
+            castFocus: focus,
+            wish: this.hot.wish || '',
+            choices: settings.showChoicesBar
+                ? sanitizeChoices(fb.hot.choices, { hot: fb.hot, settings, ensureMinimum: true, rng: Math.random })
+                : [],
+        });
+        this.cold.storyBible = fb.storyBible;
+        if (skeleton) this.cold.worldIndex = { text: skeleton.text, hash: skeleton.hash, chars: skeleton.chars, included: skeleton.included, filtered: skeleton.filtered };
+        this.cold = normalizeColdState(this.cold);
+        adapter.writeSnapshotAt(targetFloor, this.hot);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.lastSnapshotFloor = targetFloor;
+        this.clearBackgroundError();
+        this.setStatus('已用本地兜底建档，可稍后“重新精读原卡与世界书”', 'warn');
+        this.scheduleAutoTurn({ delay: 900 });
+        return true;
+    }
+
+    applyBootstrap({ parsed, deep, skeleton, focus, targetFloor, reread, initial, settings }) {
+        if (!this.isContext(this.chatId, targetFloor)) return false;
+        const storyBible = parsed.storyBible;
+        if (initial) {
+            let newHot = normalizeHotState({
+                ...parsed.hot,
+                castFocus: focus,
+                wish: this.hot.wish || parsed.hot.wish || '',
+                choices: settings.showChoicesBar
+                    ? sanitizeChoices(parsed.hot.choices, { hot: parsed.hot, settings, ensureMinimum: true, rng: Math.random })
+                    : [],
+            });
+            const fit = newHot.arc.customFit;
+            if (!fit.coreTwist && !fit.pacingStyle && !fit.castAngle) {
+                newHot.arc.customFit = buildLocalCustomFit({
+                    authorIntent: newHot.arc.authorIntent, cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile,
+                    cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
+                });
+            }
+            newHot = fitSnapshot(newHot);
+            this.hot = newHot;
+            if (parsed.events?.length) this.cold = normalizeColdState({ ...this.cold, eventDeck: this.cold.eventDeck });
+        } else {
+            // Re-read refreshes storyBible/authorIntent without resetting the run.
+            let newHot = normalizeHotState({
+                ...this.hot,
+                arc: {
+                    ...this.hot.arc,
+                    authorIntent: this.hot.arc.authorIntent.locked
+                        ? this.hot.arc.authorIntent
+                        : parsed.hot.arc.authorIntent,
+                },
+            });
+            // Re-read refreshes the card-derived voice anchors for the existing
+            // cast while leaving relationship, memo and arc progression intact.
+            for (const [name, cast] of Object.entries(newHot.cast)) {
+                const src = storyBible.voices?.[name];
+                if (!src) continue;
+                for (const key of ['speech', 'coreDrive', 'taboo', 'contrast']) {
+                    if (src[key]) cast.voice[key] = cleanString(src[key], 80, cast.voice[key]);
+                }
+            }
+            newHot.castFocus = focus;
+            if (!this.hot.arc.customFit.locked) {
+                const localFit = buildLocalCustomFit({
+                    authorIntent: newHot.arc.authorIntent, cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile,
+                    cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
+                });
+                const incomingFit = parsed.hot.arc.customFit;
+                const fit = incomingFit && (incomingFit.coreTwist || incomingFit.pacingStyle || incomingFit.castAngle) ? incomingFit : localFit;
+                const merged = mergeCustomFit(this.hot.arc.customFit, fit);
+                if (merged.ok) newHot.arc.customFit = merged.customFit;
+            }
+            this.hot = fitSnapshot(newHot);
+        }
+        if (parsed.events?.length) {
+            const hooks = new Set(this.cold.eventDeck.map((c) => c.hook.toLowerCase()));
+            const ids = new Set(this.cold.eventDeck.map((c) => c.id));
+            for (const ev of parsed.events) {
+                if (ids.has(ev.id) || hooks.has(ev.hook.toLowerCase())) continue;
+                if (this.cold.eventDeck.length >= LIMITS.eventDeck) break;
+                this.cold.eventDeck.push(ev);
+                ids.add(ev.id);
+                hooks.add(ev.hook.toLowerCase());
+            }
+        }
+        this.cold.storyBible = storyBible;
+        if (skeleton) this.cold.worldIndex = { text: skeleton.text, hash: skeleton.hash, chars: skeleton.chars, included: skeleton.included, filtered: skeleton.filtered };
+        this.cold = normalizeColdState(this.cold);
+        if (this.settings.showChoicesBar && this.hot.choices.length < LIMITS.choicesMin) this.seedChoicesInMemory();
+        adapter.writeSnapshotAt(targetFloor, this.hot);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.lastSnapshotFloor = targetFloor;
+        this.clearBackgroundError();
+        this.emit();
+        return true;
+    }
+
+    async runDeepRead({ reread = false } = {}) {
+        if (!this.settings.enabled) return false;
+        const ctx = this.prepareContext();
+        if (!ctx.ok) {
+            this.setStatus('还没有可落盘的 AI 回复楼', 'warn');
+            return false;
+        }
+        const settings = this.settings;
+        const initial = !this.hot.arc.l0 || !this.cold.storyBible;
+        let owner = null;
+        try {
+            owner = this.beginDailyBusy('deep');
+            this.charInfo = adapter.readCharacterCards();
+            this.coreCastCount = this.charInfo.coreCastCount;
+            const info = this.charInfo;
+            const focus = resolveCastFocus({ settings, coreCastCount: info.coreCastCount });
+            const entries = await adapter.readWorldEntries();
+            this.lastWorldEntries = entries;
+            if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+            const deep = buildDeepRead({
+                character: info.primary, entries, maxChars: settings.memorySources.deepReadMaxChars,
+                filterKeywords: settings.loreFilterKeywords || [],
+            });
+            const skeleton = buildWorldSkeleton(entries, { maxChars: 1500, filterKeywords: settings.loreFilterKeywords || [] });
+
+            const extracts = [];
+            if (deep.chunks.length > 1) {
+                for (let i = 0; i < deep.chunks.length; i++) {
+                    if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+                    const req = buildChunkExtractMessages({ chunk: deep.chunks[i], index: i, count: deep.chunks.length, settings });
+                    const out = await this.runDailyRequest({
+                        kind: 'deep', chatId: ctx.chatId, floorId: ctx.floorId, owner,
+                        request: { ...req, purpose: 'chunk', minTokens: 900 },
+                    });
+                    if (!out || out.stale || out.aborted) return false;
+                    if (out.error) {
+                        if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
+                            this.applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor: ctx.floorId, settings });
+                        }
+                        return false;
+                    }
+                    const parsed = parseChunkExtractResponse(out.result);
+                    if (!parsed) {
+                        if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
+                            this.markBackgroundError({ name: 'BadResponse' }, '精读分批');
+                            this.applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor: ctx.floorId, settings });
+                        }
+                        return false;
+                    }
+                    extracts.push(parsed);
+                }
+            }
+
+            const chunkNotes = formatChunkNotes(extracts);
+            const spineReq = buildSpineMessages({
+                deepRead: deep, chunkNotes, playerName: info.playerName, settings, focus,
+                coreCastCount: info.coreCastCount, sourceHash: deep.sourceHash,
+                taste: this.getTasteContext(), profileContext: this.getProfileContext(),
+            });
+            const finalOut = await this.runDailyRequest({
+                kind: 'deep', chatId: ctx.chatId, floorId: ctx.floorId, owner,
+                request: { ...spineReq, purpose: 'spine', minTokens: 1800 },
+            });
+            if (!finalOut || finalOut.stale || finalOut.aborted) return false;
+            if (finalOut.error) {
+                if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
+                    this.applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor: ctx.floorId, settings });
+                }
+                return false;
+            }
+            const parsed = parseSpineResponse(finalOut.result, {
+                sourceHash: deep.sourceHash, focus, chunkCount: deep.chunkCount,
+                coreNames: (info.characters || []).map((c) => c.name),
+            });
+            if (!parsed) {
+                this.markBackgroundError({ name: 'BadResponse' }, '建档');
+                if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
+                    this.applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor: ctx.floorId, settings });
+                }
+                return false;
+            }
+            if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+            const applied = this.applyBootstrap({
+                parsed, deep, skeleton, focus, targetFloor: ctx.floorId, reread, initial, settings,
+            });
+            if (!applied) return false;
+            this.wishDirty = false;
+            this.seedChoicesInMemory();
+            this.emit();
+
+            // Second small batch: 8 (spine) + 10 = 18 event cards for the cold deck.
+            if (initial && this.isContext(ctx.chatId, ctx.floorId) && this.cold.eventDeck.length < 16) {
+                try { await this.runEventBatch({ count: 10, owner }); } catch (e) { logUnexpected('bootstrapEventBatch', e); }
+            }
+            this.scheduleAutoTurn({ delay: 900 });
+            return true;
+        } catch (e) {
+            logUnexpected('runDeepRead', e);
+            return false;
+        } finally {
+            if (owner) this.endDailyBusy(owner);
+            this.emit();
+        }
+    }
+
+    async runEventBatch({ count = 5, owner = null } = {}) {
+        if (!this.settings.enabled) return false;
+        if (this.deepRunning && !owner) return false;
+        const ctx = this.prepareContext();
+        if (!ctx.ok) return false;
+        const hotBase = deepClone(this.hot);
+        const coldBase = deepClone(this.cold);
+        const req = buildEventBatchMessages({
+            hot: hotBase, cold: coldBase, settings: this.settings, count,
+            focus: hotBase.castFocus || resolveCastFocus({ hot: hotBase, settings: this.settings, coreCastCount: this.coreCastCount }),
+            taste: this.getTasteContext(),
+        });
+        const out = await this.runDailyRequest({
+            kind: 'events', chatId: ctx.chatId, floorId: ctx.floorId, owner,
+            request: { ...req, purpose: 'events', minTokens: 1200 },
+        });
+        if (!out || out.stale || out.aborted || out.error) return false;
+        const events = parseEventBatchResponse(out.result);
+        if (!events) {
+            this.markBackgroundError({ name: 'BadResponse' }, '牌堆补牌');
+            return false;
+        }
+        if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+        const hooks = new Set(coldBase.eventDeck.map((c) => c.hook.toLowerCase()));
+        const ids = new Set(coldBase.eventDeck.map((c) => c.id));
+        for (const card of events) {
+            const ev = card;
+            if (ids.has(ev.id) || hooks.has(ev.hook.toLowerCase())) continue;
+            if (coldBase.eventDeck.length >= LIMITS.eventDeck) break;
+            coldBase.eventDeck.push(ev);
+            ids.add(ev.id);
+            hooks.add(ev.hook.toLowerCase());
+        }
+        this.cold = normalizeColdState(coldBase);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.clearBackgroundError();
+        this.emit();
+        return true;
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Combined daily director & replan                             */
+    /* ------------------------------------------------------------ */
+
+    async runCombined({ reason = '', force = false } = {}) {
+        if (!this.settings.enabled) return false;
+        const ctx = this.prepareContext();
+        if (!ctx.ok) return false;
+        this.seedChoicesInMemory();
+        if (this.settings.showChoicesBar) this.persistHot();
+        const settings = this.settings;
+        const chat = adapter.getChat();
+        const hotBase = deepClone(this.hot);
+        const coldBase = deepClone(this.cold);
+        const taste = this.getTasteContext();
+        const profileContext = this.getProfileContext();
+        const profileReviewDue = this.settings.autoAnalyzeProfile && (coldBase.turnsSinceProfile || 0) >= 8;
+        const recent = buildRecentDialogue(chat, { floors: 3, maxChars: 360 });
+        const inputs = selectCombinedInputs({ hot: hotBase, cold: coldBase, settings, rng: Math.random, likes: taste.likes });
+        const built = buildCombinedMessages({
+            hot: hotBase, cold: coldBase, settings, recentText: recent, inputs, rng: Math.random,
+            taste, profileContext, profileReviewDue,
+        });
+        const out = await this.runDailyRequest({
+            kind: 'combined', chatId: ctx.chatId, floorId: ctx.floorId,
+            request: {
+                systemPrompt: built.systemPrompt, prompt: built.prompt, purpose: 'combined',
+                minTokens: inputs.refillNeeded ? 1100 : 0,
+            },
+        });
+        if (!out || out.stale || out.aborted) return false;
+        if (out.error) {
+            this.seedChoicesInMemory();
+            this.persistHot();
+            this.scheduleAutoTurn({ delay: 900 });
+            return false;
+        }
+        const obj = parseCombinedResponse(out.result);
+        if (!obj) {
+            this.markBackgroundError({ name: 'BadResponse' }, '合体编剧');
+            this.seedChoicesInMemory();
+            this.persistHot();
+            this.scheduleAutoTurn({ delay: 900 });
+            return false;
+        }
+        if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+        const applied = applyDirectorResponse({
+            hot: hotBase, cold: coldBase, settings, response: obj, rng: Math.random,
+            suggestedIntimate: inputs.intimateVariation,
+            continueIntimate: this.lastTurn?.intimateContinuation === true,
+            dislikes: taste.dislikes,
+        });
+        let nextHot = applied.hot;
+        let nextCold = applied.cold;
+
+        // Merge optional profile review + customFit/deckTilt from the same response.
+        const review = isPlainObject(obj.profileReview) ? obj.profileReview : null;
+        let committedReview = null;
+        if (profileReviewDue && review) {
+            const committed = commitProfileReview({
+                cardProfile: this.cardProfile, behaviorDigest: nextCold.behaviorDigest, turnsSinceProfile: nextCold.turnsSinceProfile,
+                dismissedGuesses: nextCold.dismissedGuesses, review, feedbackQueue: nextCold.feedbackQueue,
+            });
+            if (committed.ok) {
+                committedReview = committed;
+                this.cardProfile = normalizePlayProfile(committed.cardProfile);
+                nextCold.feedbackQueue = normalizeFeedbackQueue(committed.feedbackQueue);
+                // A completed review consumes the evidence window; failures never reach here.
+                nextCold.behaviorDigest = committed.behaviorDigest;
+                nextCold.turnsSinceProfile = committed.turnsSinceProfile;
+                this.tasteNotice = { kind: 'ok', text: `画像复盘完成：采纳 ${committed.accepted.length} 项推测，候选 ${committed.candidates.length} 条` };
+            }
+        }
+        const fitUpdates = [];
+        if (profileReviewDue && review && isPlainObject(review.customFitUpdate)) fitUpdates.push(review.customFitUpdate);
+        if (isPlainObject(obj.customFitUpdate)) fitUpdates.push(obj.customFitUpdate);
+        if (committedReview?.accepted.length && !fitUpdates.length && !nextHot.arc.customFit.locked) {
+            fitUpdates.push(buildLocalCustomFit({
+                authorIntent: nextHot.arc.authorIntent, cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile,
+                cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
+            }));
+        }
+        for (const update of fitUpdates) {
+            const merged = mergeCustomFit(nextHot.arc.customFit, update);
+            if (merged.ok) nextHot.arc.customFit = merged.customFit;
+        }
+        const tiltSource = (profileReviewDue ? review?.deckTilt : null) || obj.deckTilt;
+        if (isPlainObject(tiltSource)) nextCold.deckTilt = normalizeDeckTilt(tiltSource);
+        nextHot = fitSnapshot(nextHot);
+        nextCold.cardTaste = deepClone(this.cardTaste);
+        nextCold.cardProfile = deepClone(this.cardProfile);
+
+        this.hot = nextHot;
+        this.cold = normalizeColdState(nextCold);
+        this.wishDirty = false;
+        this.lastSnapshotFloor = ctx.floorId;
+        adapter.writeSnapshotAt(ctx.floorId, this.hot);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        void adapter.writeCardProfile(this.cardProfile);
+        this.clearBackgroundError();
+        this.emit();
+        this.cancelAutoTasteTimer();
+        if (this.cold.feedbackQueue.length >= DISTILL_THRESHOLD) this.scheduleTasteAuto(1200);
+
+        if (applied.flags.replanArc) {
+            void this.runReplan({ reason: 'replanArc' }).catch((e) => logUnexpected('runReplan(replanArc)', e));
+            return true;
+        }
+        this.scheduleAutoTurn({ delay: 900 });
+        return true;
+    }
+
+    async runReplan({ changeDirection = false, reason = '' } = {}) {
+        if (!this.settings.enabled) return false;
+        let ctx = this.prepareContext();
+        if (!ctx.ok) {
+            this.setStatus('还没有可落盘的 AI 回复楼', 'warn');
+            return false;
+        }
+        if (needsBootstrap(this.hot, this.cold)) {
+            if (changeDirection) {
+                this.preemptDailyForEdit();
+                this.hot = fitSnapshot({ ...this.hot, queue: [], pendingCheck: null });
+                this.persistHot();
+            }
+            return this.runDeepRead({ reread: false });
+        }
+        if (changeDirection) {
+            this.preemptDailyForEdit();
+            this.hot = fitSnapshot({ ...this.hot, queue: [], pendingCheck: null });
+            this.persistHot();
+            ctx = this.prepareContext();
+            if (!ctx.ok) return false;
+        }
+        const settings = this.settings;
+        this.seedChoicesInMemory();
+        if (settings.showChoicesBar) this.persistHot();
+
+        let entries = this.lastWorldEntries;
+        if (!entries.length) {
+            entries = await adapter.readWorldEntries();
+            this.lastWorldEntries = entries;
+        }
+        if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+        const hotBase = deepClone(this.hot);
+        const coldBase = deepClone(this.cold);
+        const recent = buildRecentDialogue(adapter.getChat(), {
+            floors: settings.memorySources.recentFloorsForReplan,
+            maxChars: 320,
+        });
+        const extPrompts = settings.memorySources.useExtPrompts ? adapter.getExtensionPrompts() : [];
+        const summaryEntries = selectSummaryEntries(entries, settings.memorySources.summaryLoreKeys);
+        const external = summarizeExternalMemory({
+            extPrompts, summaryEntries, includeExt: settings.memorySources.useExtPrompts,
+        });
+        const taste = this.getTasteContext();
+        const profileContext = this.getProfileContext();
+        const instruction = changeDirection
+            ? `玩家点了“换个走向”${reason ? `，原因：${cleanString(reason, 160)}` : ''}：清空原 queue，重排后续走向；已发生事实与锁定节点必须保留。`
+            : '玩家要求结合历史与记忆重算大纲，只重排后续走向。';
+        const built = buildReplanMessages({
+            hot: hotBase, cold: coldBase, settings, recentText: recent,
+            externalMemory: external.text, userInstruction: instruction,
+            focus: hotBase.castFocus, rng: Math.random, taste, profileContext,
+        });
+        const out = await this.runDailyRequest({
+            kind: 'replan', chatId: ctx.chatId, floorId: ctx.floorId,
+            request: { systemPrompt: built.systemPrompt, prompt: built.prompt, purpose: 'replan', minTokens: 1800 },
+        });
+        if (!out || out.stale || out.aborted) return false;
+        if (out.error) {
+            this.seedChoicesInMemory();
+            this.persistHot();
+            return false;
+        }
+        const parsed = repairJson(out.result);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            this.markBackgroundError({ name: 'BadResponse' }, '重算大纲');
+            this.seedChoicesInMemory();
+            this.persistHot();
+            return false;
+        }
+        if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+        const applied = applyReplanResponse({
+            hot: hotBase, cold: coldBase, settings, response: parsed, rng: Math.random, dislikes: taste.dislikes,
+        });
+        this.hot = applied.hot;
+        this.cold = applied.cold;
+        this.cold.cardTaste = deepClone(this.cardTaste);
+        this.cold.cardProfile = deepClone(this.cardProfile);
+        adapter.writeSnapshotAt(ctx.floorId, this.hot);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.lastSnapshotFloor = ctx.floorId;
+        this.clearBackgroundError();
+        this.emit();
+        this.scheduleAutoTurn({ delay: 900 });
+        return true;
+    }
+
+    async rerollL1(id, { align = false } = {}) {
+        const node = this.hot.arc.l1.find((n) => n.id === id);
+        if (!node) return false;
+        if (node.locked) {
+            this.setStatus('该节点已锁定，请先解锁再单换', 'warn');
+            return false;
+        }
+        if (this.dailyBusyKind === 'deep' || this.dailyBusyKind === 'replan') {
+            this.setStatus('后台正在精读/重算，稍后再单换节点', 'warn');
+            return false;
+        }
+        const ctx = this.prepareContext();
+        if (!ctx.ok) return false;
+        this.preemptDailyForEdit();
+        const settings = this.settings;
+        const hotBase = deepClone(this.hot);
+        const coldBase = deepClone(this.cold);
+        const built = buildL1RerollMessages({
+            hot: hotBase, cold: coldBase, settings, targetId: id, align,
+            recentText: buildRecentDialogue(adapter.getChat(), { floors: 4, maxChars: 300 }),
+            focus: hotBase.castFocus, taste: this.getTasteContext(),
+        });
+        if (!built) return false;
+        const out = await this.runDailyRequest({
+            kind: 'reroll', chatId: ctx.chatId, floorId: ctx.floorId,
+            request: { ...built, purpose: 'reroll', minTokens: 500 },
+        });
+        if (!out || out.stale || out.aborted || out.error) return false;
+        if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+        const res = applyL1RerollResult({ hot: hotBase, targetId: id, text: out.result });
+        if (!res.ok) {
+            this.markBackgroundError({ name: 'BadResponse' }, '单换节点');
+            return false;
+        }
+        this.hot = res.hot;
+        adapter.writeSnapshotAt(ctx.floorId, this.hot);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.clearBackgroundError();
+        this.emit();
+        return true;
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Auto-play                                                    */
+    /* ------------------------------------------------------------ */
+
+    cancelAutoTimer() {
+        if (this.autoTimer) {
+            clearTimeout(this.autoTimer);
+            this.autoTimer = null;
+        }
+    }
+
+    cancelWishTimer() {
+        if (this.wishTimer) {
+            clearTimeout(this.wishTimer);
+            this.wishTimer = null;
+        }
+    }
+
+    scheduleAutoTurn({ delay = 1100 } = {}) {
+        this.cancelAutoTimer();
+        if (!this.settings.autoPlay || !this.settings.enabled) return;
+        const scheduledChat = this.chatId;
+        this.autoTimer = setTimeout(async () => {
+            this.autoTimer = null;
+            try {
+                if (this.chatId !== scheduledChat) return;
+                if (adapter.isGenerating()) return;
+                // Let low-frequency taste/profile learning finish instead of
+                // aborting it by starting the next auto-play generation.
+                if (this.tasteBusy) {
+                    this.scheduleAutoTurn({ delay: 1800 });
+                    return;
+                }
+                if (this.dailyBusyKind) {
+                    await this.waitForDailyIdle(this.dailyBusyKind === 'deep' ? 8000 : 3500);
+                }
+                if (this.chatId !== scheduledChat) return;
+                if (this.dailyBusyKind === 'deep') return;
+                if (adapter.getChat().length === 0) return;
+                const check = canAutoContinue({
+                    settings: this.settings, lastTurn: this.lastTurn, autoTurns: this.autoTurns,
+                    isGenerating: adapter.isGenerating(), hasDraft: adapter.hasInputDraft(),
+                    nextCueStop: this.hot.queue[0]?.stop === true,
+                });
+                if (!check.ok) return;
+                if (this.dailyBusyKind === 'combined' || this.dailyBusyKind === 'replan') {
+                    try { this.dailyRunner.abort(); } catch { /* noop */ }
+                }
+                this.autoTurns++;
+                const started = adapter.triggerNextRound();
+                if (!started) {
+                    this.autoTurns = Math.max(0, this.autoTurns - 1);
+                    return;
+                }
+                this.emit();
+            } catch (e) {
+                logUnexpected('auto-play', e);
+            }
+        }, delay);
+    }
+
+    /* ------------------------------------------------------------ */
+    /* UI-facing actions                                            */
+    /* ------------------------------------------------------------ */
+
+    pickChoice(id) {
+        const choice = this.hot.choices.find((c) => c.id === id);
+        if (!choice) return false;
+        const current = adapter.getInputText();
+        const next = applyChoiceToDraftSafe(current, this.lastChoiceBase, choice.text);
+        if (!adapter.setInputText(next)) return false;
+        this.pendingChoiceId = choice.id;
+        this.lastChoiceBase = choice.text;
+        this.emit();
+        return true;
+    }
+
+    toggleSkipRoll() {
+        this.skipNextRoll = !this.skipNextRoll;
+        this.emit();
+        return this.skipNextRoll;
+    }
+
+    cancelPendingCheck() {
+        if (!this.hot.pendingCheck) return;
+        this.preemptDailyForEdit();
+        this.hot = fitSnapshot({ ...this.hot, pendingCheck: null });
+        this.persistHot();
+    }
+
+    setWish(text) {
+        const wish = cleanString(text, 120, '');
+        if (wish === this.hot.wish) return;
+        this.preemptDailyForEdit();
+        this.hot = fitSnapshot({ ...this.hot, wish });
+        this.wishDirty = wish.length > 0;
+        this.persistHot();
+        this.cancelWishTimer();
+        if (!wish) return;
+        this.wishTimer = setTimeout(async () => {
+            this.wishTimer = null;
+            if (!this.settings.enabled || !this.wishDirty) return;
+            if (adapter.isGenerating() || this.dailyBusyKind) return; // handled at next reply
+            try {
+                await this.runCombined({ reason: 'wish', force: true });
+            } catch (e) {
+                logUnexpected('wish combined', e);
+            }
+        }, 1100);
+    }
+
+    patchSettings(patch = {}) {
+        const before = this.settings;
+        const next = normalizeSettings(mergeDeep(this.settings, patch));
+        this.settings = next;
+        adapter.writeGlobalSettings(next);
+        void adapter.persistSettings();
+
+        let hotChanged = false;
+        if (next.castFocusMode !== before.castFocusMode) {
+            this.hot = { ...this.hot, castFocus: resolveCastFocus({ hot: this.hot, settings: next, coreCastCount: this.coreCastCount }) };
+            hotChanged = true;
+        }
+        if (next.intimacyMode !== before.intimacyMode) {
+            if (next.intimacyMode === 'direct') {
+                this.hot = {
+                    ...this.hot,
+                    pace: { ...this.hot.pace, intimateRest: 0 },
+                    queue: this.hot.queue.filter((c) => c.type !== 'brake'),
+                };
+                hotChanged = true;
+            }
+        }
+        if (next.showChoicesBar !== before.showChoicesBar) {
+            if (!next.showChoicesBar) {
+                this.hot = { ...this.hot, choices: [] };
+                hotChanged = true;
+            } else {
+                hotChanged = this.seedChoicesInMemory() || hotChanged;
+            }
+        }
+        if (next.diceMode !== before.diceMode) {
+            if (next.diceMode === 'off') {
+                this.hot = {
+                    ...this.hot,
+                    pendingCheck: null,
+                    choices: this.hot.choices.map((c) => ({ ...c, check: null })),
+                };
+                hotChanged = true;
+            }
+        }
+        if (!next.enabled) {
+            adapter.clearActorPrompt();
+            this.cancelAutoTimer();
+            this.cancelWishTimer();
+        }
+        if (next.autoPlay && !before.autoPlay) {
+            this.autoTurns = 0;
+            this.scheduleAutoTurn({ delay: 900 });
+        } else if (!next.autoPlay && before.autoPlay) {
+            this.cancelAutoTimer();
+        }
+        if (hotChanged) {
+            this.preemptDailyForEdit();
+            this.hot = fitSnapshot(this.hot);
+            this.persistHot();
+        } else {
+            this.emit();
+        }
+    }
+
+    fastForward() {
+        if (!this.settings.enabled) return false;
+        if (adapter.isGenerating()) {
+            this.setStatus('生成进行中，等本轮结束再快进', 'warn');
+            return false;
+        }
+        this.preemptDailyForEdit();
+        const actor = pickActor(this.hot);
+        const tpl = drawTemplate('compress', { rng: Math.random, vars: { ...(actor ? { actor: actor.name } : {}) } });
+        if (!tpl) return false;
+        this.hot = fitSnapshot({
+            ...this.hot,
+            queue: [{ type: 'compress', cue: tpl.text, stop: false }],
+            pace: { ...this.hot.pace, flatStreak: 0 },
+        });
+        this.persistHot();
+        this.setStatus('已排入压缩快进拍（保留暗线）');
+        return true;
+    }
+
+    async changeDirection(reason = '') {
+        const why = cleanString(reason, 160, '');
+        const chatId = this.chatId;
+        const beforeL0 = this.hot.arc.l0;
+        const ok = await this.runReplan({ changeDirection: true, reason: why });
+        if (!why || this.chatId !== chatId) return ok;
+        const entry = makeDirectFeedback({ kind: 'change_direction', before: beforeL0, after: this.hot.arc.l0, note: why });
+        if (entry) {
+            const res = appendFeedback(this.cold.feedbackQueue, entry);
+            if (res.entry) {
+                this.cold.feedbackQueue = res.queue;
+                adapter.writeChatCold(this.cold);
+                void adapter.persistChat();
+                this.scheduleTasteAuto();
+                this.emit();
+            }
+        }
+        return ok;
+    }
+
+    replanOutline() {
+        return this.runReplan({ changeDirection: false, reason: '重算大纲' });
+    }
+
+    rereadCardAndLore() {
+        return this.runDeepRead({ reread: true });
+    }
+
+    toggleL1Lock(id) {
+        const node = this.hot.arc.l1.find((n) => n.id === id);
+        if (!node) return false;
+        this.preemptDailyForEdit();
+        this.hot = fitSnapshot({
+            ...this.hot,
+            arc: { ...this.hot.arc, l1: this.hot.arc.l1.map((n) => (n.id === id ? { ...n, locked: !n.locked, stale: n.locked ? n.stale : false } : n)) },
+        });
+        this.persistHot();
+        return true;
+    }
+
+    editL1(id, goal) {
+        const before = this.hot.arc.l1.find((n) => n.id === id)?.goal || '';
+        const res = applyL1Reroll(this.hot, id, goal);
+        if (!res.ok) {
+            if (res.reason === 'locked') this.setStatus('该节点已锁定，请先解锁', 'warn');
+            return false;
+        }
+        this.preemptDailyForEdit();
+        this.hot = res.hot;
+        const after = this.hot.arc.l1.find((n) => n.id === id)?.goal || '';
+        this.recordEditFeedback('edit_outline', before, after, `手改 L1 ${id}`);
+        this.persistHot();
+        return true;
+    }
+
+    editL0(text) {
+        this.preemptDailyForEdit();
+        const before = this.hot.arc.l0;
+        const after = cleanString(text, 120, '');
+        this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, l0: after } });
+        this.recordEditFeedback('edit_outline', before, after, '手改 L0 主线');
+        this.persistHot();
+    }
+
+    editEndgame(text) {
+        this.preemptDailyForEdit();
+        const before = this.hot.arc.endgame;
+        const after = cleanString(text, 120, '');
+        this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, endgame: after } });
+        this.recordEditFeedback('edit_outline', before, after, '手改终局');
+        this.persistHot();
+    }
+
+    editL2(id, text) {
+        const node = this.hot.arc.l2.find((n) => n.id === id);
+        if (!node) return false;
+        if (node.locked) {
+            this.setStatus('该 L2 节点已锁定', 'warn');
+            return false;
+        }
+        const value = cleanString(text, 100, '');
+        if (!value) return false;
+        this.preemptDailyForEdit();
+        this.hot = fitSnapshot({
+            ...this.hot,
+            arc: { ...this.hot.arc, l2: this.hot.arc.l2.map((n) => (n.id === id ? { ...n, text: value } : n)) },
+        });
+        this.recordEditFeedback('edit_outline', node.text, value, `手改 L2 ${id}`);
+        this.persistHot();
+        return true;
+    }
+
+    toggleL2Lock(id) {
+        const node = this.hot.arc.l2.find((n) => n.id === id);
+        if (!node) return false;
+        this.preemptDailyForEdit();
+        this.hot = fitSnapshot({
+            ...this.hot,
+            arc: { ...this.hot.arc, l2: this.hot.arc.l2.map((n) => (n.id === id ? { ...n, locked: !n.locked } : n)) },
+        });
+        this.persistHot();
+        return true;
+    }
+
+    toggleL2Done(id) {
+        const node = this.hot.arc.l2.find((n) => n.id === id);
+        if (!node) return false;
+        this.preemptDailyForEdit();
+        this.hot = fitSnapshot({
+            ...this.hot,
+            arc: { ...this.hot.arc, l2: this.hot.arc.l2.map((n) => (n.id === id ? { ...n, done: !n.done } : n)) },
+        });
+        this.persistHot();
+        return true;
+    }
+
+    editAuthorIntent(field, value) {
+        if (this.hot.arc.authorIntent.locked) {
+            this.setStatus('作者意图已锁定，请先解锁', 'warn');
+            return false;
+        }
+        const ai = this.hot.arc.authorIntent;
+        let nextAi;
+        if (field === 'premise') nextAi = { ...ai, premise: cleanString(value, 80, ai.premise) };
+        else if (field === 'tone') nextAi = { ...ai, tone: cleanString(value, 40, ai.tone) };
+        else if (field === 'hookSeeds') {
+            const seeds = Array.isArray(value) ? value : String(value ?? '').split(/\r?\n/);
+            nextAi = { ...ai, hookSeeds: seeds.map((s) => cleanString(s, 60, '')).filter(Boolean).slice(0, 6) };
+        } else return false;
+        this.preemptDailyForEdit();
+        const before = field === 'hookSeeds' ? (ai.hookSeeds || []).join('；') : (ai[field] || '');
+        const after = field === 'hookSeeds' ? (nextAi.hookSeeds || []).join('；') : (nextAi[field] || '');
+        this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, authorIntent: nextAi } });
+        this.recordEditFeedback('edit_author_intent', before, after, `手改作者意图.${field}`);
+        this.persistHot();
+        return true;
+    }
+
+    toggleAuthorIntentLock() {
+        this.preemptDailyForEdit();
+        this.hot = fitSnapshot({
+            ...this.hot,
+            arc: { ...this.hot.arc, authorIntent: { ...this.hot.arc.authorIntent, locked: !this.hot.arc.authorIntent.locked } },
+        });
+        this.persistHot();
+        return true;
+    }
+
+    editVoice(name, field, value) {
+        const cast = this.hot.cast[name];
+        if (!cast || !['speech', 'coreDrive', 'taboo', 'contrast'].includes(field)) return false;
+        this.preemptDailyForEdit();
+        const beforeVoice = cast.voice[field] || '';
+        const voice = normalizeVoice({ ...cast.voice, [field]: value });
+        this.hot = fitSnapshot({ ...this.hot, cast: { ...this.hot.cast, [name]: { ...cast, voice } } });
+        this.recordEditFeedback('edit_voice', beforeVoice, voice[field] || '', `手改声线 ${name}.${field}`);
+        this.persistHot();
+        return true;
+    }
+
+    refillEvents() {
+        return this.runEventBatch({ count: 5 }).catch((e) => { logUnexpected('refillEvents', e); return false; });
+    }
+
+    async testSecondary(api) {
+        this.apiTest = { kind: 'testing', message: '正在检测连通性…' };
+        this.emit();
+        const result = await adapter.testSecondaryConnection(api || this.settings.api);
+        this.apiTest = result;
+        this.emit();
+        return result;
+    }
+
+    /* ------------------------------------------------------------ */
+    /* Private director chat (isolated)                             */
+    /* ------------------------------------------------------------ */
+
+    async sendDirectorMessage(text) {
+        const message = cleanString(text, 1200, '');
+        if (!message) return false;
+        if (this.privateBusy) return false;
+        const ctx = this.prepareContext();
+        if (!ctx.ok) {
+            this.privateError = '还没有可用的聊天楼层。';
+            this.emit();
+            return false;
+        }
+        // Snapshot the history before adding the new user message.
+        const history = deepClone(this.cold.directorChat);
+        this.cold.directorChat = [...history, { role: 'user', content: message }].slice(-LIMITS.directorChat);
+        const preference = makeDirectorPreferenceFeedback(message);
+        if (preference) {
+            const appended = appendFeedback(this.cold.feedbackQueue, preference);
+            if (appended.entry) {
+                this.cold.feedbackQueue = appended.queue;
+                this.scheduleTasteAuto();
+            }
+        }
+        this.privateError = null;
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.emit();
+
+        const built = buildDirectorChatMessages({
+            hot: this.hot, cold: this.cold, settings: this.settings, history, userMessage: message,
+            taste: this.getTasteContext(),
+        });
+        const out = await this.runPrivateRequest({
+            chatId: ctx.chatId, floorId: ctx.floorId,
+            request: { systemPrompt: built.systemPrompt, prompt: built.prompt, purpose: 'director', minTokens: 900 },
+        });
+        if (!out || out.stale || out.aborted) {
+            this.privateError = '聊天或楼层已变化，本次私聊结果已被丢弃（未串楼）。';
+            this.emit();
+            return false;
+        }
+        if (out.error) {
+            this.emit();
+            return false;
+        }
+        const parsed = parseDirectorChatResponse(out.result);
+        if (!parsed) {
+            this.privateError = '导演回复不是合法 JSON，已静默丢弃。';
+            this.emit();
+            return false;
+        }
+        // Supersede older un-applied patch cards so Apply always targets the latest plan.
+        this.cold.directorChat = this.cold.directorChat.map((m) => {
+            if (m.role === 'assistant' && !m.applied && Array.isArray(m.patches) && m.patches.length) return { ...m, applied: true };
+            return m;
+        });
+        this.cold.directorChat.push({ role: 'assistant', content: parsed.reply, patches: parsed.patches });
+        this.cold.directorChat = this.cold.directorChat.slice(-LIMITS.directorChat);
+        this.cold = normalizeColdState(this.cold);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.privateError = null;
+        this.emit();
+        return true;
+    }
+
+    applyPatches(index = null) {
+        const list = this.cold.directorChat;
+        let targetIndex = index;
+        if (targetIndex === null || targetIndex === undefined) {
+            for (let i = list.length - 1; i >= 0; i--) {
+                if (list[i].role === 'assistant' && Array.isArray(list[i].patches) && list[i].patches.length && !list[i].applied) {
+                    targetIndex = i;
+                    break;
+                }
+            }
+        }
+        if (targetIndex === null || targetIndex === undefined || targetIndex < 0 || targetIndex >= list.length) return false;
+        const target = list[targetIndex];
+        if (!target || target.role !== 'assistant' || target.applied || !Array.isArray(target.patches) || !target.patches.length) return false;
+        this.preemptDailyForEdit();
+        const res = applyDirectorPatches(this.hot, this.cold, target.patches);
+        if (!res.ok) {
+            target.rejected = res.rejected;
+            this.cold = normalizeColdState(this.cold);
+            adapter.writeChatCold(this.cold);
+            void adapter.persistChat();
+            this.emit();
+            return false;
+        }
+        const resultCold = res.cold;
+        const appliedMsg = resultCold.directorChat[targetIndex];
+        if (appliedMsg) {
+            appliedMsg.applied = true;
+            appliedMsg.rejected = res.rejected;
+        }
+        this.hot = res.hot;
+        this.cold = resultCold;
+        this.cold.lastPatchUndo = res.undo;
+        this.cold = normalizeColdState(this.cold);
+        adapter.writeSnapshotAt(this.stateFloor(), this.hot);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.lastSnapshotFloor = this.stateFloor();
+        this.emit();
+        return true;
+    }
+
+    undoPatch() {
+        if (!this.cold.lastPatchUndo) return false;
+        const restored = undoDirectorPatches(this.hot, this.cold, this.cold.lastPatchUndo);
+        if (!restored) return false;
+        this.preemptDailyForEdit();
+        this.hot = restored.hot;
+        this.cold = restored.cold;
+        this.cold.lastPatchUndo = null;
+        // Mark the most recent applied assistant card as undone.
+        for (let i = this.cold.directorChat.length - 1; i >= 0; i--) {
+            const m = this.cold.directorChat[i];
+            if (m.role === 'assistant' && m.applied) { m.undo = true; break; }
+        }
+        this.cold = normalizeColdState(this.cold);
+        adapter.writeSnapshotAt(this.stateFloor(), this.hot);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.lastSnapshotFloor = this.stateFloor();
+        this.emit();
+        return true;
+    }
+
+    clearDirectorChat() {
+        this.privateRunner.abort();
+        this.privateOp++;
+        this.privateBusy = false;
+        this.cold.directorChat = [];
+        this.cold.lastPatchUndo = null;
+        this.privateError = null;
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.emit();
+    }
+}
+
+function isShortInputSafe(text) {
+    // Local import avoids adding a circular dependency through the class body.
+    const s = String(text ?? '').trim();
+    if (!s) return true;
+    if (/[“”"「」『』]/.test(s)) return false;
+    return Array.from(s.replace(/\s+/g, '')).length <= 8;
+}
+
+function applyChoiceToDraftSafe(currentInput, lastChoiceBase, newChoiceText) {
+    const current = String(currentInput ?? '');
+    const base = String(lastChoiceBase ?? '');
+    const next = String(newChoiceText ?? '');
+    if (!next) return current;
+    if (!current.trim()) return next;
+    if (base && current === base) return next;
+    if (base && current.startsWith(base)) return next + current.slice(base.length);
+    const sep = current.endsWith('\n') ? '' : '\n';
+    return `${current}${sep}${next}`;
+}
+
+function boot() {
+    try {
+        if (globalThis.__autoDirectorApp) return globalThis.__autoDirectorApp;
+        const app = new AutoDirectorApp();
+        app.start();
+        globalThis.__autoDirectorApp = app;
+        return app;
+    } catch (e) {
+        console.error('[AutoDirector] boot failed', e);
+        return null;
+    }
+}
+
+if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', boot, { once: true });
+    } else {
+        // Extensions are normally loaded after the DOM is ready; delay one tick
+        // so other extensions/host scripts have registered their settings.
+        setTimeout(boot, 0);
+    }
+}

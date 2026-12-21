@@ -1,0 +1,1096 @@
+/**
+ * AutoDirector SillyTavern adapter — the only module that touches host globals,
+ * DOM, fetch, or SillyTavern imports. All host calls degrade safely if missing.
+ *
+ * Probed against SillyTavern release (2026-12-20, commit 591f1eb):
+ *   - /script.js: eventSource, event_types, getContext, extension_settings,
+ *     extension_prompts, setExtensionPrompt, generateRaw, generateQuietPrompt,
+ *     Generate, saveSettings, chat_metadata, getCurrentChatId, world-info exports.
+ *   - /scripts/world-info.js: getSortedEntries, loadWorldInfo, selected_world_info.
+ *   - manifest field "generate_interceptor" is executed as
+ *     globalThis[interceptorKey](coreChat, contextSize, abort, type).
+ * Import paths below assume the built file lives at
+ * /scripts/extensions/third-party/auto-director/dist/index.js (five levels up).
+ */
+import * as st from '../../../../../script.js';
+import * as wi from '../../../../../scripts/world-info.js';
+import { DICE_DOMAIN_LABEL, outcomeLabel } from './dice.js';
+
+export const PROMPT_KEY = 'auto_director_cue';
+export const SNAPSHOT_KEY = 'autoDirector';
+export const INPUT_SELECTOR = '#send_textarea';
+export const INPUT_FORM_SELECTOR = '#send_form';
+export const DOCK_ID = 'ad-input-dock';
+
+export function clone(value) {
+    return value === undefined || value === null ? value : JSON.parse(JSON.stringify(value));
+}
+
+/* ------------------------------------------------------------------ */
+/* Capabilities / basic host access                                    */
+/* ------------------------------------------------------------------ */
+
+export const capabilities = Object.freeze({
+    context: typeof st.getContext === 'function',
+    events: !!st.eventSource && typeof st.eventSource.on === 'function',
+    generateRaw: typeof st.generateRaw === 'function',
+    generateQuietPrompt: typeof st.generateQuietPrompt === 'function',
+    generate: typeof st.Generate === 'function',
+    extensionPrompts: !!st.extension_prompts,
+    worldInfo: typeof wi.getSortedEntries === 'function',
+    messageExtra: true,
+});
+
+export function getClientVersion() {
+    return String(st.CLIENT_VERSION ?? '');
+}
+
+export function getContext() {
+    try {
+        return st.getContext?.() || null;
+    } catch {
+        return null;
+    }
+}
+
+export function getEventSource() {
+    return st.eventSource || null;
+}
+
+export function getEvents() {
+    return st.event_types || getContext()?.eventTypes || null;
+}
+
+export function getChat() {
+    if (Array.isArray(st.chat)) return st.chat;
+    const c = getContext()?.chat;
+    return Array.isArray(c) ? c : [];
+}
+
+export function getChatId() {
+    try {
+        const ctx = getContext();
+        return String(
+            ctx?.getCurrentChatId?.()
+            ?? (typeof st.getCurrentChatId === 'function' ? st.getCurrentChatId() : '')
+            ?? ctx?.chatId
+            ?? st.chat_metadata?.chat_id
+            ?? `${ctx?.groupId ?? 'g'}:${ctx?.characterId ?? 'c'}`,
+        );
+    } catch {
+        return '';
+    }
+}
+
+export function getLastFloor() {
+    return getChat().length - 1;
+}
+
+export function isGenerating() {
+    try {
+        return typeof st.isGenerating === 'function' ? !!st.isGenerating() : !!getContext()?.isGenerating;
+    } catch {
+        return false;
+    }
+}
+
+export function getPlayerName() {
+    try {
+        return String(st.name1 ?? getContext()?.name1 ?? '玩家') || '玩家';
+    } catch {
+        return '玩家';
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings / chat metadata                                            */
+/* ------------------------------------------------------------------ */
+
+export function readGlobalSettings() {
+    try {
+        return st.extension_settings?.autoDirector ?? null;
+    } catch {
+        return null;
+    }
+}
+
+export function writeGlobalSettings(settings) {
+    try {
+        if (!st.extension_settings) return false;
+        st.extension_settings.autoDirector = clone(settings);
+        return true;
+    } catch (e) {
+        console.warn('[AutoDirector] writeGlobalSettings failed', e);
+        return false;
+    }
+}
+
+export async function persistSettings() {
+    try {
+        if (typeof st.saveSettings === 'function') {
+            await st.saveSettings();
+            return true;
+        }
+        if (typeof st.saveSettingsDebounced === 'function') {
+            st.saveSettingsDebounced();
+            return true;
+        }
+    } catch (e) {
+        console.warn('[AutoDirector] persistSettings failed', e);
+    }
+    return false;
+}
+
+export function readChatCold() {
+    try {
+        return st.chat_metadata?.[SNAPSHOT_KEY] ?? getContext()?.chatMetadata?.[SNAPSHOT_KEY] ?? null;
+    } catch {
+        return null;
+    }
+}
+
+export function writeChatCold(cold) {
+    try {
+        if (st.chat_metadata && typeof st.chat_metadata === 'object') {
+            st.chat_metadata[SNAPSHOT_KEY] = clone(cold);
+            return true;
+        }
+        const meta = getContext()?.chatMetadata;
+        if (meta && typeof meta === 'object') {
+            meta[SNAPSHOT_KEY] = clone(cold);
+            return true;
+        }
+    } catch (e) {
+        console.warn('[AutoDirector] writeChatCold failed', e);
+    }
+    return false;
+}
+
+/**
+ * Per-card taste lives in the character's extension field so it follows that
+ * card across chats. Group chats have no single card, so they fall back to the
+ * chat metadata copy (which the controller keeps in cold.cardTaste).
+ */
+export function readCardTaste() {
+    try {
+        const ctx = getContext();
+        if (!ctx || ctx.groupId) return null;
+        const ch = ctx.characters?.[ctx.characterId];
+        const value = ch?.data?.extensions?.autoDirectorTaste;
+        return value && typeof value === 'object' ? clone(value) : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Best-effort card persistence; returns 'card' or 'chat' (fallback only). */
+export async function writeCardTaste(taste) {
+    try {
+        const ctx = getContext();
+        if (!ctx || ctx.groupId) return 'chat';
+        if (ctx.characterId !== undefined && typeof ctx.writeExtensionField === 'function') {
+            await ctx.writeExtensionField(ctx.characterId, 'autoDirectorTaste', clone(taste));
+            return 'card';
+        }
+    } catch (e) {
+        console.warn('[AutoDirector] writeCardTaste failed; chat fallback retained', e);
+    }
+    return 'chat';
+}
+
+export function readCardProfile() {
+    try {
+        const ctx = getContext();
+        if (!ctx || ctx.groupId) return null;
+        const ch = ctx.characters?.[ctx.characterId];
+        const value = ch?.data?.extensions?.autoDirectorProfile;
+        return value && typeof value === 'object' ? clone(value) : null;
+    } catch {
+        return null;
+    }
+}
+
+export async function writeCardProfile(profile) {
+    try {
+        const ctx = getContext();
+        if (!ctx || ctx.groupId) return 'chat';
+        if (ctx.characterId !== undefined && typeof ctx.writeExtensionField === 'function') {
+            await ctx.writeExtensionField(ctx.characterId, 'autoDirectorProfile', clone(profile));
+            return 'card';
+        }
+    } catch (e) {
+        console.warn('[AutoDirector] writeCardProfile failed; chat fallback retained', e);
+    }
+    return 'chat';
+}
+
+/** Persist chat + metadata after a state change. Never throws. */
+export async function persistChat() {
+    try {
+        const ctx = getContext();
+        if (typeof ctx?.saveChat === 'function') {
+            await ctx.saveChat();
+            return true;
+        }
+        if (typeof st.saveChatConditional === 'function') {
+            await st.saveChatConditional();
+            return true;
+        }
+        if (typeof st.saveChatDebounced === 'function') {
+            st.saveChatDebounced();
+            return true;
+        }
+        if (typeof ctx?.saveMetadataDebounced === 'function') {
+            ctx.saveMetadataDebounced();
+            return true;
+        }
+    } catch (e) {
+        console.warn('[AutoDirector] persistChat failed', e);
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Hidden per-floor snapshots                                          */
+/* ------------------------------------------------------------------ */
+
+export function writeSnapshotToMessage(message, snapshot) {
+    if (!message || typeof message !== 'object' || !snapshot) return false;
+    const copy = clone(snapshot);
+    if (!message.extra || typeof message.extra !== 'object') message.extra = {};
+    message.extra[SNAPSHOT_KEY] = copy;
+    const swipeId = Number.isInteger(message.swipe_id) ? message.swipe_id : 0;
+    if (Array.isArray(message.swipe_info) && message.swipe_info[swipeId]) {
+        if (!message.swipe_info[swipeId].extra || typeof message.swipe_info[swipeId].extra !== 'object') message.swipe_info[swipeId].extra = {};
+        message.swipe_info[swipeId].extra[SNAPSHOT_KEY] = clone(snapshot);
+    }
+    return true;
+}
+
+export function writeSnapshotAt(floor, snapshot) {
+    const chat = getChat();
+    const index = Number(floor);
+    if (!Number.isInteger(index) || index < 0 || index >= chat.length) return false;
+    return writeSnapshotToMessage(chat[index], snapshot);
+}
+
+/** Read the roll metadata for a message (always through the snapshot, never mes). */
+export function readRollFromMessage(message) {
+    if (!message) return null;
+    try {
+        const snap = message.extra?.[SNAPSHOT_KEY]
+            || message.swipe_info?.[message.swipe_id ?? 0]?.extra?.[SNAPSHOT_KEY];
+        return snap?.lastRoll || null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Lightweight read-only floor decoration. Never changes message.mes.
+ * Rebuild all tags so chat switching / redraw leaves no stale labels.
+ */
+/* ------------------------------------------------------------------ */
+/* Explicit floor feedback controls (read-only DOM, never mes)         */
+/* ------------------------------------------------------------------ */
+
+let floorFeedbackHandler = null;
+let floorFeedbackDelegationInstalled = false;
+
+/** Registered by the controller before hydrate; no handler = buttons inert. */
+export function registerFloorFeedback({ onFeedback = null, getState = null } = {}) {
+    floorFeedbackHandler = {
+        onFeedback: typeof onFeedback === 'function' ? onFeedback : null,
+        getState: typeof getState === 'function' ? getState : null,
+    };
+    installFloorFeedbackDelegation();
+}
+
+function installFloorFeedbackDelegation() {
+    if (floorFeedbackDelegationInstalled || typeof document === 'undefined') return;
+    floorFeedbackDelegationInstalled = true;
+    try {
+        document.addEventListener('click', onFloorFeedbackClick, true);
+        document.addEventListener('keydown', onFloorFeedbackKeydown, true);
+    } catch (e) {
+        console.warn('[AutoDirector] feedback delegation failed', e);
+    }
+}
+
+function floorFeedbackState(floorId) {
+    try {
+        return floorFeedbackHandler?.getState?.(floorId) || null;
+    } catch {
+        return null;
+    }
+}
+
+function callFloorFeedback(payload) {
+    try {
+        floorFeedbackHandler?.onFeedback?.(payload);
+    } catch (e) {
+        console.warn('[AutoDirector] floor feedback handler failed', e);
+    }
+}
+
+function markFloorFeedback(fbRoot, state) {
+    if (!fbRoot) return;
+    const up = fbRoot.querySelector('[data-ad-feedback="up"]');
+    const down = fbRoot.querySelector('[data-ad-feedback="down"]');
+    if (up) up.classList.toggle('ad-is-up', state?.verdict === 'up');
+    if (down) down.classList.toggle('ad-is-down', state?.verdict === 'down');
+    const input = fbRoot.querySelector('.ad-floor-reason-input');
+    if (input && typeof state?.note === 'string' && state.note) input.value = state.note;
+}
+
+function closeReasonPopovers(except = null) {
+    if (typeof document === 'undefined') return;
+    document.querySelectorAll('#chat .ad-floor-feedback.ad-is-open').forEach((el) => {
+        if (el === except) return;
+        el.classList.remove('ad-is-open');
+        const reason = el.querySelector('.ad-floor-reason');
+        if (reason) reason.hidden = true;
+    });
+}
+
+function openReasonPopover(fbRoot) {
+    closeReasonPopovers(fbRoot);
+    fbRoot.classList.add('ad-is-open');
+    const reason = fbRoot.querySelector('.ad-floor-reason');
+    if (reason) reason.hidden = false;
+    const input = fbRoot.querySelector('.ad-floor-reason-input');
+    try { input?.focus?.(); } catch { /* noop */ }
+}
+
+function onFloorFeedbackClick(event) {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const fbRoot = target.closest('.ad-floor-feedback');
+    if (!fbRoot) return;
+    const thumb = target.closest('[data-ad-feedback]');
+    if (thumb) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const floorId = Number(thumb.getAttribute('data-ad-floor'));
+        const verdict = thumb.getAttribute('data-ad-feedback');
+        if (!Number.isInteger(floorId) || !['up', 'down'].includes(verdict)) return;
+        callFloorFeedback({ floorId, verdict });
+        markFloorFeedback(fbRoot, floorFeedbackState(floorId));
+        openReasonPopover(fbRoot);
+        return;
+    }
+    const action = target.closest('[data-ad-feedback-action]')?.getAttribute('data-ad-feedback-action');
+    if (!action) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (action === 'close') {
+        fbRoot.classList.remove('ad-is-open');
+        const reason = fbRoot.querySelector('.ad-floor-reason');
+        if (reason) reason.hidden = true;
+        return;
+    }
+    if (action === 'save') {
+        const floorId = Number(fbRoot.getAttribute('data-ad-floor-wrap'));
+        const input = fbRoot.querySelector('.ad-floor-reason-input');
+        const note = String(input?.value ?? '').trim().slice(0, 80);
+        const state = floorFeedbackState(floorId);
+        const verdict = state?.verdict || (fbRoot.querySelector('[data-ad-feedback].ad-is-up') ? 'up' : (fbRoot.querySelector('[data-ad-feedback].ad-is-down') ? 'down' : ''));
+        if (Number.isInteger(floorId) && ['up', 'down'].includes(verdict)) {
+            callFloorFeedback({ floorId, verdict, note });
+            markFloorFeedback(fbRoot, { verdict, note });
+        }
+        fbRoot.classList.remove('ad-is-open');
+        const reason = fbRoot.querySelector('.ad-floor-reason');
+        if (reason) reason.hidden = true;
+    }
+}
+
+function onFloorFeedbackKeydown(event) {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const input = target.closest('.ad-floor-reason-input');
+    if (!input) return;
+    if (event.key !== 'Enter' && event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const fbRoot = input.closest('.ad-floor-feedback');
+    if (!fbRoot) return;
+    if (event.key === 'Escape') {
+        fbRoot.classList.remove('ad-is-open');
+        const reason = fbRoot.querySelector('.ad-floor-reason');
+        if (reason) reason.hidden = true;
+        return;
+    }
+    const saveBtn = fbRoot.querySelector('[data-ad-feedback-action="save"]');
+    if (saveBtn) saveBtn.click();
+}
+
+function buildFloorFeedbackElement(floorId) {
+    const state = floorFeedbackState(floorId);
+    const fb = document.createElement('span');
+    fb.className = 'ad-floor-feedback';
+    fb.setAttribute('data-ad-floor-wrap', String(floorId));
+    const up = document.createElement('button');
+    up.type = 'button';
+    up.className = `ad-floor-fb-btn ad-floor-up${state?.verdict === 'up' ? ' ad-is-up' : ''}`;
+    up.setAttribute('data-ad-feedback', 'up');
+    up.setAttribute('data-ad-floor', String(floorId));
+    up.title = '对味：记入口味本（可选补半句理由）';
+    up.setAttribute('aria-label', '对味');
+    up.textContent = '👍';
+    const down = document.createElement('button');
+    down.type = 'button';
+    down.className = `ad-floor-fb-btn ad-floor-down${state?.verdict === 'down' ? ' ad-is-down' : ''}`;
+    down.setAttribute('data-ad-feedback', 'down');
+    down.setAttribute('data-ad-floor', String(floorId));
+    down.title = '踩雷：记入口味本（可选补半句理由）';
+    down.setAttribute('aria-label', '踩雷');
+    down.textContent = '👎';
+    const reason = document.createElement('span');
+    reason.className = 'ad-floor-reason';
+    reason.hidden = true;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'ad-floor-reason-input';
+    input.maxLength = 80;
+    input.placeholder = '补半句理由（可留空）';
+    input.value = state?.note || '';
+    input.setAttribute('aria-label', '补充口味反馈理由');
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'ad-floor-reason-btn';
+    save.setAttribute('data-ad-feedback-action', 'save');
+    save.textContent = '记下';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'ad-floor-reason-btn ad-floor-reason-close';
+    close.setAttribute('data-ad-feedback-action', 'close');
+    close.textContent = '收起';
+    reason.append(input, save, close);
+    fb.append(up, down, reason);
+    return fb;
+}
+
+/**
+ * Lightweight read-only floor decoration. Never changes message.mes.
+ * Rebuild all tags/feedback controls so chat switching / redraw leaves no stale DOM.
+ */
+export function decorateRollTags() {
+    if (typeof document === 'undefined') return;
+    try {
+        installFloorFeedbackDelegation();
+        document.querySelectorAll('#chat .ad-roll-tag, #chat .ad-floor-feedback').forEach((n) => n.remove());
+        const chat = getChat();
+        document.querySelectorAll('#chat .mes').forEach((el) => {
+            const id = Number(el.getAttribute('mesid'));
+            if (!Number.isInteger(id) || !chat[id]) return;
+            const message = chat[id];
+            const block = el.querySelector('.mes_block');
+            if (!block) return;
+            const mesText = block.querySelector('.mes_text');
+            const anchor = mesText && mesText.parentElement === block;
+            const insertBeforeText = (node) => (anchor ? block.insertBefore(node, mesText) : block.appendChild(node));
+            const roll = readRollFromMessage(message);
+            if (roll && roll.roll && roll.outcome) {
+                const tag = document.createElement('div');
+                tag.className = `ad-roll-tag ad-roll-${roll.outcome}`;
+                tag.textContent = `d100 ${roll.roll} · ${roll.chance}%${roll.autoPass ? ' 稳过' : ''} · ${DICE_DOMAIN_LABEL[roll.domain] || roll.domain} · ${outcomeLabel(roll.outcome)}`;
+                tag.title = `${roll.label || '本地判定'}${roll.dc ? ` · DC ${roll.dc}` : ''}${roll.gateCapped ? ' · 未过门槛封顶' : ''}`;
+                insertBeforeText(tag);
+            }
+            if (!message.is_user && !message.is_system) {
+                insertBeforeText(buildFloorFeedbackElement(id));
+            }
+        });
+    } catch (e) {
+        console.warn('[AutoDirector] decorateRollTags failed', e);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Temporary actor prompt injection                                    */
+/* ------------------------------------------------------------------ */
+
+export function setActorPrompt(text) {
+    if (!text) {
+        clearActorPrompt();
+        return false;
+    }
+    try {
+        if (typeof st.setExtensionPrompt === 'function') {
+            const pos = st.extension_prompt_types?.IN_CHAT ?? 1;
+            const role = st.extension_prompt_roles?.SYSTEM ?? 0;
+            st.setExtensionPrompt(PROMPT_KEY, text, pos, 1, false, role);
+            return true;
+        }
+        if (st.extension_prompts && typeof st.extension_prompts === 'object') {
+            st.extension_prompts[PROMPT_KEY] = { value: String(text), position: 1, depth: 1, scan: false, role: 0, filter: null };
+            return true;
+        }
+    } catch (e) {
+        console.warn('[AutoDirector] setActorPrompt failed', e);
+    }
+    return false;
+}
+
+export function clearActorPrompt() {
+    try {
+        if (typeof st.setExtensionPrompt === 'function') {
+            const pos = st.extension_prompt_types?.IN_CHAT ?? 1;
+            const role = st.extension_prompt_roles?.SYSTEM ?? 0;
+            st.setExtensionPrompt(PROMPT_KEY, '', pos, 1, false, role);
+        }
+        if (st.extension_prompts && typeof st.extension_prompts === 'object') {
+            delete st.extension_prompts[PROMPT_KEY];
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Input dock & fill helpers (never auto-send)                         */
+/* ------------------------------------------------------------------ */
+
+export function getInputElement() {
+    if (typeof document === 'undefined') return null;
+    return document.querySelector(INPUT_SELECTOR);
+}
+
+export function getInputText() {
+    const el = getInputElement();
+    return el ? String(el.value ?? '') : '';
+}
+
+export function setInputText(text) {
+    const el = getInputElement();
+    if (!el) return false;
+    try {
+        const next = String(text ?? '');
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        if (setter) setter.call(el, next);
+        else el.value = next;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.focus?.();
+        try { el.setSelectionRange?.(next.length, next.length); } catch { /* noop */ }
+        return true;
+    } catch (e) {
+        console.warn('[AutoDirector] setInputText failed', e);
+        return false;
+    }
+}
+
+export function hasInputDraft() {
+    return getInputText().trim().length > 0;
+}
+
+/** Mount the options capsule bar + roll strip inside #send_form, above the input row. */
+export function mountInputDock(element) {
+    if (typeof document === 'undefined' || !element) return false;
+    try {
+        const old = document.getElementById(DOCK_ID);
+        if (old && old !== element) old.remove();
+        const form = document.querySelector(INPUT_FORM_SELECTOR);
+        if (!form) return false;
+        const nonQR = form.querySelector('#nonQRFormItems');
+        if (nonQR) form.insertBefore(element, nonQR);
+        else form.prepend(element);
+        return true;
+    } catch (e) {
+        console.warn('[AutoDirector] mountInputDock failed', e);
+        return false;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Character cards, worldbook, extension prompts                       */
+/* ------------------------------------------------------------------ */
+
+function normalizeOwnerCharacter(ch) {
+    const d = ch?.data || {};
+    return {
+        name: ch?.name ?? d.name ?? '',
+        description: ch?.description ?? d.description ?? '',
+        personality: ch?.personality ?? d.personality ?? '',
+        scenario: ch?.scenario ?? d.scenario ?? '',
+        first_mes: ch?.first_mes ?? d.first_mes ?? '',
+        mes_example: ch?.mes_example ?? d.mes_example ?? '',
+        creator_notes: d.creator_notes ?? ch?.creator_notes ?? ch?.creatorcomment ?? '',
+        tags: ch?.tags ?? d.tags ?? [],
+        alternate_greetings: d.alternate_greetings ?? ch?.alternate_greetings ?? [],
+        system_prompt: d.system_prompt ?? ch?.system_prompt ?? '',
+        post_history_instructions: d.post_history_instructions ?? ch?.post_history_instructions ?? '',
+        avatar: ch?.avatar ?? '',
+        data: ch?.data || {},
+    };
+}
+
+/** Full fields of active card(s), including creator_notes / first_mes / tags / alternate_greetings. */
+export function readCharacterCards() {
+    const ctx = getContext();
+    const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+    const picked = [];
+    if (ctx?.groupId) {
+        const group = (ctx.groups || []).find((g) => g.id == ctx.groupId);
+        for (const avatar of group?.members || []) {
+            if (group.disabled_members?.includes(avatar)) continue;
+            const ch = characters.find((c) => c.avatar === avatar);
+            if (ch) picked.push(normalizeOwnerCharacter(ch));
+        }
+    } else if (ctx?.characterId !== undefined && characters[ctx.characterId]) {
+        picked.push(normalizeOwnerCharacter(characters[ctx.characterId]));
+    }
+    if (!picked.length && characters.length === 1) picked.push(normalizeOwnerCharacter(characters[0]));
+    let personaDescription = '';
+    try {
+        personaDescription = String(st.power_user?.persona_description ?? '').trim();
+    } catch { /* optional */ }
+    return {
+        characters: picked,
+        primary: picked[0] || { name: '角色', description: '', creator_notes: '', first_mes: '', tags: [], alternate_greetings: [], data: {} },
+        playerName: getPlayerName(),
+        personaDescription,
+        isGroup: !!ctx?.groupId,
+        coreCastCount: picked.length || 1,
+    };
+}
+
+function normalizeWorldEntry(e) {
+    return {
+        uid: e.uid,
+        world: e.world ?? '',
+        comment: e.comment ?? e.title ?? e.name ?? '',
+        key: Array.isArray(e.key) ? e.key : (e.key ? [e.key] : []),
+        keysecondary: Array.isArray(e.keysecondary) ? e.keysecondary : (e.keysecondary ? [e.keysecondary] : []),
+        content: String(e.content ?? ''),
+        constant: e.constant === true,
+        disable: e.disable === true,
+        order: e.order,
+        position: e.position,
+        depth: e.depth,
+        probability: e.probability,
+        selective: e.selective,
+        group: e.group,
+        vectorized: e.vectorized,
+        excludeRecursion: e.excludeRecursion,
+        preventRecursion: e.preventRecursion,
+    };
+}
+
+/** Enabled + disabled entries of all active worlds, with full text and metadata. */
+export async function readWorldEntries() {
+    try {
+        if (typeof wi.getSortedEntries === 'function') {
+            const entries = await wi.getSortedEntries();
+            if (Array.isArray(entries)) return entries.map(normalizeWorldEntry);
+        }
+    } catch (e) {
+        console.warn('[AutoDirector] getSortedEntries failed; trying fallback', e);
+    }
+    // Fallback: load active worlds directly.
+    try {
+        const names = new Set();
+        const selected = wi.selected_world_info || st.selected_world_info || [];
+        for (const n of selected) names.add(n);
+        const ctx = getContext();
+        const ch = ctx?.characters?.[ctx?.characterId];
+        const charWorld = ch?.data?.extensions?.world;
+        if (charWorld) names.add(charWorld);
+        const chatWorld = st.chat_metadata?.world_info;
+        if (chatWorld) names.add(chatWorld);
+        const out = [];
+        if (typeof wi.loadWorldInfo === 'function') {
+            for (const name of names) {
+                const data = await wi.loadWorldInfo(name);
+                for (const e of Object.values(data?.entries || {})) out.push(normalizeWorldEntry({ ...e, world: name }));
+            }
+        }
+        return out;
+    } catch (e) {
+        console.warn('[AutoDirector] worldbook fallback failed', e);
+        return [];
+    }
+}
+
+export function getExtensionPrompts() {
+    try {
+        const prompts = st.extension_prompts || getContext()?.extensionPrompts || {};
+        return Object.entries(prompts)
+            .filter(([key, item]) => key !== PROMPT_KEY && item && String(item.value ?? '').trim())
+            .map(([key, item]) => ({
+                key,
+                value: String(item.value ?? ''),
+                position: item.position,
+                depth: item.depth,
+                scan: item.scan === true,
+            }));
+    } catch {
+        return [];
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* LLM calls                                                           */
+/* ------------------------------------------------------------------ */
+
+const PURPOSE_MIN_TOKENS = Object.freeze({
+    combined: 0,
+    chunk: 900,
+    director: 900,
+    events: 1200,
+    replan: 1800,
+    spine: 1800,
+    taste: 1000,
+    profile: 1100,
+});
+
+export function normalizeChatCompletionsUrl(baseUrl) {
+    let s = String(baseUrl ?? '').trim().replace(/\/+$/, '');
+    if (!s) return '';
+    if (/\/chat\/completions$/i.test(s)) return s;
+    if (/\/v\d+(?:\.\d+)?$/i.test(s)) return `${s}/chat/completions`;
+    try {
+        const u = new URL(s);
+        if (!u.pathname || u.pathname === '/') return `${s}/v1/chat/completions`;
+    } catch {
+        // leave for validation below
+    }
+    return `${s}/chat/completions`;
+}
+
+function applyThinkingControls(body, api) {
+    if (!api.disableThinking) return;
+    const url = String(api.baseUrl || '').toLowerCase();
+    const model = String(api.model || '').toLowerCase();
+    if (url.includes('deepseek') || model.includes('deepseek') || url.includes('volces') || model.includes('doubao')) {
+        body.thinking = { type: 'disabled' };
+    } else if (url.includes('dashscope') || url.includes('aliyuncs') || url.includes('siliconflow') || model.includes('qwen')) {
+        body.enable_thinking = false;
+    } else if (url.includes('openrouter')) {
+        body.reasoning = { exclude: true };
+    }
+    // Unknown OpenAI-compatible providers: do not send provider-specific fields
+    // that could produce a 400. Users can disable thinking in the model name or gateway.
+}
+
+function contentFromMessageResponse(data) {
+    const choice = data?.choices?.[0];
+    const content = choice?.message?.content ?? choice?.text ?? data?.message?.content ?? '';
+    if (Array.isArray(content)) return content.map((p) => (typeof p === 'string' ? p : (p?.text ?? ''))).join('');
+    return typeof content === 'string' ? content : '';
+}
+
+function contentFromDelta(delta) {
+    if (!delta) return '';
+    const c = delta.content ?? delta.text ?? '';
+    if (Array.isArray(c)) return c.map((p) => (typeof p === 'string' ? p : (p?.text ?? ''))).join('');
+    return typeof c === 'string' ? c : '';
+}
+
+function timeoutError() {
+    const err = new Error('请求超时');
+    err.name = 'TimeoutError';
+    err.code = 'ETIMEDOUT';
+    return err;
+}
+
+async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, signal = null }) {
+    const url = normalizeChatCompletionsUrl(api.baseUrl);
+    if (!url) throw Object.assign(new Error('未填写 Base URL'), { code: 'CONFIG' });
+    if (!api.model) throw Object.assign(new Error('未填写模型名'), { code: 'CONFIG' });
+    let parsed;
+    try {
+        parsed = new URL(url);
+        if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('protocol');
+    } catch {
+        throw Object.assign(new Error('Base URL 不是合法的 http(s) 地址'), { code: 'CONFIG' });
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutMs = Math.max(3000, Number(api.timeoutMs) || 30000);
+    const timer = setTimeout(() => {
+        timedOut = true;
+        try { controller.abort(); } catch { /* noop */ }
+    }, timeoutMs);
+    const onAbort = () => { try { controller.abort(); } catch { /* noop */ } };
+    if (signal) {
+        if (signal.aborted) controller.abort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const messages = [];
+    if (systemPrompt) messages.push({ role: 'system', content: String(systemPrompt) });
+    messages.push({ role: 'user', content: String(prompt ?? '') });
+    const body = {
+        model: api.model,
+        messages,
+        max_tokens: Math.max(16, Number(maxTokens) || 800),
+        temperature: 0.65,
+        stream: api.streaming === true,
+    };
+    applyThinkingControls(body, api);
+
+    try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (api.apiKey) headers.Authorization = `Bearer ${api.apiKey}`;
+        let response;
+        try {
+            response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
+        } catch (e) {
+            if (timedOut) throw timeoutError();
+            if (controller.signal.aborted) {
+                const err = new Error('请求已取消。');
+                err.name = 'AbortError';
+                throw err;
+            }
+            const err = new Error('CORS_OR_NETWORK');
+            err.code = 'CORS_OR_NETWORK';
+            err.cause = e;
+            throw err;
+        }
+        if (!response.ok) {
+            let text = '';
+            try { text = await response.text(); } catch { /* noop */ }
+            const err = new Error(`HTTP ${response.status}`);
+            err.name = 'HttpError';
+            err.status = response.status;
+            err.body = text.slice(0, 800);
+            throw err;
+        }
+        const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+        if (body.stream && contentType.includes('text/event-stream') && response.body?.getReader) {
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let content = '';
+            let sawData = false;
+            const consumeLine = (line) => {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith('data:')) return false;
+                const payload = trimmed.slice(5).trim();
+                if (!payload) return false;
+                if (payload === '[DONE]') return true;
+                sawData = true;
+                let chunk;
+                try { chunk = JSON.parse(payload); } catch { return false; }
+                if (chunk?.error) {
+                    const err = new Error(chunk.error.message || 'stream error');
+                    err.name = 'StreamError';
+                    err.body = JSON.stringify(chunk.error).slice(0, 800);
+                    throw err;
+                }
+                content += contentFromDelta(chunk?.choices?.[0]?.delta) || contentFromDelta(chunk?.choices?.[0]?.message);
+                return false;
+            };
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split(/\r?\n/);
+                buffer = lines.pop() || '';
+                for (const line of lines) {
+                    if (consumeLine(line)) return content.trim();
+                }
+            }
+            if (buffer.trim()) consumeLine(buffer);
+            if (!sawData) {
+                // A proxy may ignore stream=true and return one JSON body.
+                try {
+                    const fallback = JSON.parse(buffer.trim());
+                    const text = contentFromMessageResponse(fallback);
+                    if (text) return text.trim();
+                } catch { /* noop */ }
+            }
+            if (!content.trim()) throw Object.assign(new Error('流式响应没有内容'), { name: 'BadResponse' });
+            return content.trim();
+        }
+        const data = await response.json();
+        if (data?.error) {
+            const err = new Error(data.error.message || '接口返回 error');
+            err.name = 'ApiError';
+            err.body = JSON.stringify(data.error).slice(0, 800);
+            throw err;
+        }
+        const text = contentFromMessageResponse(data);
+        if (!text.trim()) throw Object.assign(new Error('响应中没有正文内容'), { name: 'BadResponse' });
+        return text.trim();
+    } catch (e) {
+        if (timedOut) throw timeoutError();
+        if (e?.name === 'AbortError' || controller.signal.aborted) {
+            const err = new Error('请求已取消。');
+            err.name = 'AbortError';
+            throw err;
+        }
+        throw e;
+    } finally {
+        clearTimeout(timer);
+        if (signal) {
+            try { signal.removeEventListener('abort', onAbort); } catch { /* noop */ }
+        }
+    }
+}
+
+function raceWithAbort(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) {
+        Promise.resolve(promise).catch(() => {});
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        return Promise.reject(err);
+    }
+    return new Promise((resolve, reject) => {
+        let done = false;
+        const onAbort = () => {
+            if (done) return;
+            done = true;
+            Promise.resolve(promise).catch(() => {});
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve(promise).then((v) => {
+            if (done) return;
+            done = true;
+            try { signal.removeEventListener('abort', onAbort); } catch { /* noop */ }
+            resolve(v);
+        }, (e) => {
+            if (done) return;
+            done = true;
+            try { signal.removeEventListener('abort', onAbort); } catch { /* noop */ }
+            reject(e);
+        });
+    });
+}
+
+/** Main API (current character), silent raw/quiet generation; no world info added. */
+export async function callMainLLM({ systemPrompt = '', prompt = '', maxTokens = 800, signal = null, timeoutMs = 120000 } = {}) {
+    const length = Math.max(64, Number(maxTokens) || 800);
+    let job;
+    if (typeof st.generateRaw === 'function') {
+        // generateRaw is the current host's raw prompt API. It does not emit
+        // GENERATION_STARTED or run front-stage generation interceptors.
+        job = st.generateRaw({ prompt: String(prompt ?? ''), systemPrompt: String(systemPrompt ?? ''), responseLength: length, trimNames: false });
+    } else if (typeof st.generateQuietPrompt === 'function') {
+        job = st.generateQuietPrompt({ quietPrompt: `${systemPrompt}\n\n${prompt}`, skipWIAN: true, responseLength: length, quietName: 'AutoDirector' });
+    } else {
+        throw Object.assign(new Error('当前 SillyTavern 版本没有可用的静默生成接口'), { code: 'NO_MAIN_API' });
+    }
+    let timer = null;
+    const raw = await Promise.race([Promise.resolve(job), new Promise((_, rej) => {
+        // generateRaw has no AbortSignal; this failsafe rejects the caller and
+        // lets the triple lock silently discard a late result.
+        timer = setTimeout(() => rej(timeoutError()), Math.max(3000, Number(timeoutMs) || 120000));
+        timer?.unref?.();
+    })]).finally(() => { if (timer) clearTimeout(timer); });
+    const text = typeof raw === 'string' ? raw : (raw?.text ?? '');
+    if (!text.trim()) throw Object.assign(new Error('主 API 返回空内容'), { name: 'BadResponse' });
+    return text.trim();
+}
+
+function minTokensFor(api, purpose, minTokens) {
+    const base = Math.max(100, Number(api.maxTokens) || 800);
+    const floor = Math.max(Number(PURPOSE_MIN_TOKENS[purpose] || 0), Number(minTokens) || 0);
+    return Math.max(base, floor);
+}
+
+/**
+ * Dual-channel LLM entry. Secondary API when enabled/configured, otherwise the
+ * current main API via generateRaw. Errors are thrown for the runner to absorb.
+ */
+export async function callLLM({
+    systemPrompt = '', prompt = '', settings = null, signal = null, purpose = 'combined', minTokens = 0,
+} = {}) {
+    const api = settings?.api || {};
+    const useSecondary = api.useSecondary === true && String(api.baseUrl || '').trim() && String(api.model || '').trim();
+    const maxTokens = minTokensFor(api, purpose, minTokens);
+    if (useSecondary) {
+        return requestChatCompletion({ api, systemPrompt, prompt, maxTokens, signal });
+    }
+    if (signal?.aborted) {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        throw err;
+    }
+    return callMainLLM({ systemPrompt, prompt, maxTokens, signal, timeoutMs: Math.max(3000, Number(api.timeoutMs) || 30000) });
+}
+
+function classifyFetchFailure(error) {
+    if (error?.code === 'CONFIG') return { ok: false, kind: 'config', message: error.message };
+    if (error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT') {
+        return { ok: false, kind: 'timeout', message: '在超时时间内没有收到响应。可尝试增大 timeoutMs，或为慢速代理开启 streaming。' };
+    }
+    if (error?.code === 'CORS_OR_NETWORK') {
+        return {
+            ok: false, kind: 'cors',
+            message: '浏览器没有拿到任何 HTTP 响应：最常见是 CORS 跨域被拦截（或网络不可达），不是 Key 本身报错。Key/URL/模型错误通常会返回 401/403/404/400 等 HTTP 响应。排查：确认 Base URL 是 https，且服务允许从浏览器域名跨域；必要时改用允许 CORS 的中转/自建反代，再点测试。',
+        };
+    }
+    if (error?.status) {
+        const status = error.status;
+        const body = String(error.body || '').replace(/\s+/g, ' ').slice(0, 260);
+        if (status === 401 || status === 403) return { ok: false, kind: 'auth', status, message: `Key 无效、过期或没有该模型的权限（HTTP ${status}）。${body ? `服务端：${body}` : ''}` };
+        if (status === 404) return { ok: false, kind: 'not_found', status, message: `接口地址或模型名不存在（HTTP 404）。检查 Base URL 是否需要 /v1，以及模型名是否拼写正确。${body ? `服务端：${body}` : ''}` };
+        if (status === 429) return { ok: false, kind: 'rate_limit', status, message: '请求被限流（HTTP 429）。稍后再试，或换用不限流的通道。' };
+        if (status >= 500) return { ok: false, kind: 'server', status, message: `上游服务错误（HTTP ${status}）。这是服务端/中转站问题，不是本地扩展阻塞。${body ? `服务端：${body}` : ''}` };
+        return { ok: false, kind: 'http', status, message: `请求被拒绝（HTTP ${status}）。常见原因是模型名、Base URL 或请求参数（如 disableThinking 在未知中转站不被支持）不匹配。${body ? `服务端：${body}` : ''}` };
+    }
+    if (error?.name === 'BadResponse' || error?.name === 'StreamError') return { ok: false, kind: 'response', message: `接口返回了无法使用的内容：${error.message}` };
+    return { ok: false, kind: 'unknown', message: `测试失败：${error?.message || '未知错误'}` };
+}
+
+/** One-click connectivity test with explicit CORS vs Key/URL/model distinction. */
+export async function testSecondaryConnection(apiRaw = {}) {
+    const api = {
+        baseUrl: String(apiRaw.baseUrl || '').trim(),
+        apiKey: String(apiRaw.apiKey || '').trim(),
+        model: String(apiRaw.model || '').trim(),
+        maxTokens: 16,
+        disableThinking: apiRaw.disableThinking !== false,
+        timeoutMs: Math.min(20000, Math.max(3000, Number(apiRaw.timeoutMs) || 30000)),
+        streaming: false,
+    };
+    if (!api.baseUrl || !api.model) {
+        return { ok: false, kind: 'config', message: '请先填写 Base URL 与 Model。' };
+    }
+    const started = Date.now();
+    try {
+        const text = await requestChatCompletion({
+            api,
+            systemPrompt: '',
+            prompt: '只回复两个字母：OK',
+            maxTokens: 16,
+        });
+        return { ok: true, kind: 'ok', latencyMs: Date.now() - started, message: `连通成功（HTTP 200，${Date.now() - started}ms）。模型回复：${text.slice(0, 40)}` };
+    } catch (e) {
+        const result = classifyFetchFailure(e);
+        return { ...result, latencyMs: Date.now() - started };
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Auto-play trigger                                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Trigger the next regular foreground generation without adding a fake user
+ * message. Current ST supports automatic_trigger:true on Generate('normal').
+ * The controller gates this by draft/busy/stop/maxAutoTurns.
+ */
+export function triggerNextRound() {
+    try {
+        if (isGenerating()) return false;
+        const fn = typeof st.Generate === 'function' ? st.Generate : getContext()?.generate;
+        if (typeof fn !== 'function') return false;
+        Promise.resolve(fn('normal', { automatic_trigger: true })).catch((e) => {
+            console.warn('[AutoDirector] auto-play generation failed', e);
+        });
+        return true;
+    } catch (e) {
+        console.warn('[AutoDirector] triggerNextRound failed', e);
+        return false;
+    }
+}
+

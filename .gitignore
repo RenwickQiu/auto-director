@@ -1,0 +1,5 @@
+.tmp/
+.tmp-test.txt
+.bundle-harness/
+node_modules/
+*.log

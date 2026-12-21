@@ -1,0 +1,1544 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+    normalizeHotState, normalizeSettings, normalizeColdState, normalizeStoryBible, fitSnapshot, snapshotBytes,
+    repairJson, applyDirectorPatches, undoDirectorPatches, normalizeChoice, normalizeChoices, normalizeCheck,
+    SNAPSHOT_VERSION, SNAPSHOT_BUDGET_BYTES, LIMITS,
+} from '../src/schema.js';
+import {
+    TEMPLATES, TEMPLATE_CATEGORIES, INTIMATE_MATRIX, BASE_WEIGHTS, getTemplateWeights, drawIntimateVariation,
+    drawFallbackChoices, drawTemplate, drawWeightedCue, fillTemplate, templatesOf, CATEGORY_LABELS,
+} from '../src/templates.js';
+import {
+    buildCharacterDigest, buildDeepRead, buildWorldSkeleton, buildSourceHash, isDeepReadStale, summarizeExternalMemory, selectLoreByMode,
+} from '../src/lore.js';
+import {
+    diagnoseBagu, BAGU_NOTES, BAGU_THRESHOLDS, BAGU_PATTERNS,
+} from '../src/bagu.js';
+import {
+    applyDirectorResponse, applyTurnDecision, postGenerationUpdate, canAutoContinue, decideTurnRoll, buildActorPrompt,
+    isActorPromptClean, sanitizeActorCue, sanitizeChoices, applyChoiceToDraft, findLatestSnapshot, evaluateIntimateRest,
+    resolveCastFocus, shouldRunDirector, getEventCandidates, getEventDeficits, needsEventRefill, appendEventCards,
+    getAutoTurnLimit, buildTemplateVars, makeFallbackCue, isShortInput, readMessageSnapshot,
+} from '../src/engine.js';
+import {
+    detectRiskCheck, synthesizeAlwaysCheck, resolveCheck, evaluateChance, rollD100, isSubstantiveInput,
+    previewCheckBadge, DICE_OUTCOME_DIRECTIVE, DICE_OUTCOME_LABEL,
+} from '../src/dice.js';
+import {
+    createDirectorLock, createDirectorRunner, issueDirectorToken, invalidateDirectorLock, isDirectorTokenCurrent,
+    buildSpineMessages, parseSpineResponse, buildFallbackBootstrap, buildEventBatchMessages, parseEventBatchResponse,
+    buildCombinedMessages, selectCombinedInputs, applyCombinedText, buildReplanMessages, applyReplanResponse,
+    buildDirectorChatMessages, parseDirectorChatResponse, buildChunkExtractMessages, parseChunkExtractResponse,
+    formatChunkNotes, buildL1RerollMessages, parseL1RerollResponse,
+} from '../src/director.js';
+import {
+    emptyTaste, normalizeTaste, appendFeedback, normalizeFeedbackQueue, makeFloorFeedback, makeDirectFeedback,
+    makeDirectorPreferenceFeedback, makeInferredCandidateFeedback, applyTastePatches, promoteToGlobal,
+    exportTasteBundle, importTasteBundle, positiveStyleRules, mergedTasteRules,
+    isSubstantivePlayerInput, extractUserDelta, summarizeCustomInput, mapChoiceTone, summarizeOutcome, makeBehaviorRecord,
+    textSig, appendBehaviorDigest, normalizeBehaviorDigest, rollbackBehaviorDigest, reconcileBehaviorDigest,
+    normalizePlayProfile, applyProfileUpdate, dismissProfileGuess, commitProfileReview, applyProfileReview,
+    buildLocalCustomFit, mergeCustomFit, normalizeCustomFit, promoteProfileToGlobal, buildProfileReviewMessages,
+    buildTasteDistillMessages, normalizeDismissedGuesses, normalizeDeckTilt, PROFILE_FIELDS, DISTILL_THRESHOLD,
+    emptyPlayProfile, emptyCustomFit, flattenTasteRules, isDismissedGuess,
+} from '../src/taste.js';
+import { getTasteTilt } from '../src/templates.js';
+
+/* ------------------------------------------------------------------ */
+/* Fixtures                                                            */
+/* ------------------------------------------------------------------ */
+
+const L1 = () => [
+    { id: 'a1', act: 1, goal: '让林晚承认旧钟楼里发生过什么', done: false, locked: false, stale: false },
+    { id: 'a2', act: 2, goal: '在一场代价事件里撬开她的防线', done: false, locked: false, stale: false },
+    { id: 'a3', act: 3, goal: '让旧执念撞上真正发生的事', done: false, locked: false, stale: false },
+    { id: 'a4', act: 4, goal: '按筹码、盟友与选择完成总清算', done: false, locked: false, stale: false },
+];
+
+function cast(over = {}) {
+    return {
+        rel: 'tangle', aff: 80, guard: 20,
+        gate: '钟楼地下室的铁门被打开', gateMet: false,
+        voice: {
+            speech: '短句直给，爱反问，不爱解释第二遍',
+            coreDrive: '护住自己的底盘与尊严',
+            taboo: '绝不委屈哭诉求饶',
+            contrast: '嘴上公事公办，手里总留一点偏心',
+        },
+        flaw: '认定欠下的人情必须自己还清',
+        crack: 0,
+        truth: '她真身是失踪的继承人',
+        actorMask: '体面克制的旧城继承人',
+        vibe: '嘴硬试探',
+        memo: ['旧账'], aspects: ['怕黑'],
+        ...over,
+    };
+}
+
+function makeHot({
+    rel = 'tangle', aff = 80, guard = 20, gateMet = false, crack = 0, castFocus = 'solo',
+    castOverride = null, l1 = L1(), settings = null, ...over
+} = {}) {
+    return normalizeHotState({
+        v: 6,
+        castFocus,
+        pace: { tension: 45, heat: 30, cooldown: 0, flatStreak: 0, intimateRest: 0 },
+        arc: {
+            authorIntent: { premise: '旧钟楼命案背后是一段被买断的旧债', tone: '微悬疑甜虐', hookSeeds: ['钟楼停摆的午夜'], locked: false },
+            l0: '旧城钟声下的旧债正在浮出水面',
+            endgame: '若无人阻止，钟楼会在雨夜被炸毁',
+            doom: 20, act: 1,
+            secrets: ['幕后黑手是公爵'],
+            l1, l2: [{ id: 'n1', text: '让林晚在雨夜说出钟楼停摆的原因', done: false, locked: false }],
+        },
+        cast: castOverride || { 林晚: cast({ rel, aff, guard, gateMet, crack }) },
+        antiRepeat: {
+            recentScenes: [{ mode: 'daily', loc: '公寓客厅', activity: '喝茶试探', register: '克制' }],
+            recentIntimate: [],
+        },
+        threads: [{ id: 't1', act: 1, stage: 'press', ttl: 2, note: '地下室的铁门被换了锁' }],
+        queue: [], choices: [], pendingCheck: null, lastRoll: null, offscreen: '', wish: '',
+        ...over,
+    });
+}
+
+const quietSettings = (over = {}) => normalizeSettings({ showChoicesBar: false, diceMode: 'off', ...over });
+const autoMode = (over = {}) => normalizeSettings({ showChoicesBar: false, diceMode: 'auto', ...over });
+
+function rollRng(roll) {
+    const f = (Math.min(100, Math.max(1, roll)) - 0.5) / 100;
+    return () => f;
+}
+
+function baseCold(over = {}) {
+    return normalizeColdState({
+        version: 2,
+        storyBible: {
+            authorIntent: { premise: '旧钟楼命案背后是一段被买断的旧债', tone: '微悬疑甜虐', hookSeeds: ['钟楼停摆的午夜'] },
+            summary: '旧城钟楼与一桩被掩埋的旧债。',
+            coreRules: ['钟楼午夜停摆', '公爵控制旧城码头'],
+            worldFacts: ['旧城区', '码头'], hooks: ['钟楼停摆的午夜'],
+            relationMap: '林晚与公爵互相牵制', authorNotes: '作者想做微悬疑甜虐',
+            sourceHash: 'hash-1', chunkCount: 1,
+        },
+        eventDeck: [], ...over,
+    });
+}
+
+/* ------------------------------------------------------------------ */
+/* Schema + JSON + patches                                             */
+/* ------------------------------------------------------------------ */
+
+test('schema enforces caps, clamps and v6 shape', () => {
+    const hot = normalizeHotState({
+        v: 99,
+        castFocus: 'whatever',
+        pace: { tension: 900, heat: -5, cooldown: 9, flatStreak: -1, intimateRest: 9 },
+        threads: Array.from({ length: 5 }, (_, i) => ({ id: `t${i}`, stage: i === 0 ? 'weird' : 'plant', ttl: 9, note: `note ${i}` })),
+        queue: Array.from({ length: 5 }, (_, i) => ({ type: 'tease', cue: `cue ${i}`, stop: false })),
+        choices: Array.from({ length: 5 }, (_, i) => ({ label: `标${i}`, text: `文本${i}`, tone: 'soft', check: { enabled: true, domain: 'social', label: '试探', dc: 55, stakes: 's' } })),
+        cast: {
+            甲: cast({ crack: 9, memo: Array.from({ length: 8 }, (_, i) => `m${i}`), aspects: Array.from({ length: 5 }, (_, i) => `a${i}`) }),
+        },
+        antiRepeat: {
+            recentScenes: Array.from({ length: 8 }, (_, i) => ({ mode: 'daily', loc: `loc${i}`, activity: 'a', register: 'r' })),
+            recentIntimate: Array.from({ length: 6 }, (_, i) => ({ trigger: `t${i}`, loc: `l${i}`, dynamic: `d${i}`, emotionShift: 'e', afterglow: 'f' })),
+        },
+    });
+    assert.equal(hot.v, SNAPSHOT_VERSION);
+    assert.equal(hot.castFocus, 'solo');
+    assert.equal(hot.pace.tension, 100);
+    assert.equal(hot.pace.heat, 0);
+    assert.equal(hot.pace.cooldown, 3);
+    assert.equal(hot.pace.intimateRest, 2);
+    assert.equal(hot.threads.length, LIMITS.threads);
+    assert.equal(hot.threads[0].stage, 'plant');
+    assert.equal(hot.queue.length, LIMITS.queue);
+    assert.equal(hot.choices.length, LIMITS.choicesMax);
+    assert.equal(hot.cast.甲.crack, 3);
+    assert.equal(hot.cast.甲.memo.length, 5);
+    assert.equal(hot.cast.甲.aspects.length, 3);
+    assert.equal(hot.antiRepeat.recentScenes.length, 5);
+    assert.equal(hot.antiRepeat.recentIntimate.length, 4);
+});
+
+test('choice/settings normalization keeps visible text short and valid', () => {
+    const long = normalizeChoice({ label: '一'.repeat(30), text: '二'.repeat(100), tone: 't'.repeat(30), check: { enabled: true, domain: 'evil', label: '三'.repeat(30), dc: 900, stakes: 's'.repeat(200) } });
+    assert.equal(Array.from(long.label).length, 14);
+    assert.equal(Array.from(long.text).length, 60);
+    assert.equal(long.check.domain, 'social');
+    assert.equal(long.check.dc, 90);
+    assert.equal(normalizeCheck({ enabled: true, label: '', domain: 'social', dc: 50 }), null);
+    assert.equal(normalizeChoices([{ label: 'A', text: 'x' }, { label: 'A', text: 'y' }, { label: 'B', text: 'x' }, { label: 'C', text: 'z' }]).length, 2);
+    const s = normalizeSettings({ redlines: '血腥,暴力\n不要虐主', diceMode: 'bad', api: { maxTokens: 99999, timeoutMs: 1 }, memorySources: { recentFloorsForReplan: 999 } });
+    assert.deepEqual(s.redlines, ['血腥,暴力', '不要虐主']);
+    assert.equal(s.diceMode, 'auto');
+    assert.equal(s.api.maxTokens, 8000);
+    assert.equal(s.api.timeoutMs, 3000);
+    assert.equal(s.memorySources.recentFloorsForReplan, 80);
+    assert.equal(s.memorySources.deepReadMaxChars, 24000);
+});
+
+test('fitSnapshot keeps the hot snapshot within 3.5KB even when bloated', () => {
+    const bloated = makeHot({
+        castOverride: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`角色${i}`, cast({ memo: ['一段十二字以内的记忆'.repeat(2), '第二条记忆', '第三条记忆', '第四条记忆', '第五条记忆'], aspects: ['反差侧面一', '反差侧面二', '反差侧面三'] })])),
+        l1: L1().map((n) => ({ ...n, goal: `${n.goal}${'很长的目标描述'.repeat(6)}` })),
+        choices: Array.from({ length: 4 }, (_, i) => ({ label: `选项${i}`, text: '这是一个很长很长的可见选项文本'.repeat(4), tone: 'bold', check: { enabled: true, domain: 'social', label: '套话试探', dc: 60, stakes: '很长的代价说明'.repeat(3) } })),
+        queue: Array.from({ length: 3 }, (_, i) => ({ type: 'tease', cue: `紧迫的导演纸条${i}：把杯子推到对方面前，停半拍说话。`, stop: false })),
+        arc: {
+            authorIntent: { premise: '作者意图'.repeat(30), tone: '微悬疑甜虐'.repeat(10), hookSeeds: ['钩子甲'.repeat(10), '钩子乙'.repeat(10), '钩子丙'.repeat(10)], locked: false },
+            l0: '核心矛盾'.repeat(30), endgame: '终局危机'.repeat(30), doom: 20, act: 1,
+            secrets: ['秘密一'.repeat(20), '秘密二'.repeat(20), '秘密三'.repeat(20)],
+            l1: L1().map((n) => ({ ...n, goal: `${n.goal}${'很长'.repeat(20)}` })),
+            l2: [{ id: 'n1', text: '当前幕节点'.repeat(20), done: false, locked: false }],
+        },
+        threads: [{ id: 't1', stage: 'press', ttl: 2, note: '暗线'.repeat(30) }],
+        antiRepeat: {
+            recentScenes: Array.from({ length: 5 }, (_, i) => ({ mode: 'daily', loc: `地点${i}`, activity: '活动', register: '克制' })),
+            recentIntimate: [{ trigger: '吃醋', loc: '书房', dynamic: '半主动', emotionShift: '松口', afterglow: '嘴硬整理衣襟' }],
+        },
+        offscreen: '场外动态'.repeat(20), wish: '别太快收心'.repeat(10),
+    });
+    assert.ok(snapshotBytes(bloated) > SNAPSHOT_BUDGET_BYTES);
+    const fitted = fitSnapshot(bloated);
+    assert.ok(snapshotBytes(fitted) <= SNAPSHOT_BUDGET_BYTES, `snapshot is ${snapshotBytes(fitted)} bytes`);
+    assert.equal(fitted.v, 6);
+    assert.deepEqual(JSON.parse(JSON.stringify(fitted)), fitted);
+});
+
+test('repairJson survives fenced blocks, trailing commas and smart quotes', () => {
+    const fenced = '```json\n{ "reply": "好", "patches": [], }\n```';
+    assert.deepEqual(repairJson(fenced), { reply: '好', patches: [] });
+    const comments = '{ // note\n "a": "x", /* c */ "b": [1, 2,], }';
+    assert.deepEqual(repairJson(comments), { a: 'x', b: [1, 2] });
+    const smart = '{“title”：“时钟”，“n”：10，}';
+    assert.deepEqual(repairJson(smart), { title: '时钟', n: 10 });
+    assert.deepEqual(repairJson("{'a': 'b',}"), { a: 'b' });
+    assert.equal(repairJson('not json at all'), null);
+    assert.equal(repairJson(''), null);
+    assert.equal(repairJson(null), null);
+});
+
+test('director patches update unlocked nodes, reject locked ones and undo in one step', () => {
+    const hot = makeHot({
+        l1: [
+            { id: 'a1', act: 1, goal: '旧目标一', done: false, locked: true, stale: false },
+            { id: 'a2', act: 2, goal: '旧目标二', done: false, locked: false, stale: false },
+        ],
+    });
+    const cold = baseCold({ eventDeck: [{ id: 'e1', cat: 'main', act: [1], hook: '旧事件', used: false }] });
+    const patches = [
+        { op: 'update', target: 'l1', id: 'a1', before: '旧目标一', after: { goal: '篡改锁定' } },
+        { op: 'update', target: 'l1', id: 'a2', before: '旧目标二', after: { goal: '新目标二' } },
+        { op: 'update', target: 'voice', id: '林晚', before: 'old', after: { speech: '说话更慢，句尾常停半拍' } },
+        { op: 'update', target: 'event', id: 'e1', before: '旧事件', after: { hook: '新事件', used: true } },
+        { op: 'add', target: 'event', id: 'e2', before: null, after: { cat: 'bond', act: [1], hook: '新加的牌', used: false } },
+        { op: 'update', target: 'authorIntent', before: 'old', after: { premise: '新的作者意图' } },
+    ];
+    const res = applyDirectorPatches(hot, cold, patches);
+    assert.equal(res.hot.arc.l1.find((n) => n.id === 'a1').goal, '旧目标一');
+    assert.equal(res.hot.arc.l1.find((n) => n.id === 'a2').goal, '新目标二');
+    assert.equal(res.hot.cast['林晚'].voice.speech, '说话更慢，句尾常停半拍');
+    assert.equal(res.cold.eventDeck.find((e) => e.id === 'e1').hook, '新事件');
+    assert.ok(res.cold.eventDeck.find((e) => e.id === 'e2'));
+    assert.equal(res.hot.arc.authorIntent.premise, '新的作者意图');
+    assert.ok(res.rejected.some((r) => r.reason === 'locked' && r.patch.id === 'a1'));
+    assert.ok(res.applied.length >= 5);
+    assert.equal(res.undo.hot.arc.l1.find((n) => n.id === 'a2').goal, '旧目标二');
+
+    const restored = undoDirectorPatches(res.hot, res.cold, res.undo);
+    assert.equal(restored.hot.arc.l1.find((n) => n.id === 'a2').goal, '旧目标二');
+    assert.equal(restored.hot.cast['林晚'].voice.speech, '短句直给，爱反问，不爱解释第二遍');
+    assert.equal(restored.cold.eventDeck.find((e) => e.id === 'e1').hook, '旧事件');
+    assert.equal(restored.cold.eventDeck.find((e) => e.id === 'e2'), undefined);
+
+    const lockedAI = makeHot();
+    lockedAI.arc.authorIntent.locked = true;
+    const res2 = applyDirectorPatches(lockedAI, cold, [{ op: 'update', target: 'authorIntent', after: { premise: '不许改' } }]);
+    assert.equal(res2.hot.arc.authorIntent.premise, '旧钟楼命案背后是一段被买断的旧债');
+    assert.ok(res2.rejected.some((r) => r.reason === 'locked'));
+    assert.equal(undoDirectorPatches(res.hot, res.cold, null), null);
+});
+
+/* ------------------------------------------------------------------ */
+/* Lore — deep read, author fields, chunks, skeleton                   */
+/* ------------------------------------------------------------------ */
+
+test('character digest preserves creator_notes/first_mes tails and alternate greetings', () => {
+    const character = {
+        name: '林晚',
+        data: {
+            description: '旧城继承人。' + '描述细节。'.repeat(30) + 'DESC_TAIL_77',
+            personality: '谨慎。',
+            scenario: '雨夜钟楼。',
+            creator_notes: '作者说：不要写成霸总。' + '做卡备注。'.repeat(80) + 'CREATOR_TAIL_987',
+            first_mes: '开场白：钟楼在午夜停了。' + '细节。'.repeat(80) + 'FIRST_TAIL_123',
+            tags: ['悬疑', '甜虐'],
+            alternate_greetings: ['分支开场甲'.repeat(100), '分支开场乙'],
+            creatorcomment: 'legacy',
+        },
+    };
+    const digest = buildCharacterDigest(character);
+    assert.match(digest, /CREATOR_TAIL_987/);
+    assert.match(digest, /FIRST_TAIL_123/);
+    assert.match(digest, /DESC_TAIL_77/);
+    assert.match(digest, /悬疑/);
+    assert.match(digest, /另类开场/);
+    assert.ok(digest.length > 500);
+});
+
+test('deep read keeps full narrative tails, filters only technical entries, chunks 2-3 batches', () => {
+    const character = { name: '林晚', data: { description: '旧城继承人', creator_notes: '作者留言末尾 CREATOR_TAIL', first_mes: '开场白末尾 FIRST_TAIL', tags: ['悬疑'] } };
+    const narrative = (i) => ({ uid: 100 + i, world: '旧城', comment: `主线：钟楼秘密${i}`, key: ['钟楼'], content: `叙事条目${i}：` + '完整正文。'.repeat(55) + `条目${i}的最后一句 TAIL_${i}` });
+    const entries = [
+        { uid: 1, comment: '文风要求', content: '请用短句，不要堆砌比喻。' },
+        { uid: 2, comment: '输出格式', content: '每次输出 300 字。' },
+        { uid: 3, comment: '正则脚本', content: '/<status>.*<\\/status>/g' },
+        { uid: 4, comment: '系统提示词', content: '你是一个 AI 助手。' },
+        narrative(1), narrative(2), narrative(3), narrative(4), narrative(5),
+    ];
+    const deep = buildDeepRead({ character, entries, maxChars: 1100 });
+    assert.equal(deep.filteredCount, 4);
+    assert.equal(deep.narrativeCount, 5);
+    assert.ok(deep.needsChunking);
+    assert.ok(deep.chunkCount >= 2 && deep.chunkCount <= 3, `chunks=${deep.chunkCount}`);
+    const joined = deep.chunks.map((c) => c.text).join('\n');
+    for (let i = 1; i <= 5; i++) {
+        assert.match(joined, new RegExp(`TAIL_${i}`), `missing tail ${i}`);
+        assert.ok(joined.includes('完整正文。'.repeat(55)), 'entry body was truncated');
+    }
+    assert.match(joined, /CREATOR_TAIL/);
+    assert.match(joined, /FIRST_TAIL/);
+    assert.ok(deep.chunks.some((c) => c.hasCharacter));
+    assert.ok(deep.chunks.every((c) => c.units.some((u) => u.kind === 'entry')));
+
+    const deep2 = buildDeepRead({ character, entries, maxChars: 50000 });
+    assert.equal(deep2.chunkCount, 1);
+    assert.equal(deep2.needsChunking, false);
+    assert.match(deep2.chunks[0].text, /TAIL_5/);
+
+    const modified = entries.map((e) => (e.uid === 104 ? { ...e, content: e.content + '改动' } : e));
+    assert.ok(isDeepReadStale({ sourceHash: deep.sourceHash }, buildSourceHash(character, modified)));
+    assert.equal(isDeepReadStale({ sourceHash: deep.sourceHash }, deep.sourceHash), false);
+});
+
+test('skeleton falls back to <=1500 chars and external memory is aggregated', () => {
+    const entries = Array.from({ length: 40 }, (_, i) => ({
+        uid: i, comment: `设定条目${i}`, key: [`k${i}`], constant: i < 3,
+        content: `这是设定${i}的核心内容。` + '补充说明。'.repeat(30),
+    }));
+    entries.push({ uid: 99, comment: '状态栏模板', content: '<status>好感度</status>' });
+    const skel = buildWorldSkeleton(entries);
+    assert.ok(skel.chars <= 1500);
+    assert.ok(skel.text.startsWith('《世界骨架索引》'));
+    assert.ok(skel.included > 0);
+    assert.ok(skel.filtered >= 1);
+    assert.ok(skel.text.length > 200);
+
+    const ext = summarizeExternalMemory({
+        extPrompts: [{ key: 'auto_director_cue', value: '不能进来' }, { key: 'summary', value: '扩展总结甲' }],
+        summaryEntries: [{ uid: 7, comment: '前情总结', content: '前情提乙' }],
+    });
+    assert.match(ext.text, /扩展总结甲/);
+    assert.match(ext.text, /前情提乙/);
+    assert.equal(ext.text.includes('不能进来'), false);
+    assert.equal(ext.usedExt, 1);
+    assert.equal(ext.usedSummaries, 1);
+
+    const modeEntries = [
+        { uid: 1, comment: '常驻世界规则', content: '规则甲', constant: true },
+        { uid: 2, comment: '触发人物', content: '人物乙', constant: false },
+        { uid: 3, comment: '已禁用', content: '禁丙', disable: true },
+    ];
+    assert.deepEqual(selectLoreByMode(modeEntries, 'constant').map((e) => e.uid), [1]);
+    assert.deepEqual(selectLoreByMode(modeEntries, 'triggered').map((e) => e.uid), [2]);
+    assert.deepEqual(selectLoreByMode(modeEntries, 'all').map((e) => e.uid), [1, 2]);
+});
+
+/* ------------------------------------------------------------------ */
+/* Templates                                                           */
+/* ------------------------------------------------------------------ */
+
+test('template library has 9 categories, concrete cue templates, valid placeholders and no abstract emotion adjectives', () => {
+    assert.equal(TEMPLATE_CATEGORIES.length, 9);
+    assert.ok(TEMPLATE_CATEGORIES.includes('intimate_variation'));
+    for (const cat of TEMPLATE_CATEGORIES) {
+        const list = templatesOf(cat);
+        assert.ok(list.length >= 4 && list.length <= 6, `${cat} has ${list.length}`);
+    }
+    const stages = new Set(templatesOf('twist').map((t) => t.stage));
+    assert.deepEqual([...stages].sort(), ['plant', 'press', 'reveal']);
+    const placeholders = new Set();
+    for (const t of TEMPLATES) {
+        if (t.cat === 'intimate_variation') {
+            // Matrix composites use the five intimate dimensions.
+            for (const m of t.text.matchAll(/\{(\w+)\}/g)) {
+                assert.ok(['trigger', 'loc', 'dynamic', 'emotionShift', 'afterglow'].includes(m[1]), `bad matrix placeholder ${m[1]}`);
+            }
+            continue;
+        }
+        for (const m of t.text.matchAll(/\{(\w+)\}/g)) placeholders.add(m[1]);
+    }
+    assert.deepEqual([...placeholders].sort(), ['actor', 'hook', 'memory', 'player', 'prop']);
+    const forbidden = /温柔|深情|悲伤|愤怒|羞涩|暧昧|心动|霸道|冷酷|迷人|楚楚可怜/;
+    for (const t of TEMPLATES) assert.equal(forbidden.test(t.text), false, `${t.id} contains abstract adjective`);
+    const templateVars = { actor: '林晚', player: '你', prop: '杯子', memory: '旧账', hook: '门外的人' };
+    assert.match(fillTemplate('{actor}把{prop}推到{player}手边，{hook}还在门外，{memory}没完。', templateVars), /林晚把杯子推到你手边，门外的人还在门外，旧账没完。/);
+});
+
+test('weighted cue selection respects 70/25/5 base, cooldown, direct brake removal and solo suppression', () => {
+    const sum = Object.values(BASE_WEIGHTS).reduce((a, b) => a + b, 0);
+    assert.ok(Math.abs(sum - 100) < 1e-9);
+    const minor = BASE_WEIGHTS.tease + BASE_WEIGHTS.compress + BASE_WEIGHTS.brake + BASE_WEIGHTS.anti_rush + BASE_WEIGHTS.daily_echo + BASE_WEIGHTS.solo_spark;
+    assert.equal(minor, 70);
+    assert.equal(BASE_WEIGHTS.world_hook + BASE_WEIGHTS.twist_plant + BASE_WEIGHTS.twist_press, 25);
+    assert.equal(BASE_WEIGHTS.twist_reveal, 5);
+
+    const base = getTemplateWeights({ storyMode: 'daily', cooldown: 2, intimacyMode: 'direct', focus: 'ensemble' });
+    assert.equal(base.brake, 0);
+    assert.ok(base.twist_reveal < 5 * 0.2);
+    const solo = getTemplateWeights({ storyMode: 'plot', cooldown: 0, intimacyMode: 'balanced', focus: 'solo' });
+    assert.equal(solo.world_hook, 0);
+
+    for (let i = 0; i < 20; i++) {
+        const cue = drawWeightedCue({ hot: makeHot(), settings: { storyMode: 'plot', intimacyMode: 'direct', castFocusMode: 'auto' }, rng: () => (i + 0.5) / 20 });
+        assert.ok(cue);
+        assert.notEqual(cue.cat, 'brake');
+    }
+    for (let i = 0; i < 20; i++) {
+        const cue = drawWeightedCue({ hot: makeHot({ castFocus: 'solo' }), settings: { storyMode: 'plot', intimacyMode: 'balanced', castFocusMode: 'auto' }, rng: () => (i + 0.5) / 20 });
+        assert.notEqual(cue.cat, 'world_hook');
+    }
+});
+
+test('intimate variation avoids recent 3 trigger/loc/dynamic and always includes emotionShift + afterglow', () => {
+    const recent = Array.from({ length: 3 }, (_, i) => ({
+        trigger: INTIMATE_MATRIX.trigger[i], loc: INTIMATE_MATRIX.loc[i], dynamic: INTIMATE_MATRIX.dynamic[i],
+        emotionShift: INTIMATE_MATRIX.emotionShift[i], afterglow: INTIMATE_MATRIX.afterglow[i],
+    }));
+    for (let i = 0; i < 25; i++) {
+        const v = drawIntimateVariation({ recentIntimate: recent, rng: () => (i + 0.5) / 25 });
+        assert.equal(recent.some((r) => r.trigger === v.trigger), false);
+        assert.equal(recent.some((r) => r.loc === v.loc), false);
+        assert.equal(recent.some((r) => r.dynamic === v.dynamic), false);
+        assert.ok(v.emotionShift);
+        assert.ok(v.afterglow);
+        assert.ok(v.pace);
+        assert.ok(v.mold.includes(v.trigger));
+    }
+});
+
+test('fallback choices are 3-4 valid, concrete and obey diceMode off', () => {
+    const hot = makeHot();
+    for (const rngValue of [0, 0.3, 0.7, 0.99]) {
+        const choices = drawFallbackChoices({ hot, settings: { showChoicesBar: true, diceMode: 'auto' }, rng: () => rngValue, count: 4 });
+        assert.ok(choices.length >= 3 && choices.length <= 4);
+        for (const c of choices) {
+            assert.ok(Array.from(c.label).length <= 14);
+            assert.ok(Array.from(c.text).length <= 60);
+            assert.ok(c.text.length > 0);
+        }
+        assert.ok(choices.some((c) => c.check));
+    }
+    const noDice = drawFallbackChoices({ hot, settings: { showChoicesBar: true, diceMode: 'off' }, rng: () => 0.4, count: 4 });
+    assert.ok(noDice.every((c) => c.check === null));
+});
+
+/* ------------------------------------------------------------------ */
+/* Dice                                                                */
+/* ------------------------------------------------------------------ */
+
+test('d100 boundaries and 100% auto-pass with crit still possible', () => {
+    assert.equal(rollD100(() => 0), 1);
+    assert.equal(rollD100(() => 0.999999999), 100);
+    assert.equal(rollD100(() => 0.5), 51);
+    const hot = makeHot({ rel: 'commit', aff: 100, guard: 0, gateMet: true });
+    for (const domain of ['social', 'bond']) {
+        const check = { enabled: true, domain, target: '林晚', label: '请求', dc: 70, stakes: 's' };
+        const e = evaluateChance(check, hot, { intimacyMode: 'balanced' });
+        assert.equal(e.chance, 100);
+        assert.equal(e.autoPass, true);
+        const crit = resolveCheck({ check, hot, settings: { intimacyMode: 'balanced' }, rng: rollRng(1) });
+        assert.equal(crit.outcome, 'crit');
+        const ok = resolveCheck({ check, hot, settings: { intimacyMode: 'balanced' }, rng: rollRng(60) });
+        assert.equal(ok.outcome, 'success');
+        assert.equal(ok.autoPass, true);
+        assert.ok(crit.critThreshold >= 5);
+    }
+});
+
+test('ungated escalate caps at 70 and cannot auto-pass; gateMet/direct relax it', () => {
+    const locked = makeHot({ rel: 'tangle', aff: 100, guard: 0, gateMet: false });
+    const check = { enabled: true, domain: 'escalate', target: '林晚', label: '越界', dc: 50, stakes: 's' };
+    const e1 = evaluateChance(check, locked, { intimacyMode: 'balanced' });
+    assert.equal(e1.chance, 70);
+    assert.equal(e1.gateCapped, true);
+    assert.equal(e1.autoPass, false);
+    const opened = makeHot({ rel: 'tangle', aff: 100, guard: 0, gateMet: true });
+    const e2 = evaluateChance(check, opened, { intimacyMode: 'balanced' });
+    assert.equal(e2.chance, 100);
+    assert.equal(e2.autoPass, true);
+    const direct = evaluateChance(check, locked, { intimacyMode: 'direct' });
+    assert.equal(direct.chance, 100);
+    assert.equal(direct.autoPass, true);
+    assert.equal(direct.gateCapped, false);
+    assert.equal(evaluateChance(check, makeHot({ rel: 'crack', aff: 100, guard: 0, gateMet: true }), { intimacyMode: 'balanced' }).chance, 100);
+});
+
+test('success tiers: crit / success / partial / forward failure', () => {
+    const hot = makeHot({ rel: 'tangle', aff: 100, guard: 0, gateMet: false });
+    const check = { enabled: true, domain: 'escalate', target: '林晚', label: '越界', dc: 50, stakes: 's' };
+    const settings = { intimacyMode: 'balanced' };
+    assert.equal(resolveCheck({ check, hot, settings, rng: rollRng(14) }).outcome, 'crit');
+    assert.equal(resolveCheck({ check, hot, settings, rng: rollRng(15) }).outcome, 'success');
+    assert.equal(resolveCheck({ check, hot, settings, rng: rollRng(70) }).outcome, 'success');
+    assert.equal(resolveCheck({ check, hot, settings, rng: rollRng(85) }).outcome, 'partial');
+    const fail = resolveCheck({ check, hot, settings, rng: rollRng(86) });
+    assert.equal(fail.outcome, 'fail');
+    assert.equal(fail.forwardFailure, true);
+    assert.equal(fail.directive, DICE_OUTCOME_DIRECTIVE.fail);
+    assert.match(DICE_OUTCOME_LABEL.fail, /向前失败/);
+    // A 100% auto-pass check can never be partial/fail.
+    const autoCheck = { enabled: true, domain: 'bond', target: '林晚', label: '请求', dc: 50, stakes: 's' };
+    const commitHot = makeHot({ rel: 'commit', aff: 100, guard: 0, gateMet: true });
+    assert.equal(resolveCheck({ check: autoCheck, hot: commitHot, settings, rng: rollRng(100) }).outcome, 'success');
+});
+
+test('external checks do not use aff as a direct bonus and get +15 ally assist', () => {
+    const low = makeHot({ aff: 20, guard: 80 });
+    const high = makeHot({ aff: 80, guard: 80 });
+    const commit = makeHot({ rel: 'commit', aff: 100, guard: 0, gateMet: true });
+    const check = { enabled: true, domain: 'external', target: '林晚', label: '调查', dc: 50, stakes: 's' };
+    const eLow = evaluateChance(check, low, { intimacyMode: 'balanced' });
+    const eHigh = evaluateChance(check, high, { intimacyMode: 'balanced' });
+    const eCommit = evaluateChance(check, commit, { intimacyMode: 'balanced' });
+    assert.equal(eLow.chance, 50);
+    assert.equal(eLow.assistBonus, 0);
+    assert.equal(eHigh.chance, 65);
+    assert.equal(eHigh.assistBonus, 15);
+    assert.equal(eCommit.chance, 65);
+    assert.equal(eCommit.affBonus, 0);
+    const hard = evaluateChance({ ...check, dc: 10 }, commit, { intimacyMode: 'balanced' });
+    assert.equal(hard.chance, 95);
+    assert.equal(hard.autoPass, false);
+});
+
+test('risk detection avoids drinking/chatting/继续 and recognises risky intentions', () => {
+    assert.equal(detectRiskCheck('我喝了口水，坐下来歇会儿。', makeHot(), {}), null);
+    assert.equal(detectRiskCheck('继续', makeHot(), {}), null);
+    assert.equal(detectRiskCheck('今天天气不错，我们聊聊天。', makeHot(), {}), null);
+    assert.equal(detectRiskCheck('我凑过去吻她', makeHot(), {}).domain, 'escalate');
+    assert.equal(detectRiskCheck('我想套她的话', makeHot(), {}).domain, 'social');
+    assert.equal(detectRiskCheck('我去调查那间旧屋', makeHot(), {}).domain, 'external');
+    assert.equal(detectRiskCheck('拜托你原谅我', makeHot(), {}).domain, 'bond');
+    assert.equal(isSubstantiveInput('继续'), false);
+    assert.equal(isSubstantiveInput('我吻她'), false);
+    assert.equal(isSubstantiveInput('我走过去把门关好'), true);
+    assert.equal(synthesizeAlwaysCheck('继续', makeHot(), {}), null);
+    const check = synthesizeAlwaysCheck('我走过去把门关好', makeHot(), {});
+    assert.equal(check.domain, 'social');
+    assert.equal(previewCheckBadge(check, makeHot(), {}), '临场发挥 55%'.replace('55', String(evaluateChance(check, makeHot(), {}).chance)));
+});
+
+/* ------------------------------------------------------------------ */
+/* Engine — actor prompt, leak guard, choices, draft, dice decisions   */
+/* ------------------------------------------------------------------ */
+
+test('actor prompt injects only present voice/actorMask and leaks no secrets/truth/redlines/future queue/banned words', () => {
+    const hot = makeHot({
+        castOverride: {
+            林晚: cast({ truth: '林晚真身是失踪的继承人', gate: '钟楼地下室铁门被打开', flaw: '认定欠下的人情必须自己还清', actorMask: '体面克制的旧城继承人', voice: { speech: '短句直给，爱反问', coreDrive: '护住自己的底盘', taboo: '绝不哭诉求饶', contrast: '嘴硬时会把杯子推过去' } }),
+            沈砚: cast({ rel: 'guarded', truth: '沈砚是公爵的私生子', actorMask: '从不摘下的黑手套', voice: { speech: '慢条斯理的官腔', coreDrive: '保住爵位', taboo: '绝不承认害怕', contrast: '会在深夜喂流浪猫' } }),
+        },
+    });
+    const settings = normalizeSettings({ redlines: ['血腥描写', '不得出现虐猫'], bannedWords: ['毒血咒'], showChoicesBar: true });
+    const future = [{ type: 'tease', cue: '明天去钟楼地下室拿钥匙' }];
+    const cue = '沈砚推门进来前，林晚把钟楼地下室铁门被打开的事咽了回去；她真身是失踪的继承人这件事不能说，血腥描写也不行，毒血咒、明天去钟楼地下室拿钥匙更不行。她把杯子推过去：“先坐。”';
+    const prompt = buildActorPrompt({
+        cue, hot, settings, futureQueue: future, actorName: '林晚', baguNote: '本轮切换白描短句，删去微表情特写与比喻，聚焦具体物件与口语动作。',
+        roll: resolveCheck({ check: { enabled: true, domain: 'social', target: '林晚', label: '试探', dc: 55, stakes: 's' }, hot, settings, rng: rollRng(20) }),
+        shortInput: true,
+    });
+    assert.match(prompt, /短句直给，爱反问/);
+    assert.match(prompt, /护住自己的底盘/);
+    assert.match(prompt, /绝不哭诉求饶/);
+    assert.match(prompt, /嘴硬时会把杯子推过去/);
+    assert.match(prompt, /体面克制的旧城继承人/);
+    assert.match(prompt, /本轮镜头/);
+    assert.ok(!prompt.includes('慢条斯理的官腔'), 'other cast voice leaked');
+    for (const s of ['林晚真身是失踪的继承人', '钟楼地下室铁门被打开', '认定欠下的人情必须自己还清', '血腥描写', '不得出现虐猫', '毒血咒', '明天去钟楼地下室拿钥匙', '沈砚是公爵的私生子', '从不摘下的黑手套']) {
+        assert.equal(prompt.includes(s), false, `leaked: ${s}`);
+    }
+    assert.equal(isActorPromptClean(prompt, { hot, settings, futureQueue: future }), true);
+    assert.equal(sanitizeActorCue('处理钟楼地下室铁门被打开的文件，别写血腥描写和毒血咒。', { hot, settings }).includes('毒血咒'), false);
+});
+
+test('short input detection and choice draft composition', () => {
+    assert.equal(isShortInput(''), true);
+    assert.equal(isShortInput('继续'), true);
+    assert.equal(isShortInput('按人设来'), true);
+    assert.equal(isShortInput('“继续”'), false);
+    assert.equal(isShortInput('我推开门，看见桌上的信'), false);
+    assert.equal(applyChoiceToDraft('', 'old', '新选项'), '新选项');
+    assert.equal(applyChoiceToDraft('旧选项', '旧选项', '新选项'), '新选项');
+    assert.equal(applyChoiceToDraft('旧选项，然后补一句', '旧选项', '新选项'), '新选项，然后补一句');
+    assert.equal(applyChoiceToDraft('我自己写的内容', '旧选项', '新选项'), '我自己写的内容\n新选项');
+});
+
+test('sanitizeChoices strips secret/redline/banned text and falls back to 3-4 safe choices', () => {
+    const hot = makeHot();
+    const settings = normalizeSettings({ redlines: ['不可描写斩首'], bannedWords: ['血月'], showChoicesBar: true, diceMode: 'auto' });
+    const raw = [
+        { label: '泄密选项', text: '我直接说出幕后黑手是公爵', tone: 'bold', check: { enabled: true, domain: 'social', label: '试探', dc: 55, stakes: '不可描写斩首' } },
+        { label: '正常选项', text: '我把杯子推到你那边，等你开口。', tone: 'soft' },
+        { label: '毒词选项', text: '我念出那道血月咒文。', tone: 'probe' },
+        { label: '未来队列', text: '明天去钟楼地下室拿钥匙', tone: 'bold' },
+    ];
+    const sanitized = sanitizeChoices(raw, { hot, settings, futureQueue: [{ cue: '明天去钟楼地下室拿钥匙' }], rng: () => 0.4 });
+    assert.ok(sanitized.length >= 3 && sanitized.length <= 4);
+    const visible = JSON.stringify(sanitized);
+    for (const s of ['幕后黑手是公爵', '不可描写斩首', '血月', '林晚真身是失踪的继承人', '明天去钟楼地下室拿钥匙']) {
+        assert.equal(visible.includes(s), false, `leaked ${s}`);
+    }
+    for (const c of sanitized) {
+        assert.ok(Array.from(c.label).length <= 14);
+        assert.ok(Array.from(c.text).length <= 60);
+    }
+    const off = sanitizeChoices(raw, { hot, settings: { ...settings, diceMode: 'off' }, ensureMinimum: false });
+    assert.ok(off.every((c) => c.check === null));
+});
+
+test('decideTurnRoll: pendingCheck, choice checks, skip flag, diceMode off and pending clearing', () => {
+    const hot = makeHot();
+    const pending = { enabled: true, domain: 'social', target: '林晚', label: '待骰试探', dc: 55, stakes: 's' };
+    hot.pendingCheck = normalizeCheck(pending);
+    hot.choices = normalizeChoices([{ id: 'c1', label: '逼问', text: '我盯着她问：“你说清楚。”', tone: 'bold', check: { enabled: true, domain: 'social', target: '林晚', label: '逼问', dc: 55, stakes: 's' } }]);
+    const settings = autoMode();
+
+    // 1) free input consumes pendingCheck, rolls once and clears it
+    let d = decideTurnRoll({ hot, settings, input: '我坐下来听她说', rng: rollRng(30) });
+    assert.equal(d.source, 'pendingCheck');
+    assert.ok(d.roll);
+    assert.equal(d.clearPendingCheck, true);
+    assert.equal(d.roll.roll, 30);
+    let next = applyTurnDecision(hot, d);
+    assert.equal(next.pendingCheck, null);
+    assert.equal(next.lastRoll.roll, 30);
+
+    // 2) selected choice's check takes priority and consumes the choice
+    d = decideTurnRoll({ hot, settings, input: '我盯着她问：“你说清楚。”', pendingChoiceId: 'c1', rng: rollRng(40) });
+    assert.equal(d.source, 'choice');
+    assert.equal(d.consumedChoiceId, 'c1');
+    assert.ok(d.roll);
+    next = applyTurnDecision(hot, d);
+    assert.equal(next.choices.length, 0);
+    assert.equal(next.pendingCheck, null);
+
+    // 3) skip roll: option still consumed, no dice, pending cleared
+    d = decideTurnRoll({ hot, settings, input: '我盯着她问：“你说清楚。”', pendingChoiceId: 'c1', skipRoll: true, rng: rollRng(1) });
+    assert.equal(d.roll, null);
+    assert.equal(d.consumedChoiceId, 'c1');
+    assert.equal(d.clearPendingCheck, true);
+
+    // 4) diceMode off: no roll even for a risky input/check; pending cleared
+    const off = decideTurnRoll({ hot, settings: { ...settings, diceMode: 'off' }, input: '我吻她', pendingChoiceId: 'c1', rng: rollRng(1) });
+    assert.equal(off.roll, null);
+    assert.equal(off.check, null);
+    assert.equal(off.clearPendingCheck, true);
+
+    // 5) auto risk path without pendingCheck/choice
+    const clean = makeHot();
+    const auto = decideTurnRoll({ hot: clean, settings, input: '我凑过去吻她', rng: rollRng(50) });
+    assert.equal(auto.source, 'auto');
+    assert.equal(auto.check.domain, 'escalate');
+    assert.ok(auto.roll);
+
+    // 6) always mode rolls even for a non-keyword substantive input
+    const always = decideTurnRoll({ hot: clean, settings: { ...settings, diceMode: 'always' }, input: '我走过去把门关好', rng: rollRng(50) });
+    assert.equal(always.source, 'always');
+    assert.equal(always.check.domain, 'social');
+
+    // 7) Replacing a selected capsule's draft with unrelated text cancels the attached check.
+    const fresh = makeHot();
+    fresh.choices = normalizeChoices([{ id: 'c1', label: '逼问', text: '我盯着她问：“你说清楚。”', tone: 'bold', check: { enabled: true, domain: 'social', target: '林晚', label: '逼问', dc: 55, stakes: 's' } }]);
+    const diverged = decideTurnRoll({ hot: fresh, settings, input: '我转身去看窗外的雨', pendingChoiceId: 'c1', rng: rollRng(1) });
+    assert.equal(diverged.choice, null);
+    assert.equal(diverged.roll, null);
+    assert.equal(diverged.consumedChoiceId, null);
+    // Appending text after the capsule preserves the choice and its check.
+    const appended = decideTurnRoll({ hot: fresh, settings, input: '我盯着她问：“你说清楚。”然后我没有坐下。', pendingChoiceId: 'c1', rng: rollRng(1) });
+    assert.equal(appended.source, 'choice');
+    assert.equal(appended.consumedChoiceId, 'c1');
+});
+
+test('intimate rest is respected, bypassed by direct mode / intimate choice / explicit wish, and ticked down locally', () => {
+    let hot = makeHot();
+    hot.antiRepeat.recentIntimate = [{ trigger: '吃醋', loc: '书房', dynamic: '半主动', pace: '慢炖', emotionShift: '松口', afterglow: '嘴硬' }];
+    hot.pace.intimateRest = 2;
+    const normal = evaluateIntimateRest(hot, { settings: { intimacyMode: 'balanced' }, input: '我给她倒杯水', wish: '' });
+    assert.equal(normal.active, true);
+    assert.equal(normal.continuation, false);
+    const direct = evaluateIntimateRest(hot, { settings: { intimacyMode: 'direct' }, input: '我给她倒杯水' });
+    assert.equal(direct.active, false);
+    const choice = evaluateIntimateRest(hot, { settings: { intimacyMode: 'balanced' }, input: '', choice: { tone: 'intimate', text: '我没有退。' } });
+    assert.equal(choice.active, false);
+    assert.equal(choice.continuation, true);
+    const wish = evaluateIntimateRest(hot, { settings: { intimacyMode: 'balanced' }, input: '', wish: '继续亲密，不要停' });
+    assert.equal(wish.active, false);
+    const after = postGenerationUpdate(hot, { cueUsed: false, cueType: null });
+    assert.equal(after.hot.pace.intimateRest, 1);
+});
+
+/* ------------------------------------------------------------------ */
+/* Core invariants                                                     */
+/* ------------------------------------------------------------------ */
+
+test('relation hard lock prevents jumping to crack/commit without gateMet and replaces queue with anti_rush', () => {
+    const hot = makeHot({ rel: 'tangle', aff: 80, guard: 20, gateMet: false });
+    const settings = quietSettings();
+    const res = applyDirectorResponse({
+        hot, cold: baseCold(), settings,
+        response: {
+            cast: { 林晚: { rel: 'commit', affDelta: 20, guardDelta: -10, gateMet: false, flawHit: false } },
+            queue: [{ type: 'tease', cue: '她把你按在门边，直接凑上来。', stop: false }],
+            choices: [],
+        },
+        rng: () => 0,
+    });
+    assert.equal(res.hot.cast['林晚'].rel, 'tangle');
+    assert.equal(res.flags.antiRush, true);
+    assert.equal(res.hot.cast['林晚'].aff, 82);
+    assert.equal(res.hot.queue.length, 1);
+    assert.equal(res.hot.queue[0].type, 'anti_rush');
+    assert.ok(res.flags.blocked['林晚']);
+
+    const jump = applyDirectorResponse({
+        hot: makeHot({ rel: 'guarded', aff: 10, guard: 90, gateMet: false }), cold: baseCold(), settings,
+        response: { cast: { 林晚: { rel: 'commit', gateMet: true, aff: 100 } } },
+    });
+    assert.equal(jump.hot.cast['林晚'].rel, 'probe');
+    assert.ok(jump.hot.cast['林晚'].aff <= 16);
+    assert.equal(jump.flags.antiRush, false, 'a genuinely met gate is not treated as rushing; ±1 still applies');
+    const rushProbe = applyDirectorResponse({
+        hot: makeHot({ rel: 'probe', aff: 30, guard: 60, gateMet: false }), cold: baseCold(), settings,
+        response: { cast: { 林晚: { rel: 'crack', gateMet: false } } },
+    });
+    assert.equal(rushProbe.hot.cast['林晚'].rel, 'tangle');
+    assert.equal(rushProbe.flags.antiRush, true);
+    assert.equal(rushProbe.hot.queue[0].type, 'anti_rush');
+
+    const gate = applyDirectorResponse({
+        hot: makeHot({ rel: 'tangle', aff: 80, guard: 20, gateMet: false }), cold: baseCold(), settings,
+        response: { cast: { 林晚: { rel: 'crack', gateMet: true, affDelta: 5, flawHit: true } } },
+    });
+    assert.equal(gate.hot.cast['林晚'].rel, 'crack');
+    assert.equal(gate.hot.cast['林晚'].gateMet, true);
+    assert.equal(gate.flags.antiRush, false);
+
+    const direct = applyDirectorResponse({
+        hot: makeHot({ rel: 'tangle', aff: 80, guard: 20, gateMet: false }), cold: baseCold(), settings: quietSettings({ intimacyMode: 'direct' }),
+        response: { cast: { 林晚: { rel: 'commit', gateMet: false, affDelta: 10 } } },
+    });
+    assert.equal(direct.hot.cast['林晚'].rel, 'crack');
+    assert.equal(direct.flags.antiRush, false);
+});
+
+test('crack only advances on a real flawHit and never leaves 0..3', () => {
+    const settings = quietSettings();
+    const base = makeHot({ rel: 'tangle', crack: 0, castOverride: { 林晚: cast({ rel: 'tangle', crack: 0 }) } });
+    let res = applyDirectorResponse({ hot: base, cold: baseCold(), settings, response: { cast: { 林晚: { flawHit: false } } } });
+    assert.equal(res.hot.cast['林晚'].crack, 0);
+    res = applyDirectorResponse({ hot: res.hot, cold: res.cold, settings, response: { cast: { 林晚: { flawHit: true, rel: 'tangle' } } } });
+    assert.equal(res.hot.cast['林晚'].crack, 1);
+    res = applyDirectorResponse({ hot: res.hot, cold: res.cold, settings, response: { cast: { 林晚: { flawHit: true, rel: 'tangle' } } } });
+    res = applyDirectorResponse({ hot: res.hot, cold: res.cold, settings, response: { cast: { 林晚: { flawHit: true, rel: 'tangle' } } } });
+    res = applyDirectorResponse({ hot: res.hot, cold: res.cold, settings, response: { cast: { 林晚: { flawHit: true, rel: 'tangle' } } } });
+    assert.equal(res.hot.cast['林晚'].crack, 3);
+});
+
+test('commit transition archives memos/aspects permanently, dedupes, and triggers old-memory echo', () => {
+    const hot = makeHot({ rel: 'crack', aff: 100, guard: 0, gateMet: true, castOverride: { 林晚: cast({ rel: 'crack', aff: 100, guard: 0, gateMet: true, memo: [], aspects: [] }) } });
+    const cold = baseCold({ coldMemo: { 林晚: ['旧账', '雨夜伞'] }, coldAspects: { 林晚: ['怕黑'] } });
+    const res = applyDirectorResponse({
+        hot, cold, settings: quietSettings(),
+        response: {
+            cast: { 林晚: { rel: 'commit', gateMet: true, affDelta: 0, memo: ['新糖', '新糖'], aspects: ['会做饭', '会做饭'] } },
+            queue: [{ type: 'tease', cue: '她把杯子推过去。', stop: false }],
+        },
+        rng: () => 0,
+    });
+    assert.equal(res.hot.cast['林晚'].rel, 'commit');
+    assert.equal(res.flags.echo.name, '林晚');
+    assert.ok(res.flags.echo.memory);
+    assert.ok(res.cold.coldMemo['林晚'].includes('新糖'));
+    assert.ok(res.cold.coldAspects['林晚'].includes('会做饭'));
+    assert.equal(new Set(res.cold.coldMemo['林晚']).size, res.cold.coldMemo['林晚'].length);
+    assert.equal(new Set(res.cold.coldAspects['林晚']).size, res.cold.coldAspects['林晚'].length);
+    assert.ok(res.hot.queue.some((c) => c.type === 'daily_echo'));
+    assert.ok(res.hot.cast['林晚'].memo.length <= 5);
+    assert.ok(res.hot.cast['林晚'].aspects.length <= 3);
+
+    const before = res.cold.coldMemo['林晚'].length;
+    const again = applyDirectorResponse({
+        hot: res.hot, cold: res.cold, settings: quietSettings(),
+        response: { cast: { 林晚: { rel: 'commit', affDelta: 0, memo: ['新糖'], aspects: ['会做饭'] } } },
+        rng: () => 0.9,
+    });
+    assert.equal(again.cold.coldMemo['林晚'].length, before);
+    assert.equal(new Set(again.cold.coldMemo['林晚']).size, again.cold.coldMemo['林晚'].length);
+});
+
+test('threads: max 3, stage transitions clamp to one step, overflow archived', () => {
+    const settings = quietSettings();
+    const cold = baseCold();
+    let res = applyDirectorResponse({
+        hot: makeHot(), cold, settings,
+        response: { threads: [{ id: 't2', stage: 'plant', ttl: 3, note: '新暗线' }] },
+    });
+    assert.equal(res.hot.threads.find((t) => t.id === 't2').stage, 'plant');
+    res = applyDirectorResponse({
+        hot: res.hot, cold: res.cold, settings,
+        response: { threads: [{ id: 't2', stage: 'reveal', ttl: 2, note: '新暗线' }] },
+    });
+    assert.equal(res.hot.threads.find((t) => t.id === 't2').stage, 'press');
+    res = applyDirectorResponse({
+        hot: res.hot, cold: res.cold, settings,
+        response: { threads: [{ id: 't2', stage: 'reveal', ttl: 2, note: '新暗线' }] },
+    });
+    assert.equal(res.hot.threads.find((t) => t.id === 't2').stage, 'reveal');
+
+    res = applyDirectorResponse({
+        hot: res.hot, cold: res.cold, settings,
+        response: { threads: [{ id: 't3', stage: 'press', ttl: 3, note: '第三条暗线' }, { id: 't4', stage: 'plant', ttl: 3, note: '第四条暗线' }] },
+    });
+    assert.equal(res.hot.threads.length, 3);
+    assert.ok(res.flags.threadsArchived >= 1);
+    assert.ok(res.cold.archivedThreads.length >= 1);
+    assert.ok(res.hot.threads.every((t) => ['plant', 'press', 'reveal'].includes(t.stage)));
+    const resolved = applyDirectorResponse({ hot: res.hot, cold: res.cold, settings, response: { threads: [{ id: 't2', resolved: true }] } });
+    assert.equal(resolved.hot.threads.some((t) => t.id === 't2'), false);
+});
+
+test('floor rollback restores nearest snapshot for deletion and swipe (with lastRoll + antiRepeat)', () => {
+    const hotA = makeHot({ rel: 'guarded', aff: 5 });
+    hotA.pace.flatStreak = 1;
+    hotA.lastRoll = { domain: 'social', label: '旧骰', dc: 50, chance: 50, roll: 11, outcome: 'success' };
+    const hotB = makeHot({ rel: 'probe', aff: 20 });
+    hotB.antiRepeat.recentScenes = [
+        { mode: 'daily', loc: '客厅', activity: '喝茶', register: '克制' },
+        { mode: 'plot', loc: '码头', activity: '交易', register: '紧绷' },
+    ];
+    hotB.lastRoll = { domain: 'escalate', label: '新骰', dc: 60, chance: 60, roll: 22, outcome: 'partial' };
+    const hotC = makeHot({ rel: 'tangle', aff: 50 });
+    hotC.lastRoll = { domain: 'external', label: '备用骰', dc: 55, chance: 55, roll: 33, outcome: 'success' };
+    const messages = [
+        { is_user: true, mes: '你好', extra: {} },
+        { is_user: false, mes: '第一楼', extra: { autoDirector: JSON.parse(JSON.stringify(hotA)) } },
+        { is_user: true, mes: '继续', extra: {} },
+        { is_user: false, mes: '第二楼', extra: { autoDirector: JSON.parse(JSON.stringify(hotB)) }, swipe_id: 0, swipes: ['第二楼', '备用楼'], swipe_info: [{ extra: { autoDirector: JSON.parse(JSON.stringify(hotB)) } }, { extra: { autoDirector: JSON.parse(JSON.stringify(hotC)) } }] },
+    ];
+    let found = findLatestSnapshot(messages);
+    assert.equal(found.index, 3);
+    assert.equal(found.snapshot.lastRoll.label, '新骰');
+    assert.equal(found.snapshot.antiRepeat.recentScenes.length, 2);
+    // swipe to alternate without changing index
+    messages[3].swipe_id = 1;
+    messages[3].mes = '备用楼';
+    messages[3].extra = JSON.parse(JSON.stringify(messages[3].swipe_info[1].extra));
+    found = findLatestSnapshot(messages);
+    assert.equal(found.snapshot.lastRoll.label, '备用骰');
+    // delete the last two floors
+    const trimmed = messages.slice(0, 2);
+    found = findLatestSnapshot(trimmed);
+    assert.equal(found.index, 1);
+    assert.equal(found.snapshot.lastRoll.label, '旧骰');
+    assert.equal(found.snapshot.pace.flatStreak, 1);
+    // regenerate ignores the target floor's old snapshot
+    found = findLatestSnapshot(messages, { excludeIndex: 3 });
+    assert.equal(found.index, 1);
+    assert.equal(readMessageSnapshot(messages[3]).lastRoll.label, '备用骰');
+});
+
+test('triple lock discards late async results after chat/floor/gen change; timeout/503 errors stay silent', async () => {
+    const lock = createDirectorLock();
+    let release;
+    const deferred = new Promise((resolve) => { release = resolve; });
+    const runner = createDirectorRunner({ lock, callLLM: async () => deferred });
+    const pending = runner.run({ chatId: 'chat-A', floorId: 3, request: { prompt: 'x' } });
+    invalidateDirectorLock(lock, { chatId: 'chat-B', floorId: 0 });
+    release('late answer');
+    const out = await pending;
+    assert.equal(out.stale, true);
+    assert.equal(out.result, null);
+    assert.equal(out.error, null);
+
+    const lock2 = createDirectorLock();
+    const runner2 = createDirectorRunner({
+        lock: lock2,
+        callLLM: async () => { const e = new Error('HTTP 503'); e.status = 503; throw e; },
+    });
+    const failed = await runner2.run({ chatId: 'chat-A', floorId: 1, request: {} });
+    assert.equal(failed.stale, false);
+    assert.equal(failed.result, null);
+    assert.equal(failed.error.status, 503);
+
+    const lock3 = createDirectorLock();
+    const runner3 = createDirectorRunner({
+        lock: lock3,
+        callLLM: async () => { const e = new Error('timeout'); e.name = 'TimeoutError'; throw e; },
+    });
+    const timedOut = await runner3.run({ chatId: 'chat-A', floorId: 1, request: {} });
+    assert.equal(timedOut.stale, false);
+    assert.equal(timedOut.error.name, 'TimeoutError');
+
+    const lock4 = createDirectorLock();
+    const oldRunner = createDirectorRunner({ lock: lock4, callLLM: async () => new Promise(() => {}) });
+    const first = oldRunner.run({ chatId: 'chat-A', floorId: 1, request: {} });
+    const token = issueDirectorToken(lock4, { chatId: 'chat-A', floorId: 1 });
+    assert.equal(isDirectorTokenCurrent(lock4, token), true);
+    oldRunner.abort();
+    const aborted = await first;
+    assert.equal(aborted.stale, true);
+});
+
+test('autoPlay respects stop flag and hard maxAutoTurns=5', () => {
+    const settings = normalizeSettings({ autoPlay: true, maxAutoTurns: 99 });
+    assert.equal(getAutoTurnLimit(settings), 5);
+    assert.equal(canAutoContinue({ settings, autoTurns: 0, lastTurn: { stop: false } }).ok, true);
+    assert.equal(canAutoContinue({ settings, autoTurns: 0, lastTurn: { stop: true } }).reason, 'stop');
+    assert.equal(canAutoContinue({ settings, autoTurns: 5, lastTurn: { stop: false } }).reason, 'limit');
+    assert.equal(canAutoContinue({ settings: { ...settings, autoPlay: false }, autoTurns: 0, lastTurn: { stop: false } }).reason, 'off');
+    assert.equal(canAutoContinue({ settings, autoTurns: 0, lastTurn: { stop: false }, hasDraft: true }).reason, 'draft');
+    assert.equal(canAutoContinue({ settings, autoTurns: 0, lastTurn: { stop: false }, nextCueStop: true }).reason, 'next-stop');
+});
+
+test('event deck: candidates by act are unique, deficits trigger refill, solo suppresses world cards', () => {
+    const deck = [
+        { id: 'e1', cat: 'main', act: [1], hook: 'A', used: false },
+        { id: 'e2', cat: 'main', act: [1], hook: 'B', used: false },
+        { id: 'e3', cat: 'main', act: [1], hook: 'C', used: false },
+        { id: 'e4', cat: 'main', act: [1], hook: 'D', used: false },
+        { id: 'e5', cat: 'bond', act: [1], hook: 'E', used: false },
+        { id: 'e6', cat: 'bond', act: [1], hook: 'F', used: false },
+        { id: 'e7', cat: 'bond', act: [1], hook: 'G', used: false },
+        { id: 'e8', cat: 'bond', act: [1], hook: 'H', used: false },
+        { id: 'e9', cat: 'bond', act: [1], hook: 'I', used: false },
+        { id: 'e10', cat: 'daily', act: [1], hook: 'J', used: false },
+        { id: 'e11', cat: 'daily', act: [1], hook: 'K', used: false },
+        { id: 'e12', cat: 'daily', act: [1], hook: 'L', used: false },
+        { id: 'e13', cat: 'daily', act: [1], hook: 'M', used: false },
+        { id: 'e14', cat: 'daily', act: [1], hook: 'N', used: false },
+        { id: 'e15', cat: 'solo', act: [1], hook: 'O', used: false },
+        { id: 'e16', cat: 'solo', act: [1], hook: 'P', used: false },
+        { id: 'e17', cat: 'solo', act: [1], hook: 'Q', used: false },
+        { id: 'e18', cat: 'solo', act: [1], hook: 'R', used: false },
+        { id: 'e19', cat: 'solo', act: [1], hook: 'S', used: false },
+        { id: 'e20', cat: 'world', act: [1], hook: 'W1', used: false },
+        { id: 'e21', cat: 'world', act: [1], hook: 'W2', used: false },
+        { id: 'e22', cat: 'world', act: [1], hook: 'W3', used: false },
+        { id: 'e23', cat: 'world', act: [1], hook: 'W4', used: false },
+        { id: 'e24', cat: 'world', act: [1], hook: 'W5', used: false },
+        { id: 'e25', cat: 'main', act: [2], hook: 'OtherAct', used: false },
+    ];
+    const picked = getEventCandidates(deck, { act: 1, limit: 3, rng: () => 0.37, focus: 'ensemble' });
+    assert.equal(picked.length, 3);
+    assert.equal(new Set(picked.map((c) => c.id)).size, 3);
+    assert.ok(picked.every((c) => c.act.includes(1) && !c.used));
+    const soloPicked = getEventCandidates(deck, { act: 1, limit: 3, rng: () => 0.2, focus: 'solo' });
+    assert.ok(soloPicked.every((c) => c.cat !== 'world'));
+
+    const lowMain = deck.map((c) => (c.cat === 'main' && c.act.includes(1) ? { ...c, used: true } : c));
+    lowMain[4] = { ...lowMain[4], id: 'e5b' };
+    // all main used => main deficit 5; other cats may have enough except world (5) etc.
+    const def = getEventDeficits(lowMain, { act: 1, threshold: 5, focus: 'ensemble' });
+    assert.equal(def.main, 5);
+    assert.ok(needsEventRefill(lowMain, { act: 1, threshold: 5, focus: 'ensemble' }));
+    const full = { eventDeck: deck.concat(Array.from({ length: 5 }, (_, i) => ({ id: `x${i}`, cat: 'main', act: [1], hook: `X${i}`, used: false }))) };
+    assert.equal(needsEventRefill(full.eventDeck, { act: 1, threshold: 5, focus: 'ensemble' }), false);
+
+    const appended = appendEventCards(baseCold(), [
+        { id: 'n1', cat: 'bond', act: [1], hook: '新钩子甲', used: true },
+        { id: 'n2', cat: 'bond', act: [1], hook: '新钩子甲', used: false },
+        { id: 'n1', cat: 'main', act: [1], hook: '不同钩子同id', used: false },
+    ]);
+    assert.equal(appended.added.length, 1);
+    assert.equal(appended.cold.eventDeck[0].used, false);
+});
+
+test('solo focus hard-blocks new cast additions in the combined director and filters spine cast', () => {
+    const settings = quietSettings();
+    const res = applyDirectorResponse({
+        hot: makeHot({ castFocus: 'solo' }), cold: baseCold(), settings,
+        response: {
+            cast: {
+                沈砚: { rel: 'guarded', aff: 10, guard: 90, voice: { speech: '不该空降的情敌腔' } },
+                林晚: { rel: 'probe', affDelta: 2, gateMet: false },
+            },
+        },
+    });
+    assert.equal(res.hot.cast['沈砚'], undefined);
+    assert.equal(res.hot.cast['林晚'].rel, 'probe');
+    assert.deepEqual(res.flags.blockedNewCast, ['沈砚']);
+
+    const raw = JSON.stringify({
+        storyBible: { authorIntent: { premise: '单核旧债', tone: '悬疑' }, summary: '单核', coreRules: ['规则'], hooks: [] },
+        arc: { l0: '单核主线', endgame: '终局', l1: L1(), l2: [] },
+        cast: {
+            林晚: { rel: 'guarded', voice: {} },
+            沈砚: { rel: 'guarded', voice: { speech: '第三者' } },
+        },
+        choices: [],
+    });
+    const parsed = parseSpineResponse(raw, { focus: 'solo', coreNames: ['林晚'], sourceHash: 'h' });
+    assert.deepEqual(Object.keys(parsed.hot.cast), ['林晚']);
+    const parsedNoNames = parseSpineResponse(raw, { focus: 'solo', sourceHash: 'h' });
+    assert.equal(Object.keys(parsedNoNames.hot.cast).length, 1);
+});
+
+test('solo/ensemble focus resolution and solo director trigger', () => {
+    assert.equal(resolveCastFocus({ hot: makeHot(), settings: { castFocusMode: 'auto' }, coreCastCount: 1 }), 'solo');
+    assert.equal(resolveCastFocus({ hot: makeHot(), settings: { castFocusMode: 'auto' }, coreCastCount: 2 }), 'ensemble');
+    assert.equal(resolveCastFocus({ hot: makeHot(), settings: { castFocusMode: 'ensemble' }, coreCastCount: 1 }), 'ensemble');
+    assert.equal(resolveCastFocus({ hot: makeHot(), settings: { castFocusMode: 'solo' }, coreCastCount: 3 }), 'solo');
+    const fallbackSolo = makeFallbackCue({ hot: makeHot({ castFocus: 'solo' }), settings: { storyMode: 'daily', castFocusMode: 'auto' }, rng: () => 0.9 });
+    assert.equal(fallbackSolo.type, 'solo_spark');
+    assert.equal(fallbackSolo.cue.includes('门外'), false);
+    assert.equal(shouldRunDirector({ hot: makeHot(), cold: baseCold(), settings: autoMode() }).run, true);
+    assert.equal(shouldRunDirector({ hot: makeHot({ arc: { ...makeHot().arc, l0: '' } }), cold: baseCold(), settings: autoMode() }).reason, 'bootstrap');
+    assert.equal(shouldRunDirector({ hot: makeHot({ queue: [], choices: [] , threads: [] }), cold: baseCold(), settings: quietSettings() }).run, true);
+});
+
+test('scene tags record anti-repeat, max caps, and intimate variation becomes rest + permanent history', () => {
+    const hot = makeHot({ castOverride: { 林晚: cast({ rel: 'commit', aff: 100, guard: 0, gateMet: true }) } });
+    hot.antiRepeat.recentScenes = Array.from({ length: 5 }, (_, i) => ({ mode: 'daily', loc: `旧地${i}`, activity: 'a', register: 'r' }));
+    const cold = baseCold();
+    const res = applyDirectorResponse({
+        hot, cold, settings: quietSettings(),
+        response: {
+            sceneTag: { mode: 'plot', loc: '地下车库', activity: '交换东西', register: '克制', intimate: true },
+            intimateTag: {
+                trigger: '憋久了的吃醋讨账', loc: '地下车库', dynamic: '边调侃边越界', pace: '越界折返',
+                emotionShift: '嘴硬终于松口一句真话', afterglow: '背对着人扣扣子，扣错一颗也没重来',
+            },
+            queue: [],
+        },
+        rng: () => 0.4,
+    });
+    assert.equal(res.hot.antiRepeat.recentScenes.length, 5);
+    assert.equal(res.hot.antiRepeat.recentScenes.at(-1).loc, '地下车库');
+    assert.equal(res.hot.antiRepeat.recentIntimate.length, 1);
+    assert.equal(res.hot.antiRepeat.recentIntimate[0].afterglow, '背对着人扣扣子，扣错一颗也没重来');
+    assert.equal(res.hot.pace.intimateRest, 2);
+    assert.equal(res.cold.intimateHistory.length, 1);
+    assert.ok(res.cold.sceneHistory.some((s) => s.loc === '地下车库'));
+    const directRes = applyDirectorResponse({
+        hot: res.hot, cold: res.cold, settings: quietSettings({ intimacyMode: 'direct' }),
+        response: { sceneTag: { mode: 'intimate', loc: '新地点', activity: 'x', register: 'y', intimate: true }, intimateTag: { trigger: '微醺后的半推半就', loc: '新地点', dynamic: '她主导', pace: '慢炖', emotionShift: '松口', afterglow: '整理衣襟' } },
+    });
+    assert.equal(directRes.hot.pace.intimateRest, 0);
+});
+
+/* ------------------------------------------------------------------ */
+/* Bag scan                                                            */
+/* ------------------------------------------------------------------ */
+
+test('bagu scanner: clean text is silent; five classes give their exact one-shot notes', () => {
+    const clean = '“你把伞落在我这儿了。”她把伞往门边一靠，顺手把杯子推到我面前，杯底在桌面上磕了一声。她拉开椅子坐下，低头看了一眼手机，又把屏幕扣回去，起身去关窗。回来时她手里多了一袋糖炒栗子，放到桌角：“路上买的，趁热。”';
+    const otherClean = '今天风很大，她把围巾往上拉了拉，站在门口等车。';
+    const dClean = diagnoseBagu(clean, { previousText: otherClean });
+    assert.equal(dClean.triggered, false);
+    assert.equal(dClean.note, '');
+    assert.deepEqual(dClean.classes, []);
+
+    const class1 = '她端起杯子，喝了一口，把手机推到我手边。“你看。”她指节在屏幕边缘停了一下，眼底没有笑意，仿佛在等一个答案，喉结轻轻动了一下，低沉的声音压得很近，嘴角的弧度很浅。“看完了再说别的。”';
+    const d1 = diagnoseBagu(class1);
+    assert.ok(d1.classes.includes(1));
+    assert.equal(d1.note, BAGU_NOTES[1]);
+
+    const class2 = '“你听好。”她把杯子放下，拉开椅子坐下，看着我说，“这不是帮忙，而是交换。这不是试探，而是通知。”';
+    const d2 = diagnoseBagu(class2);
+    assert.ok(d2.classes.includes(2));
+    assert.equal(d2.note, BAGU_NOTES[2]);
+
+    const class3 = '“你来了。”她把门让开，转身去倒水，把杯子推到我面前。她意识到自己说漏了嘴，那个男人的名字藏着另一层意思，话里的潜台词已经不用再解释。她低头看着杯沿，没有接下去。';
+    const d3 = diagnoseBagu(class3);
+    assert.ok(d3.classes.includes(3));
+    assert.equal(d3.note, BAGU_NOTES[3]);
+
+    const class4 = '夜色压在旧城区的屋脊上，风从窄巷里穿过去，带起远处断续的钟声。屋里没有开灯，桌上的纸页被窗缝里的风翻起又落下。空气里留着一股陈年木头的味道，墙上的挂钟走得很慢。很久以后，门外才传来脚步声，那声音在门口停了停，又沿着楼梯慢慢远了。屋子里重新只剩下钟摆的响动，以及窗外偶尔经过的车辆声。';
+    const d4 = diagnoseBagu(class4);
+    assert.ok(d4.classes.includes(4));
+    assert.equal(d4.note, BAGU_NOTES[4]);
+
+    const prev = '“别躲。”她把杯子搁下，伸手扣住他的腰，扯开他的领口，低头凑近，在他耳边停住。';
+    const cur = '“别动。”她把杯子搁下，伸手扣住他的腰，扯开他的领口，低头凑近，吻落在他的锁骨上。';
+    const d5 = diagnoseBagu(cur, { previousText: prev });
+    assert.ok(d5.classes.includes(5), `classes=${d5.classes}; counts=${JSON.stringify(d5.counts)}`);
+    assert.ok(d5.note.includes(BAGU_NOTES[5]));
+    assert.equal(diagnoseBagu(cur).classes.includes(5), false, 'class 5 must require a previous reply');
+
+    const all = `${class1}\n${class2}\n${class3}`;
+    const dAll = diagnoseBagu(all);
+    assert.equal(dAll.classes.length, 2);
+    assert.equal(dAll.note.split('\n').length, 2);
+    const worst = diagnoseBagu(class1 + class2);
+    assert.equal(worst.classes[0], 1);
+    assert.ok(BAGU_THRESHOLDS.class1.minMatches >= 3);
+    assert.match(BAGU_NOTES[5], /镜头焦距/);
+});
+
+/* ------------------------------------------------------------------ */
+/* Director prompts, parsing, replan, private chat                     */
+/* ------------------------------------------------------------------ */
+
+test('author-intent prompt includes full creator_notes/first_mes tails and the three questions', () => {
+    const character = { name: '林晚', data: { description: '旧城继承人', creator_notes: '作者原话末尾 CREATOR_PROMPT_TAIL', first_mes: '开场白末尾 FIRST_PROMPT_TAIL', tags: ['悬疑'] } };
+    const deep = buildDeepRead({ character, entries: [{ uid: 1, comment: '主线：钟楼', content: '钟楼秘密的完整正文末尾 ENTRY_PROMPT_TAIL' }], maxChars: 50000 });
+    const msg = buildSpineMessages({ deepRead: deep, settings: autoMode(), playerName: '我', focus: 'solo' });
+    assert.match(msg.prompt, /CREATOR_PROMPT_TAIL/);
+    assert.match(msg.prompt, /FIRST_PROMPT_TAIL/);
+    assert.match(msg.prompt, /ENTRY_PROMPT_TAIL/);
+    assert.match(msg.prompt, /作者这张卡最想让玩家体验什么主线与核心情绪/);
+    assert.match(msg.prompt, /原卡里已经埋了哪些未爆钩子与矛盾/);
+    assert.match(msg.prompt, /不可混淆的鲜明底色/);
+    assert.match(msg.systemPrompt, /回答三个问题/);
+    const chunkMsg = buildChunkExtractMessages({ chunk: deep.chunks[0], index: 0, count: 2, settings: autoMode() });
+    assert.match(chunkMsg.prompt, /必须读到本批最后一条/);
+    assert.match(chunkMsg.systemPrompt, /尾部信息/);
+    const note = parseChunkExtractResponse('```json\n{"notes":["要点"],"tailHooks":["尾部钩子"],"rules":[],"voices":{}}\n```');
+    assert.ok(formatChunkNotes([note]).includes('尾部钩子'));
+});
+
+test('combined prompt stays minimal, follows author intent/voice/avoidScenes, and output is parsed through repairJson', () => {
+    const hot = makeHot();
+    hot.antiRepeat.recentScenes = [
+        { mode: 'daily', loc: '公寓客厅', activity: '喝茶试探', register: '克制' },
+        { mode: 'plot', loc: '旧码头', activity: '交换货物', register: '紧绷' },
+    ];
+    hot.antiRepeat.recentIntimate = [{ trigger: '吃醋', loc: '书房', dynamic: '半主动', pace: '慢炖', emotionShift: '松口', afterglow: '嘴硬整理衣襟' }];
+    hot.pace.heat = 80;
+    hot.wish = '多来点拉扯';
+    const cold = baseCold({ eventDeck: [{ id: 'e1', cat: 'solo', act: [1], hook: '她在旧抽屉里翻出票根', used: false }] });
+    const settings = normalizeSettings({ showChoicesBar: true, diceMode: 'auto', redlines: ['不得写虐猫'] });
+    const { prompt, systemPrompt, inputs } = buildCombinedMessages({ hot, cold, settings, recentText: '【林晚】她把杯子推过来。', rng: () => 0.33 });
+    assert.match(prompt, /多来点拉扯/);
+    assert.match(prompt, /公寓客厅/);
+    assert.match(prompt, /旧码头/);
+    assert.match(prompt, /avoidScenes/);
+    assert.match(prompt, /不得写虐猫/);
+    assert.match(prompt, /intimateVariation/);
+    assert.match(prompt, /castFocus=solo/);
+    assert.match(prompt, /禁止新增情敌/);
+    assert.match(prompt, /她把杯子推过来/);
+    assert.match(systemPrompt, /唯一合体编剧/);
+    assert.equal(prompt.includes('公爵'), true); // director may see secrets in the hot snapshot
+    assert.equal(prompt.includes('完整世界书'), false);
+    assert.ok(inputs.intimateVariation);
+    assert.ok(inputs.mold);
+    const parsed = repairJson('```json\n{"pace":{"tension":50},"queue":[{"type":"tease","cue":"她把杯子推过去，停半拍。","stop":false},],"choices":[],}\n```');
+    assert.equal(parsed.queue.length, 1);
+    const applied = applyCombinedText({ hot, cold, settings, text: '{"queue":[{"type":"tease","cue":"她把杯子推过去，停半拍。","stop":false}],"choices":[{"label":"接话","text":"我顺着她的话问下去。","tone":"probe"},{"label":"不退","text":"我没有退，只把杯子推回去。","tone":"bold"},{"label":"退开","text":"我退开半步，换了个话题。","tone":"soft"}]}' });
+    assert.ok(applied);
+    assert.equal(applied.hot.queue.length, 1);
+    assert.ok(applied.hot.choices.length >= 3);
+    assert.equal(applyCombinedText({ hot, cold, settings, text: 'broken' }), null);
+});
+
+test('selectCombinedInputs offers intimate variation only outside rest; recent intimate floors are passed', () => {
+    const hot = makeHot();
+    hot.pace.heat = 80;
+    hot.antiRepeat.recentIntimate = Array.from({ length: 3 }, (_, i) => ({ trigger: INTIMATE_MATRIX.trigger[i], loc: INTIMATE_MATRIX.loc[i], dynamic: INTIMATE_MATRIX.dynamic[i], emotionShift: 'e', afterglow: 'f' }));
+    const inputs = selectCombinedInputs({ hot, cold: baseCold(), settings: autoMode(), rng: () => 0.2 });
+    assert.ok(inputs.intimateVariation);
+    const restHot = normalizeHotState({ ...hot, pace: { ...hot.pace, intimateRest: 2 } });
+    const restInputs = selectCombinedInputs({ hot: restHot, cold: baseCold(), settings: autoMode(), rng: () => 0.2 });
+    assert.equal(restInputs.intimateVariation, null);
+    assert.equal(restInputs.intimateRestActive, true);
+});
+
+test('spine parsing, deep-read bootstrap fallback and event batch refill', () => {
+    const raw = JSON.stringify({
+        storyBible: {
+            authorIntent: { premise: '旧钟楼旧债', tone: '微悬疑', hookSeeds: ['钟楼停摆'] },
+            summary: '旧城旧债', coreRules: ['钟楼午夜停摆'], hooks: ['午夜钟声'],
+            voices: { 林晚: { speech: '短句', coreDrive: '守住旧宅', taboo: '不求饶', contrast: '嘴硬心软' } },
+        },
+        arc: {
+            l0: '旧钟楼下的旧债', endgame: '钟楼倒塌', doom: 15, act: 1, secrets: ['公爵是幕后'],
+            l1: L1(), l2: [{ id: 'n1', text: '雨夜试探' }],
+        },
+        cast: { 林晚: { rel: 'guarded', aff: 20, guard: 85, gate: '打开铁门', flaw: '自己还债', truth: '继承人', actorMask: '体面', vibe: '克制', memo: [], aspects: [], voice: {} } },
+        threads: [{ id: 't1', stage: 'plant', ttl: 3, note: '旧钥匙' }],
+        choices: [
+            { label: '接话', text: '我顺着她的话问下去。', tone: 'probe', check: { enabled: true, domain: 'social', target: '林晚', label: '试探', dc: 55, stakes: 's' } },
+            { label: '退开', text: '我退开半步，换了话题。', tone: 'soft' },
+            { label: '靠近', text: '我往前半步，看着她的眼睛。', tone: 'bold' },
+        ],
+        firstEvents: Array.from({ length: 8 }, (_, i) => ({ id: `e${i}`, cat: ['solo', 'bond', 'daily', 'main'][i % 4], act: [1], hook: `事件${i}`, used: false })),
+    });
+    const parsed = parseSpineResponse('```json\n' + raw + '\n```', { sourceHash: 'hash-x', focus: 'solo', chunkCount: 2 });
+    assert.ok(parsed);
+    assert.equal(parsed.hot.cast['林晚'].voice.speech, '短句');
+    assert.equal(parsed.hot.arc.l1.length, 4);
+    assert.equal(parsed.events.length, 8);
+    assert.equal(parsed.storyBible.sourceHash, 'hash-x');
+    assert.ok(snapshotBytes(parsed.hot) <= SNAPSHOT_BUDGET_BYTES);
+    assert.equal(parseSpineResponse('not json'), null);
+    assert.equal(parseSpineResponse('{"arc":{}}'), null);
+
+    const fallback = buildFallbackBootstrap({
+        character: { name: '林晚' }, deepRead: { characterFields: { name: '林晚', description: '旧宅继承人' }, keptEntries: [], chunkCount: 2 }, focus: 'solo', settings: autoMode({ showChoicesBar: true }), sourceHash: 'hash-y', rng: () => 0.3,
+    });
+    assert.equal(fallback.storyBible.fallback, true);
+    assert.equal(fallback.hot.arc.l1.length, 4);
+    assert.ok(fallback.storyBible.authorIntent.premise.length > 0);
+    assert.ok(fallback.hot.choices.length >= 3);
+
+    const evMsg = buildEventBatchMessages({ hot: parsed.hot, cold: { ...baseCold(), storyBible: parsed.storyBible }, settings: autoMode(), count: 10, focus: 'solo' });
+    assert.match(evMsg.prompt, /本次给 10 张牌/);
+    assert.match(evMsg.prompt, /solo/);
+    const evs = parseEventBatchResponse('{"newEvents":[{"id":"e9","cat":"solo","act":[1],"hook":"她在旧抽屉里找到一张票根","used":false}]}');
+    assert.equal(evs.length, 1);
+    assert.equal(parseEventBatchResponse('nope'), null);
+});
+
+test('replan preserves locked/done L1, locked authorIntent, relationship state; replaces queue sanitized', () => {
+    const l1 = [
+        { id: 'a1', act: 1, goal: '已完成的旧目标', done: true, locked: false, stale: false },
+        { id: 'a2', act: 2, goal: '锁定的第二幕目标', done: false, locked: true, stale: false },
+        { id: 'a3', act: 3, goal: '未锁定的第三幕目标', done: false, locked: false, stale: false },
+    ];
+    const hot = makeHot({ rel: 'guarded', aff: 33, guard: 66, l1 });
+    hot.arc.authorIntent.locked = true;
+    const cold = baseCold();
+    const response = {
+        authorIntent: { premise: '篡改作者意图', tone: '霸总' },
+        l0: '新的主线',
+        l1: [
+            { id: 'a1', act: 1, goal: '推翻已完成目标' },
+            { id: 'a2', act: 2, goal: '篡改锁定目标' },
+            { id: 'a3', act: 3, goal: '新的第三幕目标' },
+            { id: 'a5', act: 4, goal: '新第四幕目标' },
+        ],
+        l2: [{ id: 'n1', text: '新的当前幕节点' }],
+        cast: { 林晚: { rel: 'commit', aff: 100, truth: '新的身世', gate: '新门槛', voice: { speech: '新声线' } } },
+        queue: [{ type: 'tease', cue: '她把钟楼地下室的铁门被打开的事说出来，幕后黑手是公爵。', stop: false }],
+        newEvents: [{ id: 'ne1', cat: 'main', act: [1, 2], hook: '新牌', used: false }],
+    };
+    const res = applyReplanResponse({ hot, cold, settings: quietSettings(), response, rng: () => 0.5 });
+    const byId = Object.fromEntries(res.hot.arc.l1.map((n) => [n.id, n]));
+    assert.equal(byId.a1.goal, '已完成的旧目标');
+    assert.equal(byId.a1.done, true);
+    assert.equal(byId.a2.goal, '锁定的第二幕目标');
+    assert.equal(byId.a2.locked, true);
+    assert.equal(byId.a3.goal, '新的第三幕目标');
+    assert.equal(byId.a5.goal, '新第四幕目标');
+    assert.equal(res.hot.arc.authorIntent.premise, '旧钟楼命案背后是一段被买断的旧债');
+    assert.equal(res.hot.cast['林晚'].rel, 'guarded');
+    assert.equal(res.hot.cast['林晚'].aff, 33);
+    assert.equal(res.hot.cast['林晚'].voice.speech, '新声线');
+    assert.equal(res.hot.arc.l2[0].text, '新的当前幕节点');
+    assert.ok(res.hot.queue.length <= 3);
+    assert.equal(JSON.stringify(res.hot.queue).includes('幕后黑手是公爵'), false);
+    assert.equal(JSON.stringify(res.hot.queue).includes('钟楼地下室的铁门被打开'), false);
+    assert.ok(res.cold.eventDeck.some((e) => e.id === 'ne1'));
+
+    const msg = buildReplanMessages({ hot, cold, settings: autoMode(), recentText: '最近发生的事', externalMemory: '扩展总结', userInstruction: '把配角写走' });
+    assert.match(msg.prompt, /已完成的旧目标/);
+    assert.match(msg.prompt, /锁定的第二幕目标/);
+    assert.match(msg.prompt, /authorIntent 已锁定/);
+    assert.match(msg.prompt, /扩展总结/);
+    assert.match(msg.prompt, /最近发生的事/);
+});
+
+test('director private chat prompt/parse and L1 reroll parsing', () => {
+    const hot = makeHot();
+    const chat = buildDirectorChatMessages({ hot, cold: baseCold(), settings: autoMode(), userMessage: '把第二幕写得更狠一点' });
+    assert.match(chat.systemPrompt, /独立导演私聊助手/);
+    assert.match(chat.prompt, /幕后黑手是公爵/);
+    assert.match(chat.prompt, /把第二幕写得更狠一点/);
+    const parsed = parseDirectorChatResponse('```json\n{"reply":"已建议收紧","patches":[{"op":"update","target":"l1","id":"a2","before":"旧","after":{"goal":"新"}}]}\n```');
+    assert.equal(parsed.reply, '已建议收紧');
+    assert.equal(parsed.patches.length, 1);
+    assert.equal(parseDirectorChatResponse('bad'), null);
+
+    const reroll = buildL1RerollMessages({ hot, cold: baseCold(), settings: autoMode(), targetId: 'a2', align: true, recentText: '最近正文' });
+    assert.match(reroll.systemPrompt, /只重写指定的一张 L1/);
+    assert.match(reroll.prompt, /stale/);
+    assert.match(reroll.prompt, /锁定的第二幕目标|在一场代价事件里撬开她的防线/);
+    assert.equal(parseL1RerollResponse('{"goal":"新的第二幕目标"}'), '新的第二幕目标');
+    assert.equal(parseL1RerollResponse('not json'), null);
+    assert.equal(parseL1RerollResponse('{"goal":""}'), null);
+});
+
+/* ------------------------------------------------------------------ */
+/* Taste book / feedback queue                                         */
+/* ------------------------------------------------------------------ */
+
+test('taste feedback queue caps at 12 and never harvests ordinary swipes', () => {
+    let queue = [];
+    for (let i = 0; i < 14; i++) {
+        const res = appendFeedback(queue, { kind: 'director_preference', note: `反馈${i}`, scope: 'card' });
+        queue = res.queue;
+    }
+    assert.equal(queue.length, 12);
+    assert.equal(queue[0].note, '反馈2');
+    assert.equal(queue[queue.length - 1].note, '反馈13');
+
+    const swipe = appendFeedback(queue, { kind: 'swipe', note: '不要记录我' });
+    assert.equal(swipe.added, false);
+    assert.equal(swipe.queue.length, 12);
+    assert.equal(makeFloorFeedback({ verdict: 'swipe', textSlice: 'x' }), null);
+    assert.equal(queue.some((e) => e.kind === 'swipe'), false);
+});
+
+test('taste distillation merges duplicates, enforces caps, protects pinned rules and marks isNew/origin', () => {
+    const base = normalizeTaste({
+        likes: [{ id: 'tk1', rule: '旧规则一', pinned: true }, { id: 'tk2', rule: '旧规则二' }, { id: 'tk3', rule: '旧规则三' }],
+    });
+    const res = applyTastePatches(base, { likes: [
+        { id: 'tk1', rule: '覆盖钉死', action: 'update' },
+        { id: 'tk1', action: 'remove' },
+        { rule: '旧规则二', action: 'add' },
+        { rule: '新规则', action: 'add', origin: 'inferred' },
+    ] });
+    assert.equal(res.valid, true);
+    const pinned = res.taste.likes.find((r) => r.id === 'tk1');
+    assert.equal(pinned.rule, '旧规则一');
+    assert.equal(pinned.pinned, true);
+    assert.equal(res.taste.likes.filter((r) => r.rule === '旧规则二').length, 1);
+    const added = res.taste.likes.find((r) => r.rule === '新规则');
+    assert.equal(added.isNew, true);
+    assert.equal(added.origin, 'inferred');
+    assert.ok(res.rejected.some((r) => r.reason === 'pinned'));
+
+    const updated = applyTastePatches(res.taste, { likes: [{ id: 'tk2', rule: '更新规则', action: 'update' }] });
+    assert.equal(updated.taste.likes.find((r) => r.id === 'tk2').rule, '更新规则');
+    assert.equal(updated.taste.likes.find((r) => r.id === 'tk2').isNew, true);
+
+    const nine = Array.from({ length: 9 }, (_, i) => ({ id: `tk${i + 2}`, rule: `旧规则${i + 2}` }));
+    const full = normalizeTaste({ likes: [{ id: 'tk1', rule: '钉死规则', pinned: true }, ...nine] });
+    const capped = applyTastePatches(full, { likes: [{ rule: '新规则', action: 'add' }] });
+    assert.equal(capped.taste.likes.length, 10);
+    assert.ok(capped.taste.likes.some((r) => r.id === 'tk1' && r.pinned));
+    assert.ok(capped.taste.likes.some((r) => r.rule === '新规则'));
+    assert.equal(capped.taste.likes.some((r) => r.rule === '旧规则2'), false);
+
+    const styled = applyTastePatches(emptyTaste(), { stylePref: Array.from({ length: 8 }, (_, i) => ({ rule: `文风${i}` })) });
+    assert.equal(styled.taste.stylePref.length, 6);
+});
+
+test('taste scope isolation and promoteToGlobal move one rule only', () => {
+    const card = normalizeTaste({ likes: [{ id: 'tk1', rule: '偏爱拉扯' }], dislikes: [{ rule: '别冷战' }] });
+    const global = normalizeTaste({ likes: [{ rule: '全局规则' }] });
+    const res = promoteToGlobal({ cardTaste: card, globalTaste: global, category: 'likes', id: 'tk1' });
+    assert.equal(res.ok, true);
+    assert.equal(res.cardTaste.likes.length, 0);
+    assert.ok(res.globalTaste.likes.some((r) => r.rule === '偏爱拉扯'));
+    assert.equal(res.cardTaste.dislikes.length, 1);
+    assert.equal(res.globalTaste.likes.some((r) => r.rule === '全局规则'), true);
+    const otherCard = normalizeTaste({ likes: [{ rule: '另一张卡的规则' }] });
+    assert.equal(otherCard.likes.some((r) => r.rule === '偏爱拉扯'), false);
+
+    const fullGlobal = normalizeTaste({ likes: Array.from({ length: 10 }, (_, i) => ({ rule: `满${i}` })) });
+    const blocked = promoteToGlobal({ cardTaste: normalizeTaste({ likes: [{ rule: '挤不进去' }] }), globalTaste: fullGlobal, category: 'likes', id: 'tk1' });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, 'global-full');
+});
+
+test('taste JSON export/import round-trips and rejects malformed data safely', () => {
+    const cardTaste = normalizeTaste({ likes: [{ id: 'tk1', rule: '偏爱拉扯', origin: 'inferred', isNew: true }], stylePref: [{ id: 'ts1', rule: '对话留白', pinned: true }] });
+    const globalTaste = normalizeTaste({ dislikes: [{ id: 'td1', rule: '别强行误会' }] });
+    const cardProfile = normalizePlayProfile({ agency: '偏爱主动设局', evidenceCount: 2, evidence: { agency: '第2、4轮' } });
+    const globalProfile = normalizePlayProfile({ conflictPref: '偏爱信息差博弈', evidenceCount: 3 });
+    const dismissedGuesses = normalizeDismissedGuesses(['agency|被动挨打']);
+    const exported = exportTasteBundle({ cardTaste, globalTaste, cardProfile, globalProfile, dismissedGuesses });
+    const imported = importTasteBundle(exported);
+    assert.equal(imported.ok, true);
+    assert.deepEqual(imported.cardTaste, cardTaste);
+    assert.deepEqual(imported.globalTaste, globalTaste);
+    assert.deepEqual(imported.cardProfile, cardProfile);
+    assert.deepEqual(imported.globalProfile, globalProfile);
+    assert.deepEqual(imported.dismissedGuesses, dismissedGuesses);
+
+    assert.equal(importTasteBundle('{bad json').ok, false);
+    assert.equal(importTasteBundle(JSON.stringify({ format: 'wrong', version: 1, globalTaste: emptyTaste(), cardTaste: emptyTaste() })).ok, false);
+    assert.equal(importTasteBundle(JSON.stringify({ format: 'auto-director-taste', version: 1, globalTaste: emptyTaste(), cardTaste: { likes: [], dislikes: [], stylePref: [] } })).ok, true);
+    const tooMany = { likes: Array.from({ length: 11 }, (_, i) => ({ rule: `规则${i}` })), dislikes: [], stylePref: [] };
+    assert.equal(importTasteBundle(JSON.stringify({ format: 'auto-director-taste', version: 1, globalTaste: tooMany, cardTaste: emptyTaste() })).ok, false);
+    const tooLong = { likes: [{ rule: '一二三四五六七八九十一二三四五六七八九十一二三四五六七八九' }], dislikes: [], stylePref: [] };
+    assert.equal(importTasteBundle(JSON.stringify({ format: 'auto-director-taste', version: 1, globalTaste: tooLong, cardTaste: emptyTaste() })).ok, false);
+    assert.equal(importTasteBundle(JSON.stringify({ format: 'auto-director-taste', version: 1, globalTaste: emptyTaste(), cardTaste: emptyTaste(), globalProfile: 'bad' })).ok, false);
+});
+
+/* ------------------------------------------------------------------ */
+/* Dislikes / stylePref isolation                                      */
+/* ------------------------------------------------------------------ */
+
+test('dislikes stay director-only while safe positive stylePref can enter actor slot; negative stylePref is rejected', () => {
+    const hot = makeHot();
+    const settings = quietSettings();
+    const dislikes = ['别用失忆拖戏'];
+    const stylePrefs = ['不要用比喻', '对话偏口语短句'];
+    const prompt = buildActorPrompt({
+        cue: '她把杯子推远，命人把门带上', hot, settings, actorName: '林晚', futureQueue: [],
+        dislikes, stylePrefs,
+    });
+    assert.match(prompt, /对话偏口语短句/);
+    assert.doesNotMatch(prompt, /失忆拖戏/);
+    assert.doesNotMatch(prompt, /不要用比喻/);
+    assert.equal(isActorPromptClean(prompt, { hot, settings, dislikes }), true);
+    assert.deepEqual(positiveStyleRules({ stylePref: [{ rule: '不要用比喻' }, { rule: '对话偏口语短句' }] }, {}, 2), ['对话偏口语短句']);
+
+    const raw = [
+        { label: '挑破', text: '别用失忆拖戏，直接问清楚', tone: 'bold' },
+        { label: '看手', text: '她盯着他手上的旧伤', tone: 'probe' },
+    ];
+    const choices = sanitizeChoices(raw, { hot, settings, extraHidden: dislikes, ensureMinimum: true, rng: () => 0.3 });
+    assert.equal(choices.some((c) => c.text.includes('失忆拖戏')), false);
+});
+
+test('combined director prompt may read dislikes/profile, but a standalone actor prompt never sees playProfile or behaviorDigest', () => {
+    const hot = makeHot();
+    const settings = quietSettings();
+    const cardTaste = normalizeTaste({ dislikes: [{ rule: '别用失忆拖戏' }] });
+    const globalTaste = emptyTaste();
+    const combined = buildCombinedMessages({
+        hot, cold: baseCold(), settings, inputs: selectCombinedInputs({ hot, cold: baseCold(), settings }),
+        taste: { cardTaste, globalTaste, likes: [], dislikes: ['别用失忆拖戏'], stylePref: [] },
+    });
+    assert.match(combined.prompt, /别用失忆拖戏/);
+
+    const profileText = '画像专用串：主动设局博弈';
+    const behaviorText = '行为专用串：补写挑破谎言';
+    const actor = buildActorPrompt({ cue: '她把杯子推远', hot, settings, actorName: '林晚', futureQueue: [] });
+    assert.doesNotMatch(actor, /画像专用串/);
+    assert.doesNotMatch(actor, /行为专用串/);
+    const choices = sanitizeChoices([
+        { label: '主动', text: profileText, tone: 'bold' },
+        { label: '挑破', text: behaviorText, tone: 'probe' },
+    ], { hot, settings, extraHidden: [profileText, behaviorText], ensureMinimum: true, rng: () => 0.4 });
+    assert.equal(choices.some((c) => c.text.includes('画像专用串') || c.text.includes('行为专用串')), false);
+});
+
+/* ------------------------------------------------------------------ */
+/* Behavior digest / profile / customFit                               */
+/* ------------------------------------------------------------------ */
+
+test('behaviorDigest ignores pure continue, extracts choice deltas precisely, and rolls back/swipe safely', () => {
+    assert.equal(isSubstantivePlayerInput('继续'), false);
+    assert.equal(isSubstantivePlayerInput('继续。'), false);
+    assert.equal(isSubstantivePlayerInput(''), false);
+    assert.equal(isSubstantivePlayerInput('我吻她'), true);
+    assert.equal(extractUserDelta('推门进去', '推门进去 然后把灯关了'), '然后把灯关了');
+    assert.equal(extractUserDelta('推门进去', '推门进去'), '');
+    assert.equal(summarizeCustomInput('我主动设局').length <= 26, true);
+
+    const r1 = makeBehaviorRecord({ turn: 2, choiceTone: 'probe', userDelta: '补一句套话', outcome: '挑破谎言', sig: textSig('reply-2') });
+    const r2 = makeBehaviorRecord({ turn: 3, choiceTone: 'custom', userDelta: '主动设局', outcome: '抢占先机', sig: textSig('reply-3') });
+    let digest = appendBehaviorDigest([], r1).digest;
+    digest = appendBehaviorDigest(digest, r2).digest;
+    assert.equal(digest.length, 2);
+    const rolled = rollbackBehaviorDigest({ digest, turnsSinceProfile: 2, fromTurn: 3 });
+    assert.equal(rolled.digest.length, 1);
+    assert.equal(rolled.removed, 1);
+    assert.equal(rolled.turnsSinceProfile, 1);
+
+    const sigOld = textSig('old reply');
+    const sigNew = textSig('new reply');
+    const withSwipe = appendBehaviorDigest([], makeBehaviorRecord({ turn: 5, choiceTone: 'bold', userDelta: '主动', outcome: '推进', sig: sigOld })).digest;
+    const messages = [];
+    messages[5] = { is_user: false, mes: 'new reply' };
+    const reconciled = reconcileBehaviorDigest({ digest: withSwipe, turnsSinceProfile: 1, messages });
+    assert.equal(reconciled.digest.length, 0);
+    assert.equal(reconciled.turnsSinceProfile, 0);
+    assert.equal(sigOld === sigNew, false);
+    assert.equal(appendFeedback([], { kind: 'swipe', note: 'x' }).added, false);
+});
+
+test('playProfile requires two evidence turns, respects dismissedGuesses, and commitProfileReview preserves state on failure', () => {
+    const d1 = makeBehaviorRecord({ turn: 1, choiceTone: 'bold', userDelta: '主动设局', outcome: '抢占先机' });
+    const d2 = makeBehaviorRecord({ turn: 2, choiceTone: 'probe', userDelta: '当场挑破', outcome: '逼出真相' });
+    const digest = normalizeBehaviorDigest([d1, d2]);
+    const update = {
+        agency: { text: '偏爱主动抢占先机', evidenceTurns: [1], evidenceNote: '第1轮' },
+        conflictPref: { text: '喜欢信息差博弈与当场交锋', evidenceTurns: [1, 2], evidenceNote: '第1、2轮' },
+    };
+    const low = applyProfileUpdate({ profile: emptyPlayProfile(), update, digest, dismissedGuesses: [] });
+    assert.equal(low.profile.agency, '');
+    assert.ok(low.rejected.some((r) => r.field === 'agency' && r.reason === 'insufficient-evidence'));
+    const good = applyProfileUpdate({ profile: emptyPlayProfile(), update: { ...update, agency: { text: '偏爱主动抢占先机', evidenceTurns: [1, 2] } }, digest, dismissedGuesses: [] });
+    assert.equal(good.profile.agency, '偏爱主动抢占先机');
+    assert.equal(good.evidenceCount, 2);
+
+    const dismissed = dismissProfileGuess(good.profile, [], 'agency');
+    assert.equal(dismissed.profile.agency, '');
+    assert.equal(isDismissedGuess(dismissed.dismissedGuesses, 'agency', '偏爱主动抢占先机'), true);
+    const suppressed = applyProfileUpdate({
+        profile: dismissed.profile, digest, dismissedGuesses: dismissed.dismissedGuesses,
+        update: { agency: { text: '偏爱主动抢占先机', evidenceTurns: [1, 2] } },
+    });
+    assert.equal(suppressed.profile.agency, '');
+    assert.ok(suppressed.rejected.some((r) => r.reason === 'dismissed'));
+
+    const failed = commitProfileReview({
+        cardProfile: good.profile, behaviorDigest: digest, turnsSinceProfile: 2, dismissedGuesses: [], review: null, feedbackQueue: [],
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.behaviorDigest.length, 2);
+    assert.equal(failed.turnsSinceProfile, 2);
+    const candidate = makeInferredCandidateFeedback({ category: 'likes', rule: '偏爱信息差博弈', evidenceNote: '第1、2轮', evidenceTurns: [1, 2] });
+    assert.equal(candidate.origin, 'inferred');
+    const done = commitProfileReview({
+        cardProfile: emptyPlayProfile(), behaviorDigest: digest, turnsSinceProfile: 2, dismissedGuesses: [], feedbackQueue: [],
+        review: { profileUpdate: { conflictPref: { text: '喜欢信息差博弈与当场交锋', evidenceTurns: [1, 2], evidenceNote: '第1、2轮' } }, tasteCandidates: [{ category: 'likes', rule: '偏爱信息差博弈', evidenceTurns: [1, 2], evidenceNote: '第1、2轮' }] },
+    });
+    assert.equal(done.ok, true);
+    assert.equal(done.turnsSinceProfile, 0);
+    assert.equal(done.behaviorDigest.length, 0);
+    assert.equal(done.feedbackQueue.length, 1);
+    assert.equal(done.feedbackQueue[0].origin, 'inferred');
+});
+
+test('globalProfile customFit mapping stays abstract, respects current card intent, and locked customFit resists auto overwrite', () => {
+    const globalProfile = normalizePlayProfile({ agency: '偏爱主动抢占先机', conflictPref: '偏爱信息差博弈', romancePref: '吃克制反差' });
+    const fit = buildLocalCustomFit({
+        authorIntent: { premise: '旧钟楼的秘密', tone: '微悬疑甜虐' }, cardProfile: emptyPlayProfile(), globalProfile,
+    });
+    const total = ['coreTwist', 'pacingStyle', 'castAngle', 'surpriseSlot'].reduce((n, f) => n + Array.from(fit[f]).length, 0);
+    assert.ok(total <= 180);
+    assert.ok(fit.surpriseSlot.length > 0);
+    assert.match(fit.coreTwist, /旧钟楼/);
+    assert.doesNotMatch(JSON.stringify(fit), /顾沉|旧卡黑帮|上一张卡/);
+    assert.ok(Array.from(fit.pacingStyle).length > 0);
+
+    const locked = normalizeCustomFit({ ...fit, locked: true });
+    const blocked = mergeCustomFit(locked, { coreTwist: '改成黑帮火拼', pacingStyle: '全面加速' });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, 'locked');
+    assert.equal(blocked.customFit.coreTwist, locked.coreTwist);
+    const unlocked = mergeCustomFit({ ...locked, locked: false }, { coreTwist: '把信息差落到钟楼规则上' });
+    assert.equal(unlocked.ok, true);
+    assert.equal(unlocked.customFit.coreTwist, '把信息差落到钟楼规则上');
+
+    const promoted = promoteProfileToGlobal({ cardProfile: globalProfile, globalProfile: emptyPlayProfile() });
+    assert.equal(promoted.ok, true);
+    assert.equal(promoted.globalProfile.agency, '偏爱主动抢占先机');
+    assert.equal(normalizePlayProfile({}).agency, '');
+});
+
+test('customFit and profile prompts include evidence gates and taste/distill prompts stay strict JSON', () => {
+    const review = buildProfileReviewMessages({
+        behaviorDigest: [], cardProfile: emptyPlayProfile(), globalProfile: emptyPlayProfile(), dismissedGuesses: [],
+        authorIntent: { premise: '旧钟楼的秘密' }, customFit: emptyCustomFit(),
+    });
+    assert.match(review.systemPrompt, /evidenceTurns/);
+    assert.match(review.systemPrompt, /严格 JSON/);
+    assert.match(review.prompt, /旧钟楼的秘密/);
+    const distill = buildTasteDistillMessages({ cardTaste: emptyTaste(), globalTaste: emptyTaste(), feedbackQueue: [] });
+    assert.match(distill.systemPrompt, /严格 JSON/);
+    assert.match(distill.systemPrompt, /pinned:true/);
+    assert.match(distill.systemPrompt, /origin/);
+});
