@@ -44,7 +44,7 @@ auto-director/
   tests/core.test.js       # 65 个纯 JS 核心不变量
   tests/controller.test.js # 12 个控制器级 mock 集成测试
   scripts/build.js         # 零依赖 ESM 单文件打包
-  dist/index.js            # 最终产物（715,837 bytes，gzip 172,587 bytes）
+  dist/index.js            # 最终产物（716,857 bytes，gzip 172,754 bytes）
 ```
 
 ## 极简 4 标签页
@@ -150,7 +150,7 @@ node --test --experimental-test-isolation=none tests/core.test.js
 
 - **77 个测试全部通过**（65 个纯 JS 核心 + 12 个控制器级 mock）：API 设置显式保存/持久化、推理模型连通性重试、柏宝书完整数据替代原始聊天、覆盖缺口用公共 API 补齐、GitHub 更新检查/更新状态、拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
 - 独立 API：设置 `api.useSecondary` 固定为 true（不回退主 API），UI 表单默认可见；`callLLM` 在未填 Base URL/Model 时直接按配置错误静默降级。
-- `dist/index.js` **715,837 bytes**，gzip **172,587 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件与测试支撑使原始体积增加约 31.1KB。
+- `dist/index.js` **716,857 bytes**，gzip **172,754 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件与测试支撑使原始体积增加约 32.1KB。
 - CSS：非 `ad-` 类名 0，纯白颜色 0。
 - 用 Node ESM 宿主桩渲染了 4 标签页模板；本轮未操作 TauriTavern，真实宿主加载与点击需要用户在酒馆中确认。运行时无任何 npm 依赖。
 

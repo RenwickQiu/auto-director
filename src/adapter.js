@@ -48,7 +48,10 @@ export function getClientVersion() {
 
 export function getContext() {
     try {
-        return st.getContext?.() || null;
+        if (typeof st.getContext === 'function') return st.getContext() || null;
+        const fromWindow = globalThis.SillyTavern?.getContext;
+        if (typeof fromWindow === 'function') return fromWindow() || null;
+        return null;
     } catch {
         return null;
     }
@@ -107,9 +110,19 @@ export function getPlayerName() {
 /* Settings / chat metadata                                            */
 /* ------------------------------------------------------------------ */
 
+function getExtensionSettingsStore() {
+    try {
+        const fromContext = getContext()?.extensionSettings;
+        if (st.extension_settings && typeof st.extension_settings === 'object') return st.extension_settings;
+        return fromContext && typeof fromContext === 'object' ? fromContext : null;
+    } catch {
+        return null;
+    }
+}
+
 export function readGlobalSettings() {
     try {
-        return st.extension_settings?.autoDirector ?? null;
+        return getExtensionSettingsStore()?.autoDirector ?? null;
     } catch {
         return null;
     }
@@ -117,8 +130,9 @@ export function readGlobalSettings() {
 
 export function writeGlobalSettings(settings) {
     try {
-        if (!st.extension_settings) return false;
-        st.extension_settings.autoDirector = clone(settings);
+        const store = getExtensionSettingsStore();
+        if (!store) return false;
+        store.autoDirector = clone(settings);
         return true;
     } catch (e) {
         console.warn('[AutoDirector] writeGlobalSettings failed', e);
@@ -128,12 +142,21 @@ export function writeGlobalSettings(settings) {
 
 export async function persistSettings() {
     try {
+        const ctx = getContext();
         if (typeof st.saveSettings === 'function') {
             await st.saveSettings();
             return true;
         }
+        if (typeof ctx?.saveSettings === 'function') {
+            await ctx.saveSettings();
+            return true;
+        }
         if (typeof st.saveSettingsDebounced === 'function') {
-            st.saveSettingsDebounced();
+            await st.saveSettingsDebounced();
+            return true;
+        }
+        if (typeof ctx?.saveSettingsDebounced === 'function') {
+            await ctx.saveSettingsDebounced();
             return true;
         }
     } catch (e) {
@@ -711,7 +734,7 @@ export function readCharacterCards() {
     if (!picked.length && characters.length === 1) picked.push(normalizeOwnerCharacter(characters[0]));
     let personaDescription = '';
     try {
-        personaDescription = String(st.power_user?.persona_description ?? '').trim();
+        personaDescription = String(st.power_user?.persona_description ?? ctx?.powerUserSettings?.persona_description ?? '').trim();
     } catch { /* optional */ }
     return {
         characters: picked,

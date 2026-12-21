@@ -7738,7 +7738,10 @@ const __ad_modules = {
 
     function getContext() {
         try {
-            return st.getContext?.() || null;
+            if (typeof st.getContext === 'function') return st.getContext() || null;
+            const fromWindow = globalThis.SillyTavern?.getContext;
+            if (typeof fromWindow === 'function') return fromWindow() || null;
+            return null;
         } catch {
             return null;
         }
@@ -7797,9 +7800,19 @@ const __ad_modules = {
     /* Settings / chat metadata                                            */
     /* ------------------------------------------------------------------ */
 
+    function getExtensionSettingsStore() {
+        try {
+            const fromContext = getContext()?.extensionSettings;
+            if (st.extension_settings && typeof st.extension_settings === 'object') return st.extension_settings;
+            return fromContext && typeof fromContext === 'object' ? fromContext : null;
+        } catch {
+            return null;
+        }
+    }
+
     function readGlobalSettings() {
         try {
-            return st.extension_settings?.autoDirector ?? null;
+            return getExtensionSettingsStore()?.autoDirector ?? null;
         } catch {
             return null;
         }
@@ -7807,8 +7820,9 @@ const __ad_modules = {
 
     function writeGlobalSettings(settings) {
         try {
-            if (!st.extension_settings) return false;
-            st.extension_settings.autoDirector = clone(settings);
+            const store = getExtensionSettingsStore();
+            if (!store) return false;
+            store.autoDirector = clone(settings);
             return true;
         } catch (e) {
             console.warn('[AutoDirector] writeGlobalSettings failed', e);
@@ -7818,12 +7832,21 @@ const __ad_modules = {
 
     async function persistSettings() {
         try {
+            const ctx = getContext();
             if (typeof st.saveSettings === 'function') {
                 await st.saveSettings();
                 return true;
             }
+            if (typeof ctx?.saveSettings === 'function') {
+                await ctx.saveSettings();
+                return true;
+            }
             if (typeof st.saveSettingsDebounced === 'function') {
-                st.saveSettingsDebounced();
+                await st.saveSettingsDebounced();
+                return true;
+            }
+            if (typeof ctx?.saveSettingsDebounced === 'function') {
+                await ctx.saveSettingsDebounced();
                 return true;
             }
         } catch (e) {
@@ -8401,7 +8424,7 @@ const __ad_modules = {
         if (!picked.length && characters.length === 1) picked.push(normalizeOwnerCharacter(characters[0]));
         let personaDescription = '';
         try {
-            personaDescription = String(st.power_user?.persona_description ?? '').trim();
+            personaDescription = String(st.power_user?.persona_description ?? ctx?.powerUserSettings?.persona_description ?? '').trim();
         } catch { /* optional */ }
         return {
             characters: picked,
