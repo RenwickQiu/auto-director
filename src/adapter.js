@@ -332,11 +332,17 @@ export function writeSnapshotToMessage(message, snapshot) {
         if (bytes > SNAPSHOT_BUDGET_BYTES) console.warn(`[AutoDirector] hot snapshot still ${bytes} bytes after fit (limit ${SNAPSHOT_BUDGET_BYTES})`);
     }
     if (!message.extra || typeof message.extra !== 'object') message.extra = {};
-    message.extra[SNAPSHOT_KEY] = copy;
     const swipeId = Number.isInteger(message.swipe_id) ? message.swipe_id : 0;
-    if (Array.isArray(message.swipe_info) && message.swipe_info[swipeId]) {
+    const hasSwipeStore = Array.isArray(message.swipe_info);
+    if (hasSwipeStore) {
+        if (!message.swipe_info[swipeId]) message.swipe_info[swipeId] = {};
         if (!message.swipe_info[swipeId].extra || typeof message.swipe_info[swipeId].extra !== 'object') message.swipe_info[swipeId].extra = {};
         message.swipe_info[swipeId].extra[SNAPSHOT_KEY] = clone(copy);
+        // The full snapshot lives in the current swipe slot. Keep only a tiny
+        // shared placeholder for legacy readers; never duplicate the payload.
+        message.extra[SNAPSHOT_KEY] = { v: 8 };
+    } else {
+        message.extra[SNAPSHOT_KEY] = copy;
     }
     // Cap per-message swipe snapshots: keep current + the most recent 4 swipes.
     if (Array.isArray(message.swipe_info) && message.swipe_info.length > 5) {

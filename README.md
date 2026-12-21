@@ -5,6 +5,8 @@
 ## v8 核心变化
 
 - **真正的 DAG 路线图（含可视化树）**：路线图不是默认生成的，也不是从旧版内部时间线推导的。全新聊天在**尚未精读**时路线图为空；只有先喂入角色卡全字段、完整叙事世界书以及当前聊天已有的游玩记录（若存在），由导演提取 `roadmap` 后才会出现。主线 + 每个核心角色各占一条线；节点通过 `order` + `lineIds[]` + `fromNodeIds[]` 表达分支与多线交汇（交汇站可多亲，不会断线）；每个核心角色路线至少有一个节点，兜底节点标为 `origin: "placeholder"` 且在 UI 显示“待展开”。`status` 区分 `past / current / forecast`，未来节点滚动延伸；已发生与锁定站点不可篡改。路线图页顶部用 SVG 分层树状图绘制节点与 fromNodeIds 连线，点击节点展开详情；下面保留可编辑节点列表与回滚。支持单站/整段**轻量 LLM 重骰**（携带 `branchSeed`、`rejectedDrafts` 与保护约束）、回滚；被否节点进入 `rejectedDrafts`。精读 spine 现在强制至少 6000 输出 token、精简 storyBible/cast 输出；`castFocus=solo` 时只让模型输出原卡核心角色，避免把整张关系网写进 cast 导致 JSON 被截断；`finish_reason=length` 会明确报错而不是静默回退。
+- **跨线关系与联动重骰**：`roadmap.crossLinks[]` 采用 `{id, fromId, toId, kind, label}`（最多 16 条），两端必须存在、无自环、按拓扑顺序只指向后方；`normalizeRoadmap` 校验、`lastRoadmapUndo` 与 `applyRoadmapForecastPlan` 会保留/过滤有效边。单站重骰使用 `fromNodeIds + crossLinks` 正向 BFS，只把真正受影响的未锁 forecast 标为 `stale` 并写入 `rippleReason`；`联动重骰下游` 仅重算这些节点。SVG 树叠加跨线 Bézier 曲线、箭头和悬停说明，点击节点高亮整条上下游因果链；线路筛选高亮该线与交汇节点；节点详情提供上游/下游跳转胶囊。
+- **人物特色随机事件**：复用现有 `eventDeck`，事件牌新增可选 `ownerChars`、`traitAxis`（`coreDrive|flaw|contrast|tabooEdge|rel|memo|crossLine`）、`intensity`（`low|mid|high`）、`linkTarget`；`queue`/cue 带 `eventId`。选牌与 `tastePolicy` 联动：纯爱/1v1/solo/禁第三者会拦截 `cross` 与无关角色；主动截胡 + 禁止苦主视角会锁掉被动受害者方向；排除项过滤；近 3 次同角色同 `traitAxis` 的 `recentEvents` 冷却。牌堆无可用牌时直接从真实 `cast` 字段生成结构化兜底种子，不新增 LLM 请求。事件 cue 使用 `sanitizeActorCue` 清洗，`finalizeMessage` 真正演完后才把冷牌堆对应牌标 `used = true` 并写入 `recentEvents`；`mid/high`、`linkTarget` 为 `main/cross` 或手动触发时自动挂入 `origin: "random_event"` 节点并写入 `crossLinks`。路线图顶栏有手动“随机事件”按钮（绕过冷却，按选中角色线优先）。
 - **四栏偏好学习**：`tropes`（题材与关系）/ `kinks`（情趣与玩法）/ `style`（叙事风格）/ `exclusions`（排除项）。每条包含 `perspective`（`protagonist_active / protagonist_passive / mutual / neutral`）、`polarity`（`prefer / avoid`）、`status`（`inferred / confirmed`）、`evidenceCount`、`evidence`、`pinned`、`isNew`。**主动截胡/给别人戴绿帽（主角主动方）与主角被绿/苦主（主角承受方）是不同身份的独立词条，代码层不会合并或互相覆盖。**
 - **自主低频学习**：每轮实质输入只写一条极短行为观察（纯“继续”/空输入不写，普通 Swipe 不记负面，删楼/重摇同步回滚）；`turnsSinceLearn >= 8` 或 `feedbackQueue >= 4` 时，优先并入当次合体编剧调用，否则阅读间隙做一次轻量复盘。自动推测必须得到 **≥2 个同向实质证据轮次**；`dismissedGuesses` 拦截已删推测；`confirmed` 与 `pinned` 不会被自动改写或淘汰。
 - **口味 × 原卡本土化**：`arc.customFit` 改为 `tropeBlend / pacingStyle / castAngle / surpriseSlot / locked`；按“原卡主题/作者意图 > 排除项 > 已确认偏好 > 自动推测偏好”翻译，不跨卡照搬专名，不因偏好强改题材底色，保留 20%~30% 意外留白。
@@ -19,8 +21,8 @@
 
 ## 数据与上限
 
-- **热快照**：写在消息隐藏扩展字段 `message.extra.autoDirector`，并镜像到 `swipe_info[swipe_id].extra.autoDirector`，随删楼/编辑/重摇天然回滚。目标 ≤ **4KB**（`SNAPSHOT_BUDGET_BYTES = 4096`），超出时按优先级压缩。
-- **cold 聊天元数据**：`storyBible`、`pastArchive`、`rejectedDrafts`（近 5）、`lastRoadmapUndo`、`eventDeck`、`coldMemo`、`coldAspects`、`directorChat`（近 20）、`behaviorDigest`（近 12）、`turnsSinceLearn`、`dismissedGuesses`、`feedbackQueue`（≤12）、`cardTaste`、`cardProfile`。**单卡时 `cardTaste/cardProfile` 唯一主存是角色卡扩展字段（600ms 防抖写入）；群聊或无卡归属才回退聊天元数据。** 超出 6 个的 `past` 节点先进入 `pastArchive`，再裁剪热快照。
+- **热快照**：写在消息隐藏扩展字段 `message.extra.autoDirector`；当存在 `swipe_info` 时完整快照只写当前 swipe 槽，共享 `message.extra` 仅保留最小 `{v:8}` 占位，避免双倍膨胀。目标 ≤ **8KB**（`SNAPSHOT_BUDGET_BYTES = 8192`）；节点 `spoiler/triggerHint` 等非状态长文本移入冷存储 `roadmapTexts`（按 `nodeId` 映射，重骰/新节点分配新 ID），热节点只留紧凑拓扑与状态。`fitSnapshot` 压测会优先压缩文本而保留 6 角色泳道、13 节点、6 cast、queue、recentEvents 与 crossLinks。
+- **cold 聊天元数据**：`storyBible`、`roadmapTexts`（节点长文本冷备份）、`pastArchive`、`rejectedDrafts`（近 5）、`lastRoadmapUndo`、`eventDeck`、`coldMemo`、`coldAspects`、`directorChat`（近 20）、`behaviorDigest`（近 12）、`turnsSinceLearn`、`dismissedGuesses`、`feedbackQueue`（≤12）、`cardTaste`、`cardProfile`、`runLog`。**单卡时 `cardTaste/cardProfile` 唯一主存是角色卡扩展字段（600ms 防抖写入）；群聊或无卡归属才回退聊天元数据。** 超出 6 个的 `past` 节点先进入 `pastArchive`，再裁剪热快照。
 - **偏好上限**：`tropes ≤8`、`kinks ≤10`、`style ≤6`、`exclusions ≤10`；`tag ≤16 字`、`note ≤40 字`。`pinned` 优先保留。
 - **路线图上限**：主线 + 每个核心角色各一条 line，线路 ≤9；past 热保留最近 6 站，更早进 `pastArchive`；forecast 2~8 站（新增分支按角色优先保留）；past/current/locked 受保护。未精读时 lines/nodes 为空。
 - **旧口味本兼容字段**：`likes / dislikes / stylePref` 仍保留在数据与导出中；新 UI 只展示 v8 四栏，自动学习写入四栏，旧的 `dislikes/stylePref` 继续用于演员隔离与旧数据兼容。
@@ -44,15 +46,15 @@ auto-director/
     adapter.js       # 唯一宿主适配层：事件、独立 API（非酒馆主 API）、读卡/世界书、微标签、TauriTavern 兼容装饰
     ui.js            # 浮标 + 5 标签抽屉（路线图/导演对话/偏好学习/设置/运行日志）+ SVG 路线树
     index.js         # 入口、控制器、路线 DAG、路线重骰、tastePolicy 联动、低频学习、自动连播
-  tests/core.test.js       # 65 个纯 JS 核心不变量
-  tests/controller.test.js # 14 个控制器级 mock 集成测试
+  tests/core.test.js       # 69 个纯 JS 核心不变量
+  tests/controller.test.js # 15 个控制器级 mock 集成测试
   scripts/build.js         # 零依赖 ESM 单文件打包
-  dist/index.js            # 最终产物（738,934 bytes，gzip 178,314 bytes）
+  dist/index.js            # 最终产物（783,296 bytes，gzip 188,913 bytes）
 ```
 
 ## 极简 5 标签页
 
-1. **路线图**：线路筛选胶囊、隐藏未来剧透、重骰后续与回滚；顶部 **SVG 分层树状图**，按 `order` 分层、用曲线连接 `fromNodeIds`，节点显示线路色点/状态/交汇/锁定；点击节点展开详情。下面是基于 `order + lineIds[] + fromNodeIds[]` 的节点详情列表（每个角色一条可筛选线路，多线交汇站显示“交汇自”）；未精读时不自动烧 API，只显示“开始精读并生成路线图”按钮与进度；点击非已发生站点展开 `编辑 / 重骰节点 / 锁定 / 讨论调整`；底部折叠栏可查看/编辑/锁定原卡主题与当前适配，并重新精读世界书。
+1. **路线图**：线路筛选胶囊、隐藏未来剧透、**随机事件**、重骰后续与回滚；顶部 **SVG 分层树状图**，按 `order` 分层、用曲线连接 `fromNodeIds` 与 `crossLinks`，节点显示线路色点/状态/交汇/锁定，点击节点高亮跨线上下游因果链；线路筛选高亮该线及交汇节点。下面是节点详情列表（上游/下游跳转胶囊、编辑/重骰节点/锁定/讨论调整/联动重骰下游）；未精读时不自动烧 API，只显示“开始精读并生成路线图”按钮与进度；底部折叠栏可查看/编辑/锁定原卡主题与当前适配，并重新精读世界书。
 2. **导演对话**：独立私聊窗口；3 个快捷指令（快进过渡/增强拉扯与张力/安排角色交汇）；回复附变更确认卡，`应用更改 / 取消`，应用后可单步撤回。
 3. **偏好学习**：自动学习开关；当前角色卡/全局通用切换；四栏标签墙；`[推测]` 可确认/移至全局/删除并屏蔽；已有词条可直接编辑 `tag / note`；手动输入回车新增；可锁定；底部折叠区 `立即分析更新 / 导出备份 / 导入备份`。
 4. **设置**：启用、**插件 API（OpenAI 兼容）**（始终展开：Base URL·API Key·Model·最大字数·关思考·超时·流式·测试连通性；未填写时后台编排静默停用，不回退酒馆主 API）、自动学习、自动延伸路线图、判定骰子（静默/关键提示/关闭）；折叠的高级设置包含剧情基调、感情推进节奏、角色焦点、自动连播、输入框短动作提示条、世界书精读上限、重算楼数、清空本卡学习数据、恢复默认。
@@ -130,7 +132,7 @@ TauriTavern 2.5.0 的用户扩展目录：
 1. 独立 API 由浏览器直接请求，必须允许 CORS；超时/网络失败会静默降级（不弹窗、不阻塞聊天）。请求由 `AbortController` 中止。
 2. 自动连播依赖 `Generate('normal', { automatic_trigger: true })`，升级酒馆后先小号测试。
 3. 自动偏好学习受证据门槛限制，新偏好可能滞后 2~8 个实质轮次，不会单轮贴标签。
-4. 热快照目标 4KB；超长世界书/路线图/角色记忆会被压缩，冷存储不受此限。
+4. 热快照目标 8KB；超长世界书/路线图/角色记忆会被压缩，路线节点长文本和完整事件牌/路线历史在冷存储；6 角色 13 节点压测保留 7 线路、6 cast、13 节点、queue3、recentEvents6 与 6 条 crossLinks（10,433 B → 8,117 B）。
 5. 路线图只由精读提取产生（角色卡 + 世界书 + 已有聊天记录 → spine 输出 route DAG）；未精读前为空。`arc.l1/l2` 作为旧版兼容字段保留读取/阶段文案，但不再作为路线图的未来来源；路线未来由 `roadmap`/`roadmapForecast` 驱动。`autoExtendRoadmap` 打开时，合体编剧/重算仅在 `forecast < 2`、`flatStreak >= 2`、判定 `fail`/`crit`、LLM 返回 `driftDetected: true` 或偏好复盘到期时回写未锁定 forecast；普通 `success` 不触发路线重写。单站/整段重骰改走轻量 LLM 规划，不再只本地换标题。
 6. 持久化：单卡 `cardTaste/cardProfile` 写角色卡扩展字段（防抖），群聊回退 `chat_metadata`；旧聊天打开只展示按钮，不自动调用多批 API。仓库已推送到 GitHub 并设为公开；TauriTavern 已通过 GitHub 安装 2.1.0，实测扩展加载、拦截器注册、四标签 UI、柏宝书公共 API 可用、自动更新检查（当前 f6a4372 最新）。未配置独立 API，未发送真实 LLM 对话测试。
 
@@ -151,9 +153,9 @@ node --test --experimental-test-isolation=none tests/core.test.js
 
 当前验证：
 
-- **79 个测试全部通过**（65 个纯 JS 核心 + 14 个控制器级 mock）：长输入/输出日志不被 8000 字截断、自定义头/尾提示词应用到导演/演员、运行日志捕获输入输出、API 设置显式保存/持久化、推理模型连通性重试、柏宝书完整数据替代原始聊天、覆盖缺口用公共 API 补齐、GitHub 更新检查/更新状态、拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
+- **84 个测试全部通过**（69 个纯 JS 核心 + 15 个控制器级 mock）：6 角色 13 节点 + crossLinks/recentEvents 的 8KB fitSnapshot 压测、事件 used 生命周期与 recentEvents 冷却回滚、纯爱/截胡/禁苦主视角事件过滤、兜底种子绑定真实 cast、sanitizeActorCue 零泄露、crossLinks DAG 防环与 forecast 过滤、BFS 精确 stale、mid/high 随机事件入图、控制器建档→随机事件入图→单站重骰→联动重骰下游、长输入/输出日志不被 8000 字截断、自定义头/尾提示词、API 设置持久化、推理模型连通性重试、柏宝书联动、GitHub 更新、拦截器顺序、swipe 淘汰、卡级防抖、DAG 多亲、重骰、tastePolicy、泄露守卫、卡级唯一主存。
 - 独立 API：设置 `api.useSecondary` 固定为 true（不回退主 API），UI 表单默认可见；`callLLM` 在未填 Base URL/Model 时直接按配置错误静默降级。
-- `dist/index.js` **738,934 bytes**，gzip **178,314 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件、自定义提示词、运行日志、SVG 路线树与测试支撑使原始体积增加约 53.7KB。
+- `dist/index.js` **783,296 bytes**，gzip **188,913 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件、自定义提示词、运行日志、SVG 路线树、随机事件闭环、跨线联动与测试支撑使原始体积增加约 97.0KB。
 - CSS：非 `ad-` 类名 0，纯白颜色 0。
 - 用 Node ESM 宿主桩与 TauriTavern 实机验证了 5 标签页模板、路线树、自定义提示词、运行日志、API 保存、角色卡读取与 GitHub 更新；当前聊天实机数据用于确认角色卡与路线图显示。运行时无任何 npm 依赖。
 

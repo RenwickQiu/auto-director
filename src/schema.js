@@ -8,9 +8,9 @@ import {
 } from './taste.js';
 
 export const SNAPSHOT_VERSION = 8;
-export const SNAPSHOT_BUDGET_BYTES = 4096;
+export const SNAPSHOT_BUDGET_BYTES = 8192;
 
-export const ROADMAP_LIMITS = Object.freeze({ lines: 9, forecast: 8, pastHot: 6, title: 30, spoiler: 80, horizon: 3 });
+export const ROADMAP_LIMITS = Object.freeze({ lines: 9, forecast: 8, pastHot: 6, title: 30, spoiler: 80, horizon: 3, crossLinks: 16 });
 export const ROADMAP_LINE_TYPES = Object.freeze(['main', 'char', 'side']);
 export const ROADMAP_STATUSES = Object.freeze(['past', 'current', 'forecast']);
 export const ROADMAP_PALETTE = Object.freeze(['#7aa8e8', '#7ec49c', '#d995e8', '#e78f8f', '#8fd6d0']);
@@ -27,6 +27,8 @@ export const STAGE_LABELS = Object.freeze({
 
 export const THREAD_STAGES = ['plant', 'press', 'reveal'];
 export const EVENT_CATS = ['main', 'bond', 'world', 'daily', 'solo'];
+export const EVENT_TRAIT_AXES = ['coreDrive', 'flaw', 'contrast', 'tabooEdge', 'rel', 'memo', 'crossLine'];
+export const EVENT_INTENSITIES = ['low', 'mid', 'high'];
 export const DICE_DOMAINS = ['social', 'bond', 'escalate', 'external'];
 export const DICE_OUTCOMES = ['crit', 'success', 'partial', 'fail'];
 export const CAST_FOCUS_MODES = ['auto', 'solo', 'ensemble'];
@@ -48,6 +50,8 @@ export const LIMITS = Object.freeze({
     scenes: 5,
     intimates: 4,
     eventDeck: 120,
+    recentEvents: 6,
+    roadmapTexts: 600,
     directorChat: 20,
     archivedThreads: 20,
     coldArchive: 400,
@@ -358,6 +362,21 @@ function normalizeRecentIntimates(raw) {
     return out.slice(-LIMITS.intimates);
 }
 
+function normalizeRecentEvents(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+        if (!isPlainObject(item)) continue;
+        const id = cleanString(item.id, 24, '');
+        const char = cleanString(item.char, 24, '');
+        const axis = cleanString(item.axis, 24, '');
+        const turn = clampInt(item.turn, 0, 999999, 0);
+        if (!id && !char) continue;
+        out.push({ id, char, axis, turn });
+    }
+    return out.slice(-LIMITS.recentEvents);
+}
+
 export function normalizeCastEntry(name, raw) {
     const r = isPlainObject(raw) ? raw : {};
     return {
@@ -431,6 +450,7 @@ export function normalizeCue(raw) {
         type: allowed.includes(raw.type) ? raw.type : 'tease',
         cue,
         stop: raw.stop === true,
+        eventId: cleanString(raw.eventId, 24, ''),
     };
 }
 
@@ -443,6 +463,12 @@ export function normalizeEventCard(raw) {
     acts = [...new Set(acts.map((x) => clampInt(x, 1, 4, 1)))].sort((a, b) => a - b);
     if (!acts.length) acts = [1];
     const id = cleanString(raw.id, 24, '') || `ev_${cat}_${hashString(hook)}`;
+    const owners = cleanStringArray(
+        (Array.isArray(raw.ownerChars) ? raw.ownerChars : [raw.ownerChars])
+            .flatMap((x) => String(x ?? '').split(/[,，、]/)),
+        { maxItems: 4, maxLen: 24 },
+    );
+    const traitAxis = EVENT_TRAIT_AXES.includes(raw.traitAxis) ? raw.traitAxis : '';
     return {
         id,
         cat,
@@ -450,6 +476,10 @@ export function normalizeEventCard(raw) {
         tags: cleanStringArray(raw.tags, { maxItems: 5, maxLen: 16 }),
         hook,
         used: raw.used === true,
+        ownerChars: owners,
+        traitAxis,
+        intensity: EVENT_INTENSITIES.includes(raw.intensity) ? raw.intensity : 'mid',
+        linkTarget: cleanString(raw.linkTarget, 24, ''),
     };
 }
 
@@ -499,7 +529,41 @@ function normalizeRoadmapNode(raw, index, lineIds) {
         stale: raw.stale === true,
         branchSeed: cleanString(raw.branchSeed, 40, ''),
         triggerHint: cleanString(raw.triggerHint, 80, ''),
+        rippleReason: raw.stale === true ? cleanString(raw.rippleReason, 80, '') : '',
     };
+}
+
+function normalizeCrossLinks(rawLinks, nodesById) {
+    if (!Array.isArray(rawLinks) || !nodesById.size) return [];
+    const out = [];
+    const seenIds = new Set();
+    const seenPairs = new Set();
+    for (const raw of rawLinks) {
+        if (!isPlainObject(raw)) continue;
+        const fromId = cleanString(raw.fromId, 16, '');
+        const toId = cleanString(raw.toId, 16, '');
+        const from = nodesById.get(fromId);
+        const to = nodesById.get(toId);
+        if (!from || !to || fromId === toId) continue;
+        // Keep the layer order as the DAG topological order. Cross-links can
+        // only point forward, so they cannot introduce a cycle.
+        if (from.order >= to.order) continue;
+        const pair = `${fromId}|${toId}`;
+        if (seenPairs.has(pair)) continue;
+        let id = cleanString(raw.id, 32, '') || `x_${fromId}_${toId}`;
+        while (seenIds.has(id)) id = `${id}_${out.length + 1}`;
+        seenIds.add(id);
+        seenPairs.add(pair);
+        out.push({
+            id,
+            fromId,
+            toId,
+            kind: cleanString(raw.kind, 24, 'cross') || 'cross',
+            label: cleanString(raw.label, 24, ''),
+        });
+        if (out.length >= ROADMAP_LIMITS.crossLinks) break;
+    }
+    return out;
 }
 
 function generatedRoadmapLines(cast) {
@@ -613,9 +677,11 @@ export function normalizeRoadmap(raw, { cast = {}, arc = null } = {}) {
         ...n,
         fromNodeIds: [...new Set((n.fromNodeIds || []).filter((id) => id !== n.id && byId.has(id) && byId.get(id).order < n.order))],
     }));
+    const crossLinks = normalizeCrossLinks(r.crossLinks, byId);
     return {
         lines,
         nodes,
+        crossLinks,
         autoExtendedAt: Number.isFinite(Number(r.autoExtendedAt)) ? Number(r.autoExtendedAt) : 0,
         horizonCount: clampInt(r.horizonCount, 2, 4, ROADMAP_LIMITS.horizon),
     };
@@ -667,7 +733,7 @@ export function ensureCharacterRoutes(roadmapRaw, castNames = []) {
 
 /** Replace unlocked forecast nodes from a director/reroll plan. Past/current/
  * locked nodes and all historical facts stay intact. */
-export function applyRoadmapForecastPlan({ roadmap, nodes, source = 'director' } = {}) {
+export function applyRoadmapForecastPlan({ roadmap, nodes, crossLinks = undefined, source = 'director' } = {}) {
     const rm = normalizeRoadmap(roadmap);
     if (!Array.isArray(nodes) || !nodes.length) return { ok: false, reason: 'empty', roadmap: rm };
     const protectedNodes = rm.nodes.filter((n) => n.status !== 'forecast' || n.locked);
@@ -676,13 +742,33 @@ export function applyRoadmapForecastPlan({ roadmap, nodes, source = 'director' }
     const fallbackSource = [...protectedNodes].reverse().find((n) => n.status === 'current')?.id
         || [...protectedNodes].reverse().find((n) => n.status === 'past')?.id
         || protectedNodes[0]?.id || '';
+    const usedIncomingIds = new Set(rm.nodes.map((n) => n.id));
+    const idMap = new Map();
+    for (const rawN of nodes) {
+        if (!isPlainObject(rawN)) continue;
+        const rawId = cleanString(rawN.id, 16, '');
+        if (!rawId) continue;
+        if (usedIncomingIds.has(rawId)) {
+            const fresh = freshRoadmapNodeId({ nodes: [...rm.nodes, ...[...idMap.values()].map((id) => ({ id }))] }, Date.now() + idMap.size);
+            idMap.set(rawId, fresh);
+            usedIncomingIds.add(fresh);
+        } else {
+            usedIncomingIds.add(rawId);
+        }
+    }
+    const incomingFinalIds = new Set(nodes.filter(isPlainObject).map((n) => {
+        const rawId = cleanString(n.id, 16, '');
+        return idMap.get(rawId) || rawId;
+    }).filter(Boolean));
     const incoming = nodes.map((rawN) => {
         if (!isPlainObject(rawN)) return null;
+        const rawId = cleanString(rawN.id, 16, '');
         const srcIds = (Array.isArray(rawN.fromNodeIds) ? rawN.fromNodeIds : (Array.isArray(rawN.from) ? rawN.from : []))
-            .map((x) => cleanString(x, 16, '')).filter(Boolean);
-        const kept = srcIds.filter((id) => protectedIds.has(id) || nodes.some((n) => n?.id === id));
+            .map((x) => idMap.get(cleanString(x, 16, '')) || cleanString(x, 16, '')).filter(Boolean);
+        const kept = srcIds.filter((id) => protectedIds.has(id) || incomingFinalIds.has(id));
         return {
             ...rawN,
+            id: idMap.get(rawId) || rawId || rawN.id,
             status: 'forecast',
             origin: source,
             fromNodeIds: kept.length ? kept : (fallbackSource ? [fallbackSource] : []),
@@ -691,13 +777,21 @@ export function applyRoadmapForecastPlan({ roadmap, nodes, source = 'director' }
     }).filter(Boolean);
     if (!incoming.length) return { ok: false, reason: 'empty', roadmap: rm };
     let combined = [...protectedNodes, ...incoming];
-    let next = normalizeRoadmap({ ...rm, nodes: combined });
+    const incomingLinks = Array.isArray(crossLinks) ? crossLinks.map((l) => ({
+        ...l,
+        fromId: idMap.get(cleanString(l?.fromId, 16, '')) || l?.fromId,
+        toId: idMap.get(cleanString(l?.toId, 16, '')) || l?.toId,
+    })) : null;
+    const baseLinks = incomingLinks
+        ? [...(rm.crossLinks || []).filter((l) => protectedIds.has(l.fromId) && protectedIds.has(l.toId)), ...incomingLinks]
+        : (rm.crossLinks || []);
+    let next = normalizeRoadmap({ ...rm, nodes: combined, crossLinks: baseLinks });
     // Fill the minimum horizon from old forecasts only if the plan came back too short.
     let forecastCount = next.nodes.filter((n) => n.status === 'forecast').length;
     if (forecastCount < 2 && oldForecast.length) {
         const existingTitles = new Set(next.nodes.map((n) => n.title));
         const fill = oldForecast.filter((n) => !existingTitles.has(n.title));
-        if (fill.length) next = normalizeRoadmap({ ...rm, nodes: [...next.nodes, ...fill] });
+        if (fill.length) next = normalizeRoadmap({ ...rm, nodes: [...next.nodes, ...fill], crossLinks: next.crossLinks });
     }
     return { ok: true, roadmap: next, replaced: oldForecast.length, added: incoming.length };
 }
@@ -752,8 +846,51 @@ function seedParts(seed, fallbackTitle) {
     };
 }
 
+function freshRoadmapNodeId(rm, now = Date.now()) {
+    const used = new Set((rm.nodes || []).map((n) => n.id));
+    const base = Number(now) || Date.now();
+    for (let i = 0; i < 10000; i++) {
+        const id = (`r${base.toString(36)}${i ? i.toString(36) : ''}`).slice(-16);
+        if (!used.has(id)) return id;
+    }
+    return `r${Math.random().toString(36).slice(2, 10)}`.slice(0, 16);
+}
+
+function roadmapAdjacency(rm) {
+    const forward = new Map();
+    const reverse = new Map();
+    for (const n of rm.nodes || []) {
+        forward.set(n.id, new Set());
+        reverse.set(n.id, new Set());
+    }
+    const addEdge = (fromId, toId) => {
+        if (!fromId || !toId || fromId === toId) return;
+        if (!forward.has(fromId) || !forward.has(toId)) return;
+        forward.get(fromId).add(toId);
+        reverse.get(toId).add(fromId);
+    };
+    for (const n of rm.nodes || []) for (const fromId of n.fromNodeIds || []) addEdge(fromId, n.id);
+    for (const link of rm.crossLinks || []) addEdge(link.fromId, link.toId);
+    return { forward, reverse };
+}
+
+function remapRoadmapNodeIds(rm, idMap) {
+    if (!idMap.size) return normalizeRoadmap(rm);
+    const nodes = (rm.nodes || []).map((n) => ({
+        ...n,
+        id: idMap.get(n.id) || n.id,
+        fromNodeIds: (n.fromNodeIds || []).map((id) => idMap.get(id) || id),
+    }));
+    const crossLinks = (rm.crossLinks || []).map((l) => ({
+        ...l,
+        fromId: idMap.get(l.fromId) || l.fromId,
+        toId: idMap.get(l.toId) || l.toId,
+    }));
+    return normalizeRoadmap({ ...rm, nodes, crossLinks });
+}
+
 /** Reroll one forecast station. Past/current/locked nodes are immutable. */
-export function rerollRoadmapNode({ roadmap, nodeId, seed, now = Date.now() } = {}) {
+export function rerollRoadmapNode({ roadmap, nodeId, seed, crossLinks = undefined, now = Date.now() } = {}) {
     const rm = normalizeRoadmap(roadmap);
     const idx = rm.nodes.findIndex((n) => n.id === nodeId);
     const target = idx >= 0 ? rm.nodes[idx] : null;
@@ -763,32 +900,65 @@ export function rerollRoadmapNode({ roadmap, nodeId, seed, now = Date.now() } = 
     const part = seedParts(seed, '新的变数');
     if (part.key && part.key === target.branchSeed) return { ok: false, reason: 'same-seed', roadmap: rm };
     const rejected = { id: target.id, title: target.title, spoiler: target.spoiler, at: Number(now) || Date.now() };
+    const oldId = target.id;
+    const newId = freshRoadmapNodeId(rm, now);
+    const { forward } = roadmapAdjacency(rm);
+    const downstream = new Set();
+    const stack = [oldId];
+    while (stack.length) {
+        const id = stack.pop();
+        for (const child of forward.get(id) || []) {
+            if (downstream.has(child) || child === oldId) continue;
+            downstream.add(child);
+            stack.push(child);
+        }
+    }
     const nodes = rm.nodes.map((n) => {
-        if (n.id === target.id) {
-            return {
-                ...n, title: part.title, spoiler: part.hint, branchSeed: part.key || part.title, origin: 'reroll', stale: false,
+        let next = n;
+        if (n.id === oldId) {
+            next = {
+                ...next,
+                id: newId,
+                title: part.title,
+                spoiler: part.hint,
+                branchSeed: part.key || part.title,
+                origin: 'reroll',
+                stale: false,
+                rippleReason: '',
                 lineIds: part.lineIds?.length ? part.lineIds : n.lineIds,
                 fromNodeIds: part.fromNodeIds ? part.fromNodeIds : n.fromNodeIds,
             };
+        } else if (downstream.has(n.id) && n.status === 'forecast' && !n.locked) {
+            next = { ...next, stale: true, rippleReason: '上游节点已重骰' };
         }
-        if (n.order > target.order && n.status === 'forecast' && !n.locked) return { ...n, stale: true };
-        return n;
+        if ((next.fromNodeIds || []).includes(oldId)) {
+            next = { ...next, fromNodeIds: next.fromNodeIds.map((id) => id === oldId ? newId : id) };
+        }
+        return next;
     });
-    return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes }), rejected, nodeId: target.id };
+    const linksInput = Array.isArray(crossLinks) ? crossLinks : (rm.crossLinks || []);
+    const nextCrossLinks = linksInput.map((l) => ({
+        ...l,
+        fromId: l.fromId === oldId ? newId : l.fromId,
+        toId: l.toId === oldId ? newId : l.toId,
+    }));
+    return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes, crossLinks: nextCrossLinks }), rejected, nodeId: newId, previousNodeId: oldId };
 }
 
 /** Reroll the unlocked forecast segment. Past/current/locked are preserved. */
-export function rerollRoadmapFuture({ roadmap, seeds = [], now = Date.now() } = {}) {
+export function rerollRoadmapFuture({ roadmap, seeds = [], crossLinks = undefined, now = Date.now(), onlyStale = false } = {}) {
     const rm = normalizeRoadmap(roadmap);
-    const targets = rm.nodes.filter((n) => n.status === 'forecast' && !n.locked);
-    if (!targets.length) return { ok: false, reason: 'no-forecast', roadmap: rm, rejected: [] };
+    const targets = rm.nodes.filter((n) => n.status === 'forecast' && !n.locked && (!onlyStale || n.stale));
+    if (!targets.length) return { ok: false, reason: onlyStale ? 'no-stale' : 'no-forecast', roadmap: rm, rejected: [] };
     const pool = (Array.isArray(seeds) ? seeds : [seeds]).filter(Boolean);
     if (!pool.length) return { ok: false, reason: 'no-seeds', roadmap: rm, rejected: [] };
     const rejected = [];
     const used = new Map();
-    const nodes = rm.nodes.map((n) => {
-        if (!targets.some((t) => t.id === n.id)) return n;
-        const start = used.get(n.id) || (n.order - 1) % pool.length;
+    const idMap = new Map();
+    for (const n of targets) idMap.set(n.id, freshRoadmapNodeId(rm, now + idMap.size));
+    const replaced = new Map();
+    targets.forEach((n, index) => {
+        const start = used.get(n.id) || (index) % pool.length;
         let picked = null;
         for (let k = 0; k < pool.length; k++) {
             const candidate = seedParts(pool[(start + k) % pool.length], '新的变数');
@@ -796,13 +966,32 @@ export function rerollRoadmapFuture({ roadmap, seeds = [], now = Date.now() } = 
         }
         if (!picked) picked = seedParts(pool[start % pool.length], '新的变数');
         rejected.push({ id: n.id, title: n.title, spoiler: n.spoiler, at: Number(now) || Date.now() });
-        return {
-            ...n, title: picked.title, spoiler: picked.hint, branchSeed: picked.key || picked.title, origin: 'reroll', stale: false,
+        replaced.set(n.id, {
+            ...n,
+            id: idMap.get(n.id),
+            title: picked.title,
+            spoiler: picked.hint,
+            branchSeed: picked.key || picked.title,
+            origin: 'reroll',
+            stale: false,
+            rippleReason: '',
             lineIds: picked.lineIds?.length ? picked.lineIds : n.lineIds,
             fromNodeIds: picked.fromNodeIds ? picked.fromNodeIds : n.fromNodeIds,
-        };
+        });
     });
-    return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes }), rejected };
+    const nodes = rm.nodes.map((n) => {
+        const base = replaced.get(n.id) || n;
+        const mappedFrom = (base.fromNodeIds || []).map((id) => idMap.get(id) || id);
+        return { ...base, fromNodeIds: mappedFrom };
+    });
+    const linksInput = Array.isArray(crossLinks) ? crossLinks : (rm.crossLinks || []);
+    const nextCrossLinks = linksInput.map((l) => ({
+        ...l,
+        fromId: idMap.get(l.fromId) || l.fromId,
+        toId: idMap.get(l.toId) || l.toId,
+    }));
+    // Replaced nodes keep their old edges remapped above; all non-targets remain intact.
+    return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes, crossLinks: nextCrossLinks }), rejected };
 }
 
 export function normalizeHotState(raw) {
@@ -879,6 +1068,7 @@ export function normalizeHotState(raw) {
         antiRepeat: {
             recentScenes: normalizeRecentScenes(ar.recentScenes),
             recentIntimate: normalizeRecentIntimates(ar.recentIntimate),
+            recentEvents: normalizeRecentEvents(ar.recentEvents),
         },
         threads,
         queue,
@@ -1005,6 +1195,20 @@ function normalizeRunLog(raw) {
     return rows;
 }
 
+function normalizeRoadmapTexts(raw) {
+    if (!isPlainObject(raw)) return {};
+    const out = {};
+    for (const [rawId, value] of Object.entries(raw)) {
+        if (Object.keys(out).length >= LIMITS.roadmapTexts) break;
+        const id = cleanString(rawId, 16, '');
+        if (!id || !isPlainObject(value)) continue;
+        const spoiler = cleanString(value.spoiler, ROADMAP_LIMITS.spoiler, '');
+        const triggerHint = cleanString(value.triggerHint, ROADMAP_LIMITS.spoiler, '');
+        if (spoiler || triggerHint) out[id] = { spoiler, triggerHint };
+    }
+    return out;
+}
+
 export function normalizeColdState(raw) {
     const r = isPlainObject(raw) ? raw : {};
     let deck = Array.isArray(r.eventDeck) ? r.eventDeck.map(normalizeEventCard).filter(Boolean) : [];
@@ -1041,6 +1245,7 @@ export function normalizeColdState(raw) {
             ? { before: normalizeRoadmap(r.lastRoadmapUndo.before), at: Number(r.lastRoadmapUndo.at) || 0 }
             : null,
         eventDeck: deck,
+        roadmapTexts: normalizeRoadmapTexts(r.roadmapTexts),
         coldMemo: normalizeColdArchive(r.coldMemo),
         coldAspects: normalizeColdArchive(r.coldAspects),
         sceneHistory: normalizeRecentScenes(r.sceneHistory).slice(-30),
@@ -1184,9 +1389,10 @@ function choicesSqueeze(state, { count = 4, label = 12, text = 42, checkLabel = 
  * Fit a snapshot within the byte budget. Trims decorative/optional detail first,
  * then progressively compresses all strings. Hard constraints (caps) stay intact.
  */
-function roadmapSqueeze(state, { title = 30, spoiler = 80, past = 6, forecast = 4, label = 24 } = {}) {
+function roadmapSqueeze(state, { title = 30, spoiler = 80, past = 6, forecast = 4, label = 24, links = ROADMAP_LIMITS.crossLinks, hint = 32, linkLabel = label } = {}) {
     const rm = state.roadmap;
     if (!rm || !Array.isArray(rm.nodes)) return;
+    rm.crossLinks = (rm.crossLinks || []).slice(0, links).map((l) => ({ ...l, label: short(l.label, Math.max(0, Math.min(24, linkLabel))) }));
     const pastNodes = rm.nodes.filter((n) => n.status === 'past').slice(-past);
     const openAll = rm.nodes.filter((n) => n.status !== 'past');
     const required = [];
@@ -1204,8 +1410,14 @@ function roadmapSqueeze(state, { title = 30, spoiler = 80, past = 6, forecast = 
         title: short(n.title, title),
         spoiler: short(n.spoiler, spoiler),
         branchSeed: short(n.branchSeed, 24),
-        triggerHint: short(n.triggerHint, 32),
+        triggerHint: short(n.triggerHint, hint),
+        rippleReason: n.stale ? short(n.rippleReason, 40) : '',
     }));
+    const keptIds = new Set(rm.nodes.map((n) => n.id));
+    rm.crossLinks = (rm.crossLinks || [])
+        .filter((l) => keptIds.has(l.fromId) && keptIds.has(l.toId))
+        .slice(0, links)
+        .map((l) => ({ ...l, label: short(l.label, Math.max(0, Math.min(24, linkLabel))) }));
 }
 
 export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
@@ -1217,33 +1429,28 @@ export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
     state.roadmap = normalizeRoadmap({ ...state.roadmap, nodes: [...pastNodes, ...restNodes] });
     if (snapshotBytes(state) <= budgetBytes) return state;
 
-    // Tier 1 — trim secondary detail.
-    castSqueeze(state);
-    state.threads = state.threads.slice(0, 2).map((t) => ({ ...t, note: short(t.note, 26) }));
-    state.queue = state.queue.slice(0, 2).map((c) => ({ ...c, cue: short(c.cue, 80) }));
-    state.arc.l2 = state.arc.l2.slice(0, 2).map((n) => ({ ...n, text: short(n.text, 42) }));
-    state.arc.l1 = state.arc.l1.map((n) => ({ ...n, goal: short(n.goal, 48) }));
-    state.arc.secrets = state.arc.secrets.slice(0, 2).map((s) => short(s, 34));
+    // Tier 1 — shorten text aggressively without dropping lanes, cast, queue,
+    // recent event cooldown, or roadmap topology.
+    castSqueeze(state, { voice: 4, mask: '', vibe: '', gate: 6, flaw: 5, truth: 6, memo: 0, aspects: 0 });
+    state.threads = state.threads.slice(0, 1).map((t) => ({ ...t, note: short(t.note, 8) }));
+    state.queue = state.queue.slice(0, LIMITS.queue).map((c) => ({ ...c, cue: short(c.cue, 8) }));
+    state.arc.l2 = state.arc.l2.slice(0, 2).map((n) => ({ ...n, text: short(n.text, 8) }));
+    state.arc.l1 = state.arc.l1.map((n) => ({ ...n, goal: short(n.goal, 4) }));
+    state.arc.secrets = state.arc.secrets.slice(0, 1).map((s) => short(s, 8));
     state.arc.authorIntent = {
         ...state.arc.authorIntent,
-        premise: short(state.arc.authorIntent.premise, 56),
-        tone: short(state.arc.authorIntent.tone, 24),
-        hookSeeds: state.arc.authorIntent.hookSeeds.slice(0, 3).map((s) => short(s, 26)),
+        premise: short(state.arc.authorIntent.premise, 18),
+        tone: short(state.arc.authorIntent.tone, 8),
+        hookSeeds: state.arc.authorIntent.hookSeeds.slice(0, 1).map((s) => short(s, 8)),
     };
-    state.arc.l0 = short(state.arc.l0, 56);
-    state.arc.endgame = short(state.arc.endgame, 56);
-    state.offscreen = short(state.offscreen, 40);
-    state.wish = short(state.wish, 40);
-    state.optionalReplies = state.optionalReplies.slice(0, 2).map((s) => short(s, 20));
-    roadmapSqueeze(state, { title: 22, spoiler: 50, past: 4, forecast: 4, label: 14 });
-    state.arc.customFit = normalizeCustomFit({
-        ...state.arc.customFit,
-        tropeBlend: short(state.arc.customFit.tropeBlend || state.arc.customFit.coreTwist, 34),
-        coreTwist: short(state.arc.customFit.coreTwist || state.arc.customFit.tropeBlend, 34),
-        pacingStyle: short(state.arc.customFit.pacingStyle, 34),
-        castAngle: short(state.arc.customFit.castAngle, 34),
-        surpriseSlot: short(state.arc.customFit.surpriseSlot, 34),
-    });
+    state.arc.l0 = short(state.arc.l0, 14);
+    state.arc.endgame = short(state.arc.endgame, 14);
+    state.offscreen = '';
+    state.wish = short(state.wish, 12);
+    state.optionalReplies = [];
+    roadmapSqueeze(state, { title: 6, spoiler: 0, past: 6, forecast: 6, label: 6, links: 12, hint: 0, linkLabel: 0 });
+    state.antiRepeat.recentEvents = (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents);
+    state.arc.customFit = normalizeCustomFit({ locked: state.arc.customFit?.locked === true });
     if (state.turn) {
         state.turn = {
             cueType: state.turn.cueType ? short(state.turn.cueType, 12) : null,
@@ -1257,9 +1464,9 @@ export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
             } : null,
         };
     }
-    choicesSqueeze(state, { count: 4, label: 12, text: 42, checkLabel: 10, stakes: 36 });
-    state.antiRepeat.recentScenes = state.antiRepeat.recentScenes.slice(-2);
-    state.antiRepeat.recentIntimate = state.antiRepeat.recentIntimate.slice(-1);
+    choicesSqueeze(state, { count: 4, label: 4, text: 8, checkLabel: 4, stakes: 0 });
+    state.antiRepeat.recentScenes = state.antiRepeat.recentScenes.slice(-1);
+    state.antiRepeat.recentIntimate = [];
     if (state.lastRoll) state.lastRoll.label = short(state.lastRoll.label, 16);
     if (snapshotBytes(state) <= budgetBytes) return state;
 
@@ -1281,7 +1488,8 @@ export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
     state.offscreen = short(state.offscreen, 20);
     state.wish = short(state.wish, 20);
     state.optionalReplies = state.optionalReplies.slice(0, 1).map((s) => short(s, 10));
-    roadmapSqueeze(state, { title: 12, spoiler: 24, past: 2, forecast: 2, label: 8 });
+    roadmapSqueeze(state, { title: 12, spoiler: 24, past: 4, forecast: 4, label: 8, links: 8 });
+    state.antiRepeat.recentEvents = (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents);
     state.arc.customFit = normalizeCustomFit({
         ...state.arc.customFit,
         tropeBlend: short(state.arc.customFit.tropeBlend || state.arc.customFit.coreTwist, 16),
@@ -1317,8 +1525,8 @@ export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
     state.offscreen = '';
     state.wish = '';
     state.optionalReplies = [];
-    roadmapSqueeze(state, { title: 8, spoiler: 14, past: 1, forecast: 2, label: 6 });
-    state.antiRepeat = { recentScenes: [], recentIntimate: [] };
+    roadmapSqueeze(state, { title: 8, spoiler: 14, past: 2, forecast: 3, label: 6, links: 4 });
+    state.antiRepeat = { recentScenes: [], recentIntimate: [], recentEvents: (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents) };
     choicesSqueeze(state, { count: 3, label: 7, text: 24, checkLabel: 6, stakes: 0 });
     if (state.pendingCheck) state.pendingCheck.stakes = '';
     if (state.lastRoll) state.lastRoll.label = short(state.lastRoll.label, 8);
@@ -1336,7 +1544,7 @@ export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
     state.arc.endgame = short(state.arc.endgame, 22);
     state.arc.authorIntent.premise = short(state.arc.authorIntent.premise, 20);
     state.arc.authorIntent.tone = short(state.arc.authorIntent.tone, 8);
-    roadmapSqueeze(state, { title: 6, spoiler: 10, past: 0, forecast: 2, label: 4 });
+    roadmapSqueeze(state, { title: 6, spoiler: 10, past: 1, forecast: 2, label: 4, links: 2 });
     if (state.pendingCheck) {
         state.pendingCheck.label = short(state.pendingCheck.label, 6);
         state.pendingCheck.stakes = '';

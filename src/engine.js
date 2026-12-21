@@ -7,6 +7,7 @@ import {
     normalizeHotState, normalizeColdState, normalizeSettings, normalizeChoice, normalizeChoices,
     normalizeCheck, normalizeRoll, normalizeSceneTag, normalizeIntimateTag, normalizeCue, normalizeThread,
     normalizeEventCard, normalizeCastEntry, normalizeVoice, normalizeL1Node, normalizeL2Node,
+    EVENT_TRAIT_AXES,
     STAGES, STAGE_INDEX, THREAD_STAGES, LIMITS, cleanString, cleanStringArray, clipText, deepClone,
     clampInt, clampNumber, fitSnapshot, isPlainObject,
 } from './schema.js';
@@ -544,31 +545,85 @@ export function postGenerationUpdate(hotRaw, { cueUsed = false, cueType = null }
 /* Event deck helpers                                                  */
 /* ------------------------------------------------------------------ */
 
-export function getEventCandidates(eventDeck, { act = 1, limit = 3, rng = Math.random, focus = 'ensemble', tastePolicy = null } = {}) {
+export function getEventCandidates(eventDeck, {
+    act = 1, limit = 3, rng = Math.random, focus = 'ensemble', tastePolicy = null,
+    ownerChars = null, traitAxis = null, intensity = null, linkTarget = null,
+    recentEvents = [], castNames = [], excludeIds = [],
+} = {}) {
     const cards = normalizeColdState({ eventDeck }).eventDeck;
-    let pool = cards.filter((c) => !c.used && c.act.includes(act));
+    const ownersWant = cleanStringArray(ownerChars, { maxItems: 4, maxLen: 24 });
+    const exclude = new Set(Array.isArray(excludeIds) ? excludeIds : []);
+    const castSet = new Set((Array.isArray(castNames) ? castNames : []).map((x) => String(x)));
+    const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : null;
+    const exclusionTags = (policy?.exclusionTags || []).map((x) => String(x).toLowerCase()).filter((x) => x.length >= 2);
+    const recentBlocked = new Set((Array.isArray(recentEvents) ? recentEvents : []).slice(-3)
+        .filter((e) => e?.char && e?.axis).map((e) => `${e.char}|${e.axis}`));
+    const oneOnOne = !!policy?.oneOnOne;
+    const forbidThird = !!policy?.forbiddenThirdParty;
+    const passive = /(protagonist_victim|protagonist_passive|被绿|苦主|受害者|戴绿|被ntr|ntr被动|被动绿)/i;
+    const steal = /(截胡|抢人|夺走|绿帽|第三者|插足|背叛|ntr)/i;
+    const active = /(protagonist_active|主动截胡|主动抢|主动夺|主动介入|截胡|抢人|夺走)/i;
+
+    const filtered = cards.filter((c) => !c.used && c.act.includes(act) && !exclude.has(c.id));
+    let pool = filtered.filter((card) => {
+        const owners = card.ownerChars || [];
+        const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat || ''} ${card.linkTarget || ''}`.toLowerCase();
+        if (exclusionTags.some((tag) => hay.includes(tag))) return false;
+        if ((oneOnOne || forbidThird || focus === 'solo') && card.linkTarget === 'cross') return false;
+        if ((oneOnOne || forbidThird || focus === 'solo') && owners.length > 1) return false;
+        if ((oneOnOne || forbidThird || focus === 'solo') && card.cat === 'world') return false;
+        if (castSet.size && owners.some((owner) => !castSet.has(owner))) return false;
+        if (ownersWant.length && owners.length && !owners.some((owner) => ownersWant.includes(owner))) {
+            // A specific requested character can still see generic cards without
+            // owners, but cards explicitly owned by someone else are less relevant.
+            return false;
+        }
+        if (recentBlocked.size && owners.some((owner) => recentBlocked.has(`${owner}|${card.traitAxis}`))) return false;
+        if (policy?.victimPerspectiveExcluded && passive.test(hay)) return false;
+        if (policy?.allowActiveSteal && policy?.victimPerspectiveExcluded && steal.test(hay) && !active.test(hay)) return false;
+        return true;
+    });
+    if (!pool.length) {
+        // If an owner filter removed everything, retry without the owner lens so
+        // a manual request still gets a safe generic card when available.
+        pool = filtered.filter((card) => {
+            const owners = card.ownerChars || [];
+            const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat || ''} ${card.linkTarget || ''}`.toLowerCase();
+            if (exclusionTags.some((tag) => hay.includes(tag))) return false;
+            if ((oneOnOne || forbidThird || focus === 'solo') && (card.linkTarget === 'cross' || owners.length > 1 || card.cat === 'world')) return false;
+            if (castSet.size && owners.some((owner) => !castSet.has(owner))) return false;
+            if (card.traitAxis && owners.some((owner) => recentBlocked.has(`${owner}|${card.traitAxis}`))) return false;
+            if (policy?.victimPerspectiveExcluded && passive.test(hay)) return false;
+            if (policy?.allowActiveSteal && policy?.victimPerspectiveExcluded && steal.test(hay) && !active.test(hay)) return false;
+            return true;
+        });
+    }
     if (focus === 'solo') {
         const preferred = pool.filter((c) => ['solo', 'bond', 'daily'].includes(c.cat));
         if (preferred.length) pool = preferred;
         else pool = pool.filter((c) => c.cat !== 'world');
     }
     const arr = [...pool];
-    const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : null;
     const policyTags = policy ? [...(policy.tropeTags || []), ...(policy.kinkTags || []), ...(policy.styleTags || [])] : [];
     const policyActive = !!policy && (policyTags.length > 0 || policy.allowActiveSteal || policy.oneOnOne || policy.forbiddenThirdParty || policy.preferIntimacy);
-    if (policyActive) {
-        // Policy weights event category and tag matches; random jitter keeps variety.
+    const hasPreference = policyActive || ownersWant.length || traitAxis || intensity || linkTarget || recentBlocked.size;
+    if (hasPreference) {
         const score = (card) => {
+            const owners = card.ownerChars || [];
             const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat}`;
             let s = 0;
             for (const tag of policyTags) if (tag.length >= 2 && hay.includes(tag)) s += 2;
-            if (policy.oneOnOne) {
+            if (policy?.oneOnOne) {
                 if (card.cat === 'world') s -= 3;
                 if (['bond', 'daily', 'solo'].includes(card.cat)) s += 1;
             }
-            if (policy.allowActiveSteal && ['main', 'world', 'bond'].includes(card.cat)) s += 1;
-            if (policy.preferIntimacy && ['bond', 'solo'].includes(card.cat)) s += 1;
-            if (policy.forbiddenThirdParty && !policy.allowActiveSteal && card.cat === 'world') s -= 2;
+            if (policy?.allowActiveSteal && ['main', 'world', 'bond'].includes(card.cat)) s += 1;
+            if (policy?.preferIntimacy && ['bond', 'solo'].includes(card.cat)) s += 1;
+            if (policy?.forbiddenThirdParty && !policy?.allowActiveSteal && card.cat === 'world') s -= 2;
+            if (ownersWant.length && owners.some((owner) => ownersWant.includes(owner))) s += 4;
+            if (traitAxis && card.traitAxis === traitAxis) s += 2;
+            if (intensity && card.intensity === intensity) s += 1;
+            if (linkTarget && card.linkTarget === linkTarget) s += 2;
             return s + (Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * 0.6);
         };
         arr.sort((a, b) => score(b) - score(a));
@@ -635,6 +690,132 @@ export function appendEventCards(coldRaw, cards) {
         added.push(card);
     }
     return { cold, added };
+}
+
+export function filterGeneratedEventCards(rawCards, { castNames = [], focus = null, requireAnchor = false } = {}) {
+    const cast = new Set(Array.isArray(castNames) ? castNames : []);
+    return (Array.isArray(rawCards) ? rawCards : []).map(normalizeEventCard).filter(Boolean).filter((card) => {
+        if (cast.size && card.ownerChars.some((name) => !cast.has(name))) return false;
+        if (cast.size && requireAnchor) {
+            const anchored = card.ownerChars.length || card.traitAxis || card.linkTarget;
+            if (!anchored) return false;
+            if (focus === 'solo' && card.linkTarget === 'cross') return false;
+        }
+        return true;
+    });
+}
+
+function eventCueType(cat) {
+    if (cat === 'world') return 'world_hook';
+    if (cat === 'solo') return 'solo_spark';
+    if (cat === 'daily') return 'daily_echo';
+    if (cat === 'bond') return 'tease';
+    return 'twist';
+}
+
+function fallbackRandomEventCard({ hot, characterName, settings, focus, turn = 0 }) {
+    const names = Object.keys(hot.cast || {});
+    if (!names.length) return null;
+    const name = names.includes(characterName) ? characterName : names[Math.abs(Number(turn) || 0) % names.length];
+    const cast = hot.cast[name] || {};
+    const voice = cast.voice || {};
+    const axisOrder = ['contrast', 'coreDrive', 'rel', 'memo', 'flaw', 'tabooEdge', 'crossLine'];
+    const blockedAxes = new Set((hot.antiRepeat.recentEvents || []).slice(-3)
+        .filter((e) => e.char === name && e.axis).map((e) => e.axis));
+    const axis = axisOrder.find((a) => {
+        if (blockedAxes.has(a)) return false;
+        if (a === 'contrast') return !!voice.contrast;
+        if (a === 'coreDrive') return !!voice.coreDrive;
+        if (a === 'rel') return !!cast.rel;
+        if (a === 'memo') return !!(cast.memo?.[0] || cast.aspects?.[0]);
+        if (a === 'flaw') return !!cast.actorMask;
+        if (a === 'tabooEdge') return !!cast.actorMask;
+        return true;
+    }) || 'contrast';
+    const safeBits = {
+        contrast: voice.contrast, coreDrive: voice.coreDrive, rel: cast.rel,
+        memo: cast.memo?.[0] || cast.aspects?.[0], flaw: cast.actorMask,
+        tabooEdge: cast.actorMask, crossLine: cast.aspects?.[0] || voice.contrast,
+    };
+    const bit = cleanString(safeBits[axis] || '', 40, '');
+    const phrase = bit ? `（${bit}）` : '';
+    const hook = axis === 'crossLine'
+        ? `${name}的一个日常动作把两条角色线牵到同一个场面：${bit || '原本不该同时出现的人，被迫面对彼此的选择'}。`
+        : axis === 'flaw'
+            ? `${name}被一个小选择逼到惯常反应失效：表面仍端着${phrase}，动作却先露出矛盾。`
+            : axis === 'tabooEdge'
+                ? `${name}在别人都以为会退让的时刻停住：${bit || '一句没说出口的话'}让在场的人重新判断他/她的底线。`
+                : axis === 'rel'
+                    ? `${name}当众把关系站位往前提了一步：${bit || '一个原本属于私下照顾的动作'}，被所有人看见。`
+                    : axis === 'memo'
+                        ? `${name}忽然提起一段只属于过去的细节：${bit || '一件旧物'}，语气像随口一说，却让场面安静下来。`
+                        : `${name}的一件小事露出真实底色：${bit || '他/她先顾的东西'}，和平时表现出的样子并不完全一致。`;
+    return normalizeEventCard({
+        id: `ev_fb_${name}_${Number(turn) || 0}`.slice(0, 24),
+        cat: focus === 'solo' ? 'solo' : (axis === 'crossLine' ? 'world' : 'bond'),
+        act: [hot.arc?.act || 1],
+        tags: [axis],
+        hook,
+        used: false,
+        ownerChars: [name],
+        traitAxis: axis,
+        intensity: 'mid',
+        linkTarget: axis === 'crossLine' ? 'cross' : 'main',
+    });
+}
+
+/** Pick one real cast character's random event cue. Reuses eventDeck and
+ * local weights; if no suitable card exists, derives a structured seed from
+ * cast fields without making an extra LLM request. */
+export function rollCharacterRandomEvent({
+    hot: hotRaw, cold: coldRaw, settings: settingsRaw = {}, focus = null, characterName = null,
+    rng = Math.random, tastePolicy = null, turn = 0,
+} = {}) {
+    const hot = normalizeHotState(hotRaw);
+    const cold = normalizeColdState(coldRaw);
+    const settings = normalizeSettings(settingsRaw);
+    const f = focus || resolveCastFocus({ hot, settings });
+    const names = Object.keys(hot.cast || {});
+    let target = cleanString(characterName, 24, '');
+    if (!target || !hot.cast[target]) {
+        const recentChars = new Set((hot.antiRepeat.recentEvents || []).slice(-3).map((e) => e.char).filter(Boolean));
+        const absent = names.filter((n) => !recentChars.has(n));
+        const pool = absent.length ? absent : names;
+        target = pool.length ? pool[Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * pool.length)] : '';
+    }
+    const queuedIds = (hot.queue || []).map((c) => c.eventId).filter(Boolean);
+    const candidates = getEventCandidates(cold.eventDeck, {
+        act: hot.arc.act, limit: 12, rng, focus: f, tastePolicy,
+        ownerChars: target ? [target] : [], recentEvents: hot.antiRepeat.recentEvents,
+        castNames: names, excludeIds: queuedIds,
+    });
+    let card = candidates[0] || null;
+    let nextCold = cold;
+    let fromFallback = false;
+    if (!card) {
+        const fallback = fallbackRandomEventCard({ hot, characterName: target, settings, focus: f, turn });
+        if (!fallback) return null;
+        const appended = appendEventCards(cold, [fallback]);
+        nextCold = appended.cold;
+        card = appended.added[0] || nextCold.eventDeck.find((e) => e.hook === fallback.hook) || fallback;
+        fromFallback = true;
+    }
+    const ownerChars = card.ownerChars?.length ? card.ownerChars : (target ? [target] : []);
+    let cue = sanitizeActorCue(card.hook, {
+        hot, settings, futureQueue: hot.queue,
+        extraHidden: [card.traitAxis, ...ownerChars].filter((x) => x && !names.includes(x)),
+    });
+    if (!cue || !stripPunctuation(cue)) {
+        if (card.cat === 'world' && f === 'solo') return null;
+        cue = sanitizeActorCue(fallbackRandomEventCard({ hot, characterName: target, settings, focus: f, turn })?.hook || '', { hot, settings, futureQueue: hot.queue });
+        if (!cue || !stripPunctuation(cue)) return null;
+    }
+    return {
+        card, cold: nextCold, fromFallback,
+        cue: { type: eventCueType(card.cat), cue, stop: false, eventId: card.id },
+        ownerChars, traitAxis: card.traitAxis || '', intensity: card.intensity || 'mid',
+        linkTarget: card.linkTarget || '', focus: f,
+    };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1139,7 +1320,9 @@ export function applyDirectorResponse({
 
     // Events (small refill batches).
     if (Array.isArray(res.newEvents)) {
-        const { cold: nextCold, added } = appendEventCards(cold, res.newEvents);
+        const castNames = Object.keys(hot.cast || {});
+        const cards = filterGeneratedEventCards(res.newEvents, { castNames, focus: hot.castFocus, requireAnchor: false });
+        const { cold: nextCold, added } = appendEventCards(cold, cards);
         cold = nextCold;
         flags.eventsAdded = added.length;
     }

@@ -12,6 +12,7 @@ import {
 import {
     applyDirectorResponse, sanitizeChoices, sanitizePendingCheck, sanitizeActorCue, collectSensitiveTerms, buildTemplateVars, getEventCandidates,
     getEventDeficits, pickActor, resolveCastFocus, evaluateIntimateRest, applyL1Reroll, buildActorPrompt,
+    filterGeneratedEventCards,
 } from './engine.js';
 import { drawWeightedCue, drawIntimateVariation, drawFallbackChoices, templatesOf, BRANCH_SEEDS } from './templates.js';
 import { DICE_DOMAIN_LABEL, DICE_OUTCOME_LABEL, DICE_OUTCOME_DIRECTIVE, evaluateChance, detectRiskCheck } from './dice.js';
@@ -180,10 +181,10 @@ const SPINE_SYSTEM = `你是 AutoDirector 的剧情分析员与路线规划员�
 - castFocus=solo 时，禁止设置情敌/第三者/无关反派；world 类事件尽量少给，改给 solo/bond/daily 的二人高浓度事件。
 - arc.customFit 是「口味 × 原卡」定制：把后面 prompt 给出的全局/当前卡画像与喜好，翻译成当前卡允许的势力、规则、道具与人物反差；不得违背 authorIntent 或强改题材底色，必须保留 surpriseSlot（约 20%~30% 意外留白）。若没有画像，也要给出贴合原卡的保底 customFit。locked 初始为 false。
 - 画像、喜好、feedback 与 dislikes 只供后台，绝不可写进 choices 或 offscreen。
-- 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点以 fromNodeIds 数组表达 DAG（多线交汇可多亲，order 拓扑递增）；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 3~8 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。
+- 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点以 fromNodeIds 数组表达 DAG（多线交汇可多亲，order 拓扑递增）；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 3~8 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。可输出紧凑 crossLinks：[{"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}]；两端必须存在于 roadmap.nodes、fromId 的 order 必须小于 toId（保持拓扑防环），最多 16 条。
 ${JSON_ONLY}
 输出格式：
-{"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":""},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":""}]}}`;
+{"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":""},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":""}],"crossLinks":[]}}`;
 
 const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责正文演出，你负责根据已发生事实规划下一步剧情并更新状态。${JSON_ONLY}
 
@@ -212,7 +213,7 @@ const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责
 
 五、去重与牌堆
 - threads 最多 3 条。新 thread 只能从 plant 起步；已有 thread 的 stage 每次最多前进一级（plant→press→reveal）。stage=reveal 后可在本拍 resolved=true 收束。
-- 若 prompt 给出“牌堆缺口”，newEvents 才给 4~6 张（id 用 e 开头唯一，hook 单行事件种子，cat 按缺口和使用者 focus 分配）；没有缺口时 newEvents 必须是 []。
+- 若 prompt 给出“牌堆缺口”，newEvents 才给 4~6 张（id 用 e 开头唯一，hook 单行事件种子，cat 按缺口和使用者 focus 分配）；没有缺口时 newEvents 必须是 []。newEvents 可选带 ownerChars（必须来自现有 cast）、traitAxis（coreDrive|flaw|contrast|tabooEdge|rel|memo|crossLine）、intensity（low|mid|high）、linkTarget（main|cross 或现有角色名）；无角色锚点的空泛卡不要输出。
 
 六、场景指纹
 - sceneTag 记录“最近正文刚刚发生”的场景（不是未来 cue）：{mode,loc,activity,register,intimate}。
@@ -225,13 +226,13 @@ const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责
 
 八、路线图（唯一未来计划）
 - roadmap 是唯一未来计划；旧版 L1/L2 仅作兼容读取，不得用来改写路线图。
-- 当 prompt 标记 roadmapUpdateDue=true 时，输出 roadmapForecast：2~8 个新的 forecast 节点，替换未锁定的旧未来节点。必须保留已发生/进行中/锁定节点；用 fromNodeIds 数组表达多线汇合（可多亲）；order 拓扑递增；每条角色路线至少保留一个节点；无效/被拒绝站点标题不得复用；必须根据最近已发生事实、当前角色关系、wish 与最新偏好重推，不能只改标题换皮。
+- 当 prompt 标记 roadmapUpdateDue=true 时，输出 roadmapForecast 和可选 roadmapCrossLinks：roadmapForecast 给 2~8 个新的 forecast 节点，替换未锁定的旧未来节点；必须保留已发生/进行中/锁定节点；用 fromNodeIds 数组表达多线汇合（可多亲）；order 拓扑递增；每条角色路线至少保留一个节点；无效/被拒绝站点标题不得复用；必须根据最近已发生事实、当前角色关系、wish 与最新偏好重推，不能只改标题换皮。roadmapCrossLinks 格式为 {"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}，两端必须在 roadmap 中，fromId 的 order 小于 toId，最多 16 条。
 - 新节点格式：{"id":"","order":1,"title":"","spoiler":"","status":"forecast","lineIds":["main","char:角色名"],"fromNodeIds":["当前节点id"],"origin":"director","locked":false,"stale":false,"branchSeed":"","triggerHint":""}。
 - 若 prompt 没有要求 roadmapUpdateDue，或没有路线图（尚未精读提取），roadmapForecast 必须为 null。
 - 同时必须输出布尔 driftDetected：仅当最近已发生事实明显偏离当前 roadmap（换幕、关系/事件失控、玩家拒绝当前未来）时为 true；普通成功或平稳推进必须为 false。它是下一轮路线重推的触发信号。
 
 输出 JSON（未提到的字段可保持空数组/null）：
-{"pace":{"tension":0,"heat":0,"cooldown":0},"l1Done":[],"l2":[{"id":"n1","text":"","done":false}],"cast":{"角色名":{"rel":"guarded","affDelta":0,"guardDelta":0,"gateMet":false,"flawHit":false,"gate":"","flaw":"","truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","stage":"plant","ttl":3,"note":"","resolved":false}],"queue":[{"type":"tease","cue":"","stop":false}],"choices":[{"label":"","text":"","tone":"soft","check":{"enabled":true,"domain":"social","target":"","label":"","dc":55,"stakes":""}}],"pendingCheck":null,"sceneTag":{"mode":"daily","loc":"","activity":"","register":"","intimate":false},"intimateTag":null,"offscreen":"","newEvents":[],"replanArc":false,"customFitUpdate":null,"profileReview":null,"roadmapForecast":null,"driftDetected":false}`;
+{"pace":{"tension":0,"heat":0,"cooldown":0},"l1Done":[],"l2":[{"id":"n1","text":"","done":false}],"cast":{"角色名":{"rel":"guarded","affDelta":0,"guardDelta":0,"gateMet":false,"flawHit":false,"gate":"","flaw":"","truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","stage":"plant","ttl":3,"note":"","resolved":false}],"queue":[{"type":"tease","cue":"","stop":false}],"choices":[{"label":"","text":"","tone":"soft","check":{"enabled":true,"domain":"social","target":"","label":"","dc":55,"stakes":""}}],"pendingCheck":null,"sceneTag":{"mode":"daily","loc":"","activity":"","register":"","intimate":false},"intimateTag":null,"offscreen":"","newEvents":[],"replanArc":false,"customFitUpdate":null,"profileReview":null,"roadmapForecast":null,"roadmapCrossLinks":[],"driftDetected":false}`;
 
 const REPLAN_SYSTEM = `你是 AutoDirector 的重排大纲编剧。用户要求结合历史与记忆重新规划后续走向。
 硬规则：
@@ -241,10 +242,10 @@ const REPLAN_SYSTEM = `你是 AutoDirector 的重排大纲编剧。用户要求�
 - 避开用户已经表示讨厌的支线，体面地收束，不硬拗。
 - 保护作者本意：authorIntent 若未锁定可微调，但不得脱离原卡基调；storyBible 只读。
 - queue 2~3 拍，摄影机可见；choices 3~4 条（若 showChoicesBar）；checks 只写 DC，不写骰点。newEvents 仅当 prompt 给出缺口时给 4~6 张。
-- 路线图是唯一未来计划：重算/换幕时必须输出 roadmapForecast（若当前已有路线图），替换未锁定的 forecast，保留 past/current/locked；用 fromNodeIds 表达交汇，order 拓扑递增，每条角色线至少一个节点；禁止复用 rejectedDrafts 标题；根据最新已发生事实与偏好重推，不得只改标题换皮。若本轮事实明显偏离当前路线，同时输出 driftDetected=true，否则 false。
+- 路线图是唯一未来计划：重算/换幕时必须输出 roadmapForecast（若当前已有路线图），替换未锁定的 forecast，保留 past/current/locked；用 fromNodeIds 表达交汇，order 拓扑递增，每条角色线至少一个节点；禁止复用 rejectedDrafts 标题；根据最新已发生事实与偏好重推，不得只改标题换皮。若本轮事实明显偏离当前路线，同时输出 driftDetected=true，否则 false。可同时输出 roadmapCrossLinks（{"id","fromId","toId","kind","label"} 数组，最多 16 条，两端必须存在且保持从前到后的方向）。
 - 若 prompt 给出画像/口味本或 arc.customFit：把抽象偏好本土化翻译进当前卡（势力/规则/道具/人物反差），不得违背 authorIntent 或强改题材底色，不照搬上一张卡专名；customFit 未锁定时输出 customFitUpdate（含 surpriseSlot）；locked=true 时不要输出或原样返回空。推荐同时给出 deckTilt（未来补牌偏好，可选）。
 ${JSON_ONLY}
-输出 JSON：{"authorIntent":{"premise":"","tone":"","hookSeeds":[]},"l0":"","endgame":"","secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFitUpdate":null,"deckTilt":null,"roadmapForecast":null,"driftDetected":false,"cast":{"角色名":{"truth":"","gate":"","flaw":"","actorMask":"","vibe":"","voice":{"speech":"","coreDrive":"","taboo":"","contrast":""}}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"queue":[],"choices":[],"pendingCheck":null,"offscreen":"","newEvents":[]}`;
+输出 JSON：{"authorIntent":{"premise":"","tone":"","hookSeeds":[]},"l0":"","endgame":"","secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFitUpdate":null,"deckTilt":null,"roadmapForecast":null,"roadmapCrossLinks":[],"driftDetected":false,"cast":{"角色名":{"truth":"","gate":"","flaw":"","actorMask":"","vibe":"","voice":{"speech":"","coreDrive":"","taboo":"","contrast":""}}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"queue":[],"choices":[],"pendingCheck":null,"offscreen":"","newEvents":[]}`;
 
 const PRIVATE_SYSTEM = `你是 AutoDirector 的独立导演私聊助手，与正文演员完全隔离；这里可以谈剧透、底牌与红线，因为内容只保存在 directorChat。
 你唯一能做的是：用人话回复用户，并给出待用户确认的修改补丁。不要直接改正文，不写骰点，不写续写。
@@ -548,6 +549,7 @@ export function buildEventBatchMessages({ hot: hotRaw, cold: coldRaw, settings: 
         `【作者意图】${JSON.stringify(hot.arc.authorIntent)}`,
         sb ? `【世界核心】\n${sb.coreRules.slice(0, 6).map((r) => `- ${r}`).join('\n')}\n【钩子】\n${sb.hooks.slice(0, 6).map((r) => `- ${r}`).join('\n')}` : '【世界核心】尚未建档，保持与原卡一致的氛围，不凭空加入无关大反派。',
         `【当前主线】${hot.arc.l0}；终局：${hot.arc.endgame}`,
+        `【可用角色（ownerChars 只能从这里选）】${Object.keys(hot.cast || {}).join('、') || '（无）'}`,
         `【牌堆缺口】${JSON.stringify(deficits)}`,
         f === 'solo'
             ? `【solo 规则】本次给 ${targetCount} 张牌：solo / bond / daily 为主，可给 1 张 main 作为角色自身困局，world 最多 1 张且不得是无关情敌/反派抢戏。`
@@ -558,12 +560,12 @@ export function buildEventBatchMessages({ hot: hotRaw, cold: coldRaw, settings: 
     return { systemPrompt: `你是 AutoDirector 的牌堆补牌员。输出严格 JSON，不写解释。每个 hook 必须是一行可被后续剧情自然使用的事件种子，不写抽象情绪形容词。${JSON_ONLY}`, prompt };
 }
 
-export function parseEventBatchResponse(raw) {
+export function parseEventBatchResponse(raw, { castNames = [], focus = null, requireAnchor = castNames.length > 0 } = {}) {
     const obj = repairJson(raw);
     if (!isPlainObject(obj)) return null;
     const list = Array.isArray(obj.newEvents) ? obj.newEvents : (Array.isArray(obj.events) ? obj.events : null);
     if (!list) return null;
-    return list.map(normalizeEventCard).filter(Boolean);
+    return filterGeneratedEventCards(list, { castNames, focus, requireAnchor });
 }
 
 /* ------------------------------------------------------------------ */
@@ -598,7 +600,10 @@ export function selectCombinedInputs({ hot: hotRaw, cold: coldRaw, settings: set
     const f = focus || hot.castFocus || resolveCastFocus({ hot, settings });
     const vars = buildTemplateVars(hot, { rng });
     const mold = drawWeightedCue({ hot, settings, focus: f, rng, vars, likes, tastePolicy });
-    const eventCandidates = getEventCandidates(cold.eventDeck, { act: hot.arc.act, limit: 3, rng, focus: f, tastePolicy });
+    const eventCandidates = getEventCandidates(cold.eventDeck, {
+        act: hot.arc.act, limit: 3, rng, focus: f, tastePolicy,
+        recentEvents: hot.antiRepeat.recentEvents, castNames: Object.keys(hot.cast || {}),
+    });
     const deficits = getEventDeficits(cold.eventDeck, { act: hot.arc.act, focus: f });
     const refillNeeded = Object.values(deficits).some((d) => d > 0);
 
@@ -989,27 +994,30 @@ export function buildRoadmapRerollMessages({
     const rm = isPlainObject(roadmap) ? roadmap : {};
     const nodes = Array.isArray(rm.nodes) ? rm.nodes : [];
     const target = targetId ? nodes.find((n) => n.id === targetId) : null;
-    const unlocked = nodes.filter((n) => n.status === 'forecast' && !n.locked);
+    const downstream = mode === 'downstream';
+    const unlocked = nodes.filter((n) => n.status === 'forecast' && !n.locked && (!downstream || n.stale));
     const systemPrompt = `你是 AutoDirector 的路线重骰规划师。你只重写未锁定的未来 forecast，绝不改写 past/current/locked，不编造已经发生的事实，也不能把路线改成与原卡题材无关的模板。
 规则：
 1. 严格遵守已有 roadmap 的 lines、角色线与 fromNodeIds；不能用被否过的标题换皮。
 2. branchSeed 优先从候选换路种子中选，且必须与当前分支的 branchSeed 不同；也可给新的短 key。
 3. title <=30 字、spoiler <=80 字；只写未来可能发生的事，不复述过去事实。
-4. 单站重骰只给一个站点；整段未来重骰给 seeds，数量覆盖未锁定 forecast 节点数，且每条角色线至少保留一个未来节点。
-5. 结合最近正文、已发生事实、玩家偏好与事件代价；不要只改标题，不照抄旧未来。
+4. 单站重骰只给一个站点；整段未来/联动下游重骰给 seeds，数量覆盖对应 forecast 节点，且每条角色线至少保留一个未来节点。
+5. 联动下游重骰只能重写 stale=true 的节点，并保持其它节点不动。
+6. 可同时输出可选 crossLinks 数组（{"id","fromId","toId","kind","label"}），只能连接当前存在的节点，最多 16 条。
+7. 结合最近正文、已发生事实、玩家偏好与事件代价；不要只改标题，不照抄旧未来。
 只输出严格 JSON，不要解释。${JSON_ONLY}`;
-    const list = unlocked.map((n) => ({ id: n.id, order: n.order, title: n.title, spoiler: n.spoiler, lineIds: n.lineIds, fromNodeIds: n.fromNodeIds || [], branchSeed: n.branchSeed }));
+    const list = unlocked.map((n) => ({ id: n.id, order: n.order, title: n.title, spoiler: n.spoiler, lineIds: n.lineIds, fromNodeIds: n.fromNodeIds || [], branchSeed: n.branchSeed, stale: n.stale === true }));
     const prompt = [
-        `【模式】${mode === 'future' ? '整段未来重骰' : '单站重骰'}`,
+        `【模式】${mode === 'future' ? '整段未来重骰' : mode === 'downstream' ? '联动重骰下游（只重算受影响的 stale 节点）' : '单站重骰'}`,
         target ? `【目标站点】${JSON.stringify({ id: target.id, title: target.title, spoiler: target.spoiler, lineIds: target.lineIds, fromNodeIds: target.fromNodeIds || [], branchSeed: target.branchSeed })}` : '',
-        `【路线图（只读）】\n${JSON.stringify({ lines: rm.lines || [], nodes })}`,
+        `【路线图（只读）】\n${JSON.stringify({ lines: rm.lines || [], nodes, crossLinks: rm.crossLinks || [] })}`,
         `【当前未锁定的 forecast】\n${JSON.stringify(list)}`,
         `【已拒绝的旧草稿标题（禁止复用）】\n${JSON.stringify(rejectedDrafts || [])}`,
         `【候选 branchSeeds】\n${JSON.stringify(BRANCH_SEEDS)}`,
         `【最近正文】\n${cleanString(recentText, 6000, '') || '（无）'}`,
         tastePromptBlock(isPlainObject(taste?.cardTaste) || isPlainObject(taste?.globalTaste) ? taste : { cardTaste: taste || {} }),
         baiBaiContext ? `【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}` : '',
-        `【输出】${mode === 'future' ? '{"seeds":[{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[]}]}' : '{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[]}'}`,
+        `【输出】${mode === 'future' || mode === 'downstream' ? '{"seeds":[{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[]}],"crossLinks":[]}' : '{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[],"crossLinks":[]}'}`,
     ].filter(Boolean).join('\n\n');
     return { systemPrompt, prompt };
 }
@@ -1027,12 +1035,18 @@ export function parseRoadmapRerollResponse(raw, mode = 'node') {
         const fromNodeIds = Array.isArray(item.fromNodeIds) ? item.fromNodeIds.map((x) => cleanString(x, 16, '')).filter(Boolean).slice(0, 8) : null;
         return { branchSeed, title, spoiler, lineIds, fromNodeIds };
     };
-    if (mode === 'future') {
+    const normalizeCross = (rawLinks) => (Array.isArray(rawLinks) ? rawLinks : []).filter(isPlainObject).map((l) => ({
+        id: cleanString(l.id, 32, ''), fromId: cleanString(l.fromId, 16, ''), toId: cleanString(l.toId, 16, ''),
+        kind: cleanString(l.kind, 24, 'cross') || 'cross', label: cleanString(l.label, 24, ''),
+    })).filter((l) => l.fromId && l.toId).slice(0, 16);
+    if (mode === 'future' || mode === 'downstream') {
         const seeds = (Array.isArray(obj.seeds) ? obj.seeds : []).map(normalize).filter(Boolean).slice(0, 8);
-        return seeds.length ? { seeds } : null;
+        return seeds.length ? { seeds, crossLinks: normalizeCross(obj.crossLinks) } : null;
     }
     const one = normalize(obj);
-    return one || null;
+    if (!one) return null;
+    one.crossLinks = normalizeCross(obj.crossLinks);
+    return one;
 }
 
 export function buildL1RerollMessages({

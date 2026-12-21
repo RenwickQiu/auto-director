@@ -423,6 +423,11 @@ class AutoDirectorUI {
         return Object.prototype.hasOwnProperty.call(this.drafts, key) ? this.drafts[key] : (base ?? '');
     }
 
+    _roadmapText(node, field) {
+        const cold = this.view.roadmapTexts?.[node?.id];
+        return String(cold?.[field] ?? node?.[field] ?? '');
+    }
+
     _currentCardLabel() {
         const info = this.view.characters;
         if (!info) return '未读取（切换聊天后自动刷新）';
@@ -479,7 +484,7 @@ class AutoDirectorUI {
         return `${header}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
     }
 
-    _roadmapTreeHtml(nodes, { statusLabel, lineById, blurFuture }) {
+    _roadmapTreeHtml(nodes, { statusLabel, lineById, blurFuture, filterLine = 'all', selectedId = null, crossLinks = [] }) {
         if (!Array.isArray(nodes) || !nodes.length) return '';
         const nodeW = 150, nodeH = 58, gapX = 16, gapY = 62, padX = 14, padY = 12;
         const orderValues = [...new Set(nodes.map((n) => Number(n.order) || 0))].sort((a, b) => a - b);
@@ -497,35 +502,86 @@ class AutoDirectorUI {
                 y: padY + rowIndex * (nodeH + gapY),
             }));
         });
-        const edges = [];
-        for (const n of nodes) {
-            const child = pos.get(n.id);
-            if (!child) continue;
-            for (const fromId of (n.fromNodeIds || [])) {
-                const parent = pos.get(fromId);
-                if (!parent) continue;
-                const x1 = parent.x + nodeW / 2, y1 = parent.y + nodeH;
-                const x2 = child.x + nodeW / 2, y2 = child.y;
-                edges.push(`<path class="ad-tree-edge" d="M ${x1} ${y1} C ${x1} ${y1 + gapY / 2}, ${x2} ${y2 - gapY / 2}, ${x2} ${y2}"/>`);
-            }
+        const forward = new Map();
+        const reverse = new Map();
+        for (const n of nodes) { forward.set(n.id, new Set()); reverse.set(n.id, new Set()); }
+        const addEdge = (fromId, toId) => {
+            if (!fromId || !toId || fromId === toId || !forward.has(fromId) || !forward.has(toId)) return;
+            forward.get(fromId).add(toId);
+            reverse.get(toId).add(fromId);
+        };
+        for (const n of nodes) for (const fromId of n.fromNodeIds || []) addEdge(fromId, n.id);
+        for (const link of crossLinks || []) addEdge(link.fromId, link.toId);
+        const selectedChain = new Set();
+        if (selectedId && forward.has(selectedId)) {
+            selectedChain.add(selectedId);
+            const walk = (start, dir) => {
+                const stack = [start];
+                const seen = new Set([start]);
+                while (stack.length) {
+                    const id = stack.pop();
+                    for (const next of dir.get(id) || []) {
+                        if (seen.has(next)) continue;
+                        seen.add(next);
+                        selectedChain.add(next);
+                        stack.push(next);
+                    }
+                }
+            };
+            walk(selectedId, forward);
+            walk(selectedId, reverse);
         }
+        const dimMap = new Map();
+        for (const n of nodes) {
+            const lineOk = filterLine === 'all' || (n.lineIds || []).includes(filterLine) || (n.lineIds || []).length >= 2;
+            const chainOk = !selectedId || selectedChain.has(n.id);
+            dimMap.set(n.id, selectedId ? !chainOk : !lineOk);
+        }
+        const edges = [];
+        const addPath = (fromId, toId, cls, title, marker) => {
+            const parent = pos.get(fromId);
+            const child = pos.get(toId);
+            if (!parent || !child) return;
+            const x1 = parent.x + nodeW / 2, y1 = parent.y + nodeH;
+            const x2 = child.x + nodeW / 2, y2 = child.y;
+            const dim = dimMap.get(fromId) || dimMap.get(toId) ? ' ad-tree-dim' : '';
+            edges.push(`<path class="ad-tree-edge ${cls}${dim}" d="M ${x1} ${y1} C ${x1} ${y1 + gapY / 2}, ${x2} ${y2 - gapY / 2}, ${x2} ${y2}" ${marker ? 'marker-end="url(#ad-tree-arrow)"' : ''}><title>${esc(title || '关联')}</title></path>`);
+        };
+        for (const n of nodes) for (const fromId of n.fromNodeIds || []) addPath(fromId, n.id, 'ad-tree-link', '路线连接', false);
+        for (const link of crossLinks || []) addPath(link.fromId, link.toId, 'ad-tree-cross', link.label || '跨线关联', true);
         const cards = nodes.map((n) => {
             const at = pos.get(n.id);
             if (!at) return '';
             const dots = (n.lineIds || []).map((id) => `<span class="ad-tree-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
             const status = statusLabel[n.status] || n.status || 'forecast';
             const open = this.local.roadmapOpenId === n.id;
-            const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : ''].filter(Boolean).join(' · ');
-            return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
+            const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : ''].filter(Boolean).join(' · ');
+            return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''} ${dimMap.get(n.id) ? 'ad-tree-dim' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
                 <span class="ad-tree-top">${dots}<span class="ad-tree-title">${esc(n.title)}</span></span>
                 <span class="ad-tree-meta">${esc(meta)}</span>
             </button>`;
         }).join('');
-        return `<div class="ad-tree-caption">路线图概览 · 点击节点展开详情${blurFuture ? '（未来节点标题仍可见，摘要已遮罩）' : ''}</div>
+        return `<div class="ad-tree-caption">路线图概览 · 点击节点查看因果链${filterLine !== 'all' ? ' · 已高亮所选线路与交汇节点' : ''}${blurFuture ? '（未来节点标题仍可见，摘要已遮罩）' : ''}</div>
             <div class="ad-tree-wrap"><div class="ad-tree" style="width:${innerW}px;height:${innerH}px">
-                <svg class="ad-tree-edges" width="${innerW}" height="${innerH}" viewBox="0 0 ${innerW} ${innerH}" aria-hidden="true">${edges.join('')}</svg>
+                <svg class="ad-tree-edges" width="${innerW}" height="${innerH}" viewBox="0 0 ${innerW} ${innerH}" aria-hidden="true">
+                    <defs><marker id="ad-tree-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 Z" class="ad-tree-arrow"/></marker></defs>
+                    ${edges.join('')}
+                </svg>
                 ${cards}
             </div></div>`;
+    }
+
+    _roadmapAdjacency(roadmap) {
+        const forward = new Map();
+        const reverse = new Map();
+        for (const n of roadmap?.nodes || []) { forward.set(n.id, new Set()); reverse.set(n.id, new Set()); }
+        const add = (fromId, toId) => {
+            if (!fromId || !toId || fromId === toId || !forward.has(fromId) || !forward.has(toId)) return;
+            forward.get(fromId).add(toId); reverse.get(toId).add(fromId);
+        };
+        for (const n of roadmap?.nodes || []) for (const id of n.fromNodeIds || []) add(id, n.id);
+        for (const l of roadmap?.crossLinks || []) add(l.fromId, l.toId);
+        return { forward, reverse };
     }
 
     _roadmapHtml() {
@@ -546,6 +602,7 @@ class AutoDirectorUI {
             .filter((n) => filter === 'all' || (n.lineIds || []).includes(filter))
             .sort((a, b) => a.order - b.order);
         const mergeCount = visibleNodes.filter((n) => (n.lineIds || []).length >= 2).length;
+        const adjacency = this._roadmapAdjacency(rm);
         const nodeHtml = visibleNodes.length ? visibleNodes.map((n) => {
             const isPast = n.status === 'past';
             const isOpen = this.local.roadmapOpenId === n.id;
@@ -555,14 +612,24 @@ class AutoDirectorUI {
             const fromLabel = sources.length > 1
                 ? `<div class="ad-rm-from ad-rm-merge">交汇自：${esc(sources.join(' + '))}</div>`
                 : (sources.length === 1 ? `<div class="ad-rm-from">来自：${esc(sources[0])}</div>` : '');
-            const actions = isPast ? '' : `<div class="ad-rm-actions">
+            const upIds = [...(adjacency.reverse.get(n.id) || [])].map((id) => nodeMap.get(id)).filter(Boolean);
+            const downIds = [...(adjacency.forward.get(n.id) || [])].map((id) => nodeMap.get(id)).filter(Boolean);
+            const linkPills = [
+                ...upIds.map((u) => `<button type="button" class="ad-link-pill" data-ad-action="roadmap-jump" data-id="${esc(u.id)}">上游：${esc(u.title)}</button>`),
+                ...downIds.map((d) => `<button type="button" class="ad-link-pill" data-ad-action="roadmap-jump" data-id="${esc(d.id)}">下游：${esc(d.title)}</button>`),
+            ].join('');
+            const staleDown = downIds.some((d) => d.status === 'forecast' && d.stale && !d.locked);
+            const actions = isPast
+                ? (isOpen && staleDown ? '<div class="ad-rm-actions"><button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button></div>' : '')
+                : `<div class="ad-rm-actions">
                 ${isEditing ? `
                     <input type="text" class="ad-input" data-ad-field="roadmap-title" data-ad-focus="roadmap-title-${esc(n.id)}" data-ad-id="${esc(n.id)}" maxlength="30" value="${esc(this._fieldValue(`roadmap-title-${n.id}`, n.title))}" placeholder="节点标题">
-                    <textarea class="ad-input" data-ad-field="roadmap-spoiler" data-ad-focus="roadmap-spoiler-${esc(n.id)}" data-ad-id="${esc(n.id)}" rows="2" maxlength="80" placeholder="简短剧情摘要">${esc(this._fieldValue(`roadmap-spoiler-${n.id}`, n.spoiler || ''))}</textarea>
+                    <textarea class="ad-input" data-ad-field="roadmap-spoiler" data-ad-focus="roadmap-spoiler-${esc(n.id)}" data-ad-id="${esc(n.id)}" rows="2" maxlength="80" placeholder="简短剧情摘要">${esc(this._fieldValue(`roadmap-spoiler-${n.id}`, this._roadmapText(n, 'spoiler')))}</textarea>
                     <button type="button" class="ad-mini" data-ad-action="roadmap-edit-done">完成</button>
                 ` : `
                     ${n.locked ? '' : `<button type="button" class="ad-mini" data-ad-action="roadmap-edit" data-id="${esc(n.id)}">编辑</button>`}
                     ${n.status === 'forecast' && !n.locked ? `<button type="button" class="ad-mini" data-ad-action="roadmap-reroll-node" data-id="${esc(n.id)}">重骰节点</button>` : ''}
+                    ${staleDown ? '<button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button>' : ''}
                     <button type="button" class="ad-mini" data-ad-action="roadmap-lock" data-id="${esc(n.id)}">${n.locked ? '解锁' : '锁定'}</button>
                     <button type="button" class="ad-mini" data-ad-action="roadmap-discuss" data-id="${esc(n.id)}">讨论调整</button>
                 `}
@@ -572,10 +639,11 @@ class AutoDirectorUI {
                 <div class="ad-rm-body">
                     <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
                         <span class="ad-rm-title">${esc(n.title)}</span>
-                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                     </button>
                     ${fromLabel}
-                    <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(n.spoiler || '尚未展开')}</p>
+                    ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
+                    <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(this._roadmapText(n, 'spoiler') || '尚未展开')}</p>
                     ${isOpen ? actions : ''}
                 </div>
             </article>`;
@@ -585,7 +653,10 @@ class AutoDirectorUI {
             ${allNodes.length ? '' : `<button type="button" class="ad-btn" data-ad-action="bootstrap-roadmap" ${this.view.busyKind === 'deep' ? 'disabled' : ''}>${this.view.busyKind === 'deep' ? '正在精读并生成路线图…' : '开始精读并生成路线图'}</button>`}
         </div>`;
 
-        const treeHtml = this._roadmapTreeHtml(visibleNodes, { statusLabel, lineById, blurFuture });
+        const treeHtml = this._roadmapTreeHtml(allNodes, {
+            statusLabel, lineById, blurFuture, filterLine: filter,
+            selectedId: this.local.roadmapOpenId, crossLinks: rm.crossLinks || [],
+        });
 
         const ai = hot.arc.authorIntent || {};
         const fit = hot.arc.customFit || {};
@@ -619,6 +690,7 @@ class AutoDirectorUI {
                 <div class="ad-roadmap-filters">${legend}</div>
                 <label class="ad-check"><input type="checkbox" data-ad-toggle="spoilerBlur" ${settings.spoilerBlur ? 'checked' : ''}><span>隐藏未来剧透</span></label>
                 <span class="ad-inline-actions">
+                    <button type="button" class="ad-btn ad-btn-small" data-ad-action="roll-random-event" ${this.view.busyKind || !settings.enabled ? 'disabled' : ''}>随机事件</button>
                     <button type="button" class="ad-btn ad-btn-small" data-ad-action="reroll-roadmap-future" ${this.view.busyKind ? 'disabled' : ''}>重骰后续</button>
                     ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
                 </span>
@@ -962,11 +1034,22 @@ class AutoDirectorUI {
                 this.local.roadmapLine = value || 'all';
                 this._renderDrawer();
                 break;
-            case 'roadmap-toggle':
+            case 'roadmap-toggle': {
+                const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);
+                if (node && this.local.roadmapLine !== 'all' && !(node.lineIds || []).includes(this.local.roadmapLine) && (node.lineIds || []).length < 2) this.local.roadmapLine = 'all';
                 this.local.roadmapOpenId = this.local.roadmapOpenId === id ? null : id;
                 if (this.local.roadmapOpenId !== id) this.local.roadmapEditId = null;
                 this._renderDrawer();
                 break;
+            }
+            case 'roadmap-jump': {
+                const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);
+                if (node && this.local.roadmapLine !== 'all' && !(node.lineIds || []).includes(this.local.roadmapLine) && (node.lineIds || []).length < 2) this.local.roadmapLine = 'all';
+                this.local.roadmapOpenId = id;
+                this.local.roadmapEditId = null;
+                this._renderDrawer();
+                break;
+            }
             case 'roadmap-edit':
                 this.local.roadmapOpenId = id;
                 this.local.roadmapEditId = id;
@@ -989,6 +1072,12 @@ class AutoDirectorUI {
                 break;
             }
             case 'reroll-roadmap-future': this._run(c.rerollRoadmapFuture()); break;
+            case 'reroll-roadmap-downstream': this._run(c.rerollRoadmapDownstream()); break;
+            case 'roll-random-event': {
+                const lineId = this.local.roadmapLine && this.local.roadmapLine !== 'all' ? this.local.roadmapLine : null;
+                this._run(c.drawRandomEvent({ lineId, manual: true }));
+                break;
+            }
             case 'undo-roadmap': c.undoRoadmapChange(); break;
             case 'confirm-pref': c.confirmPreferenceItem(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
             case 'pin-pref': c.togglePreferencePin(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;

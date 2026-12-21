@@ -6,7 +6,7 @@ import {
     repairJson, applyDirectorPatches, undoDirectorPatches, normalizeChoice, normalizeChoices, normalizeCheck,
     SNAPSHOT_VERSION, SNAPSHOT_BUDGET_BYTES, LIMITS, ROADMAP_LIMITS,
     normalizeRoadmap, archiveRoadmapPast, roadmapForecastCount, shouldExtendRoadmap, rerollRoadmapNode, rerollRoadmapFuture,
-    makeRoadmapUndo, undoRoadmap, ensureCharacterRoutes, applyRoadmapForecastPlan,
+    makeRoadmapUndo, undoRoadmap, ensureCharacterRoutes, applyRoadmapForecastPlan, normalizeEventCard,
 } from '../src/schema.js';
 import {
     TEMPLATES, TEMPLATE_CATEGORIES, INTIMATE_MATRIX, BASE_WEIGHTS, getTemplateWeights, drawIntimateVariation,
@@ -22,7 +22,7 @@ import {
     applyDirectorResponse, applyTurnDecision, postGenerationUpdate, canAutoContinue, decideTurnRoll, buildActorPrompt,
     isActorPromptClean, sanitizeActorCue, sanitizeChoices, applyChoiceToDraft, findLatestSnapshot, evaluateIntimateRest,
     resolveCastFocus, shouldRunDirector, getEventCandidates, getEventDeficits, needsEventRefill, appendEventCards,
-    getAutoTurnLimit, buildTemplateVars, makeFallbackCue, isShortInput, readMessageSnapshot,
+    getAutoTurnLimit, buildTemplateVars, makeFallbackCue, isShortInput, readMessageSnapshot, rollCharacterRandomEvent,
 } from '../src/engine.js';
 import {
     detectRiskCheck, synthesizeAlwaysCheck, resolveCheck, evaluateChance, rollD100, isSubstantiveInput,
@@ -187,7 +187,7 @@ test('choice/settings normalization keeps visible text short and valid', () => {
     assert.equal(s.memorySources.deepReadMaxChars, 24000);
 });
 
-test('fitSnapshot keeps the hot snapshot within 3.5KB even when bloated', () => {
+test('fitSnapshot keeps the hot snapshot within the configured 8KB budget even when bloated', () => {
     const bloated = makeHot({
         castOverride: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`角色${i}`, cast({ memo: ['一段十二字以内的记忆'.repeat(2), '第二条记忆', '第三条记忆', '第四条记忆', '第五条记忆'], aspects: ['反差侧面一', '反差侧面二', '反差侧面三'] })])),
         l1: L1().map((n) => ({ ...n, goal: `${n.goal}${'很长的目标描述'.repeat(6)}` })),
@@ -1617,7 +1617,7 @@ test('v8 roadmap is extraction-only: no route before reading, tree branches per 
     assert.equal(shouldExtendRoadmap(rm, { driftDetected: true }), true);
 });
 
-test('v8 roadmap reroll protects past/current/locked, avoids same branch seed, marks later stations stale and supports undo', () => {
+test('v8 roadmap reroll protects past/current/locked, avoids same branch seed, marks only linked downstream forecast stale and supports undo', () => {
     const base = normalizeRoadmap({
         lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:A', type: 'char', label: 'A' }],
         nodes: [
@@ -1637,17 +1637,21 @@ test('v8 roadmap reroll protects past/current/locked, avoids same branch seed, m
     assert.equal(rerolled.rejected.title, '未来一');
     assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'past').title, '旧事');
     assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'cur').title, '现在');
-    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'f1').title, '新的转折');
-    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'f1').branchSeed, 'new');
-    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'f2').stale, true);
+    const rerolledNode = rerolled.roadmap.nodes.find((n) => n.title === '新的转折');
+    assert.ok(rerolledNode);
+    assert.notEqual(rerolledNode.id, 'f1');
+    assert.equal(rerolledNode.branchSeed, 'new');
+    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'f2').stale, false, 'unrelated later forecast must not be marked stale');
     assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'fl').title, '锁定的未来');
 
     const whole = rerollRoadmapFuture({ roadmap: base, seeds: [{ key: 'a', title: '整段甲', hint: '甲' }, { key: 'b', title: '整段乙', hint: '乙' }], now: 200 });
     assert.equal(whole.ok, true);
     assert.equal(whole.roadmap.nodes.find((n) => n.id === 'past').title, '旧事');
     assert.equal(whole.roadmap.nodes.find((n) => n.id === 'cur').title, '现在');
-    assert.equal(whole.roadmap.nodes.find((n) => n.id === 'f1').title !== '未来一', true);
-    assert.equal(whole.roadmap.nodes.find((n) => n.id === 'f2').title !== '旧未来二', true);
+    assert.equal(whole.roadmap.nodes.find((n) => n.id === 'f1'), undefined);
+    assert.equal(whole.roadmap.nodes.find((n) => n.id === 'f2'), undefined);
+    assert.ok(whole.roadmap.nodes.some((n) => n.title === '整段甲'));
+    assert.ok(whole.roadmap.nodes.some((n) => n.title === '整段乙'));
     assert.equal(whole.roadmap.nodes.find((n) => n.id === 'fl').title, '锁定的未来');
     assert.equal(whole.rejected.length, 2);
 
@@ -1943,4 +1947,199 @@ test('swipe eviction: missing current-swipe snapshot skips the floor and never f
     const found = findLatestSnapshot([previous, swipeMessage]);
     assert.equal(found?.index, 0);
     assert.equal(found?.snapshot.arc.l0, 'previous-floor');
+});
+
+test('fitSnapshot 8KB preserves six lanes, cast, queue and recentEvents with crossLinks', () => {
+    const names = ['甲', '乙', '丙', '丁', '戊', '己'];
+    const cast = Object.fromEntries(names.map((n) => [n, {
+        rel: 'tangle', aff: 50, guard: 70, gate: '关键选择时表态并承担后果', gateMet: false,
+        voice: { speech: '短句，先观察再回应', coreDrive: '守住位置与秘密', taboo: '不公开示弱', contrast: '外硬内软' },
+        flaw: '越在乎越刻薄', crack: 1, truth: '曾做过无法挽回的选择', actorMask: '冷静克制', vibe: '紧绷克制', memo: ['m1', 'm2'], aspects: ['a1'],
+    }]));
+    const lines = [{ id: 'main', type: 'main', label: '主线', color: '#e2a856' },
+        ...names.map((n, i) => ({ id: `char:${n}`, type: 'char', label: n, color: ['#7aa8e8', '#e9a4c6', '#8fd3b0', '#e2c070', '#b9a4e8', '#e58f7a'][i] }))];
+    let order = 1;
+    const nodes = [];
+    for (const n of names) nodes.push({
+        id: `p${order}`, order: order++, title: `${n}的过去节点`, spoiler: `${n}已发生的关键事件摘要`, status: 'past',
+        lineIds: ['main', `char:${n}`], origin: 'extract', fromNodeIds: order === 1 ? [] : [`p${order - 1}`], locked: false, stale: false, branchSeed: '旧种子', triggerHint: '旧触发',
+    });
+    nodes.push({
+        id: 'cur', order: order++, title: '当前交汇节点', spoiler: '当前核心场景与选择', status: 'current',
+        lineIds: ['main', ...names.map((n) => `char:${n}`)], origin: 'extract', fromNodeIds: ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'], locked: false, stale: false, branchSeed: '当前', triggerHint: '当前触发',
+    });
+    for (let i = 0; i < 6; i++) nodes.push({
+        id: `f${i}`, order: order++, title: `未来${i}节点`, spoiler: '未来可能发生的情节转折', status: 'forecast',
+        lineIds: ['main', `char:${names[i % 6]}`], origin: 'director', fromNodeIds: i < 3 ? ['cur'] : [`f${i - 3}`], locked: false, stale: false, branchSeed: '未来', triggerHint: '未来触发',
+    });
+    const crossLinks = [
+        { id: 'x1', fromId: 'p1', toId: 'f2', kind: 'cross', label: '跨线1' },
+        { id: 'x2', fromId: 'p2', toId: 'f3', kind: 'cross', label: '跨线2' },
+        { id: 'x3', fromId: 'p3', toId: 'f4', kind: 'cross', label: '跨线3' },
+        { id: 'x4', fromId: 'p4', toId: 'f5', kind: 'cross', label: '跨线4' },
+        { id: 'x5', fromId: 'cur', toId: 'f0', kind: 'cross', label: '跨线5' },
+        { id: 'x6', fromId: 'cur', toId: 'f1', kind: 'cross', label: '跨线6' },
+    ];
+    const raw = {
+        v: 8, castFocus: 'ensemble', cast,
+        arc: {
+            authorIntent: { premise: '测试用主线前提', tone: '悬疑慢热', hookSeeds: ['未解钩子1', '未解钩子2', '未解钩子3'], locked: false },
+            l0: '当前故事起点', endgame: '终局目标', doom: 30, act: 2, secrets: ['幕后秘密1', '幕后秘密2', '幕后秘密3'],
+            l1: [1, 2, 3, 4].map((i) => ({ id: `a${i}`, act: i, goal: '四幕目标', done: false, locked: false, stale: false })),
+            l2: [1, 2, 3].map((i) => ({ id: `n${i}`, text: '当前幕节点', done: false, locked: false })),
+            customFit: { tropeBlend: '题材融合', coreTwist: '核心转折', pacingStyle: '节奏适中', castAngle: '角色反差', surpriseSlot: '意外留白', locked: false },
+        },
+        roadmap: { lines, nodes, crossLinks },
+        antiRepeat: {
+            recentScenes: Array.from({ length: 5 }, (_, i) => ({ mode: 'daily', loc: `地点${i}`, activity: `活动${i}`, register: '克制' })),
+            recentIntimate: Array.from({ length: 4 }, (_, i) => ({ trigger: `触发${i}`, loc: `地点${i}`, dynamic: '拉扯', pace: '中', emotionShift: '变化', afterglow: '余韵' })),
+            recentEvents: names.map((char, i) => ({ id: `e${i}`, char, axis: 'flaw', turn: i })),
+        },
+        threads: [1, 2, 3].map((i) => ({ id: `t${i}`, act: 1, stage: 'plant', ttl: 3, note: '线程备注' })),
+        queue: [1, 2, 3].map(() => ({ type: 'tease', cue: '摄影机动作与台词意图', stop: false })),
+        choices: [1, 2, 3, 4].map((i) => ({ label: `选项${i}`, text: '玩家具体动作', tone: 'soft', check: { enabled: true, domain: 'social', target: '甲', label: '判定', dc: 55, stakes: '失败代价' } })),
+        pendingCheck: { enabled: true, domain: 'social', target: '甲', label: '判定', dc: 55, stakes: '代价' },
+        lastRoll: { id: 'r1', d100: 55, outcome: 'success', domain: 'social', label: '判定', target: '甲', dc: 55, at: 1 },
+        offscreen: '幕后发生的事', wish: '愿望', optionalReplies: ['a', 'b'],
+    };
+    const before = normalizeHotState(raw);
+    assert.ok(snapshotBytes(before) > SNAPSHOT_BUDGET_BYTES, 'fixture must exceed the 8KB budget');
+    assert.equal(before.roadmap.crossLinks.length, 6);
+    const fitted = fitSnapshot(raw);
+    assert.ok(snapshotBytes(fitted) <= SNAPSHOT_BUDGET_BYTES, `fitted snapshot is ${snapshotBytes(fitted)} bytes`);
+    assert.equal(fitted.roadmap.lines.length, 7);
+    assert.equal(fitted.roadmap.nodes.length, 13);
+    assert.equal(fitted.roadmap.crossLinks.length, 6);
+    assert.equal(Object.keys(fitted.cast).length, 6);
+    assert.equal(fitted.queue.length, 3);
+    assert.equal(fitted.antiRepeat.recentEvents.length, 6);
+    assert.ok(fitted.antiRepeat.recentScenes.length >= 1);
+    assert.ok(fitted.arc.l2.length >= 1);
+});
+
+test('character events: purity guards block outsiders/cross links, active-steal locks protagonist active, exclusions and recent cooldown filter, fallback binds real cast', () => {
+    const policy = compileTastePolicy(normalizeTaste({
+        tropes: [
+            { tag: '纯爱一对一', perspective: 'mutual', polarity: 'prefer' },
+            { tag: '主动截胡', perspective: 'protagonist_active', polarity: 'prefer' },
+        ],
+        exclusions: [
+            { tag: '第三者', perspective: 'neutral', polarity: 'avoid' },
+            { tag: '主角被绿', perspective: 'protagonist_victim', polarity: 'avoid' },
+        ],
+    }), {});
+    assert.equal(policy.oneOnOne, true);
+    assert.equal(policy.forbiddenThirdParty, true);
+    assert.equal(policy.allowActiveSteal, true);
+    assert.equal(policy.victimPerspectiveExcluded, true);
+    const deck = [
+        { id: 'cross', cat: 'bond', act: [1], hook: '跨线两人场景', linkTarget: 'cross', ownerChars: ['林晚'], traitAxis: 'contrast', tags: [], used: false },
+        { id: 'third', cat: 'bond', act: [1], hook: '陌生人与她擦肩', linkTarget: 'main', ownerChars: ['路人'], traitAxis: 'contrast', tags: [], used: false },
+        { id: 'recent', cat: 'bond', act: [1], hook: '同类试探场景', linkTarget: 'main', ownerChars: ['林晚'], traitAxis: 'flaw', tags: [], used: false },
+        { id: 'passive', cat: 'bond', act: [1], hook: '主角被绿的场面', linkTarget: 'main', ownerChars: ['林晚'], traitAxis: 'contrast', tags: [], used: false },
+        { id: 'active', cat: 'bond', act: [1], hook: '主角主动截胡的场面', linkTarget: 'main', ownerChars: ['林晚'], traitAxis: 'contrast', tags: [], used: false },
+        { id: 'keep', cat: 'bond', act: [1], hook: '两人在客厅试探', linkTarget: 'main', ownerChars: ['林晚'], traitAxis: 'contrast', tags: [], used: false },
+    ];
+    const picked = getEventCandidates(deck, {
+        act: 1, limit: 10, rng: () => 0.2, focus: 'solo', tastePolicy: policy,
+        castNames: ['林晚'], recentEvents: [{ id: 'e0', char: '林晚', axis: 'flaw', turn: 4 }],
+    });
+    const ids = picked.map((e) => e.id);
+    assert.equal(ids.includes('cross'), false);
+    assert.equal(ids.includes('third'), false);
+    assert.equal(ids.includes('recent'), false);
+    assert.equal(ids.includes('passive'), false);
+    assert.equal(ids.includes('active'), true);
+    assert.equal(ids.includes('keep'), true);
+
+    const hot = makeHot({ castOverride: { 林晚: cast() }, castFocus: 'solo' });
+    const cold = baseCold({ eventDeck: [] });
+    const fallback = rollCharacterRandomEvent({
+        hot, cold, settings: quietSettings(), focus: 'solo', characterName: '林晚', rng: () => 0.1, turn: 3,
+    });
+    assert.ok(fallback);
+    assert.equal(fallback.fromFallback, true);
+    assert.deepEqual(fallback.ownerChars, ['林晚']);
+    assert.match(fallback.card.hook, /林晚/);
+    assert.ok(fallback.card.traitAxis);
+    assert.ok(fallback.cold.eventDeck.some((e) => e.id === fallback.card.id));
+    assert.ok(fallback.cue && fallback.cue.eventId === fallback.card.id);
+
+    const risky = normalizeEventCard({
+        id: 'risky', cat: 'main', act: [1], hook: '幕后黑手是公爵，她真身是失踪的继承人，traitAxis=flaw', used: false,
+        ownerChars: ['林晚'], traitAxis: 'flaw', intensity: 'high', linkTarget: 'main',
+    });
+    const scrubbed = sanitizeActorCue(risky.hook, { hot, settings: quietSettings(), futureQueue: [], extraHidden: ['flaw'] });
+    assert.equal(scrubbed.includes('幕后黑手是公爵'), false);
+    assert.equal(scrubbed.includes('她真身是失踪的继承人'), false);
+    assert.equal(scrubbed.toLowerCase().includes('flaw'), false);
+});
+
+test('crossLinks normalize validates endpoints/topology, applyRoadmapForecastPlan filters invalid edges', () => {
+    const links = [
+        { id: 'bad-self', fromId: 'a', toId: 'a', label: 'self' },
+        { id: 'bad-back', fromId: 'c', toId: 'a', label: 'back' },
+        { id: 'bad-missing', fromId: 'a', toId: 'zzz', label: 'missing' },
+        ...Array.from({ length: 20 }, (_, i) => ({ id: `ok${i}`, fromId: 'a', toId: 'b', label: `label${i}` })),
+    ];
+    const rm = normalizeRoadmap({
+        lines: [{ id: 'main', type: 'main', label: '主线' }],
+        nodes: [
+            { id: 'a', order: 1, title: 'A', status: 'current', lineIds: ['main'], fromNodeIds: [] },
+            { id: 'b', order: 2, title: 'B', status: 'forecast', lineIds: ['main'], fromNodeIds: ['a'] },
+            { id: 'c', order: 3, title: 'C', status: 'forecast', lineIds: ['main'], fromNodeIds: ['b'] },
+        ],
+        crossLinks: links,
+    });
+    assert.equal(rm.crossLinks.length, 1);
+    assert.equal(rm.crossLinks[0].id, 'ok0');
+    assert.equal(makeRoadmapUndo(rm).before.crossLinks.length, 1);
+
+    const base = normalizeRoadmap({
+        lines: [{ id: 'main', type: 'main', label: '主线' }],
+        nodes: [
+            { id: 'cur', order: 1, title: '现在', status: 'current', lineIds: ['main'], fromNodeIds: [] },
+            { id: 'oldf', order: 2, title: '旧未来', status: 'forecast', lineIds: ['main'], fromNodeIds: ['cur'] },
+        ],
+        crossLinks: [{ id: 'keep', fromId: 'cur', toId: 'oldf', kind: 'cross', label: '保留' }],
+    });
+    const plan = applyRoadmapForecastPlan({
+        roadmap: base,
+        nodes: [{ id: 'newf', order: 2, title: '新未来', spoiler: '新', status: 'forecast', lineIds: ['main'], fromNodeIds: ['cur'] }],
+        crossLinks: [{ id: 'newlink', fromId: 'cur', toId: 'newf', kind: 'cross', label: '新' }, { id: 'dead', fromId: 'oldf', toId: 'newf', kind: 'cross', label: '死边' }],
+    });
+    assert.equal(plan.ok, true);
+    assert.equal(plan.roadmap.crossLinks.some((l) => l.toId === 'oldf'), false);
+    assert.equal(plan.roadmap.crossLinks.some((l) => l.id === 'newlink'), true);
+    assert.equal(plan.roadmap.crossLinks.some((l) => l.id === 'dead'), false);
+});
+
+test('rerollRoadmapNode BFS propagates only through fromNodeIds + crossLinks without touching unrelated or locked nodes', () => {
+    const base = normalizeRoadmap({
+        lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:A', type: 'char', label: 'A' }, { id: 'char:B', type: 'char', label: 'B' }],
+        nodes: [
+            { id: 'past', order: 1, title: '旧事', status: 'past', lineIds: ['main'], fromNodeIds: [], locked: true },
+            { id: 'cur', order: 2, title: '现在', status: 'current', lineIds: ['main'], fromNodeIds: ['past'] },
+            { id: 'a', order: 3, title: 'A线未来', status: 'forecast', lineIds: ['main', 'char:A'], fromNodeIds: ['cur'], branchSeed: 'a' },
+            { id: 'b', order: 4, title: 'B线未来', status: 'forecast', lineIds: ['main', 'char:B'], fromNodeIds: ['cur'], branchSeed: 'b' },
+            { id: 'c', order: 5, title: 'A线下游', status: 'forecast', lineIds: ['main', 'char:A'], fromNodeIds: ['a'], branchSeed: 'c' },
+            { id: 'd', order: 6, title: '跨线下游', status: 'forecast', lineIds: ['main', 'char:B'], fromNodeIds: ['b'], branchSeed: 'd' },
+            { id: 'e', order: 7, title: 'A线更下游', status: 'forecast', lineIds: ['main', 'char:A'], fromNodeIds: ['c'], branchSeed: 'e' },
+            { id: 'lock', order: 8, title: '锁定下游', status: 'forecast', lineIds: ['main', 'char:A'], fromNodeIds: ['a'], locked: true },
+        ],
+        crossLinks: [{ id: 'xa', fromId: 'a', toId: 'd', kind: 'cross', label: '跨线' }],
+    });
+    const res = rerollRoadmapNode({ roadmap: base, nodeId: 'a', seed: { key: 'newa', title: '新的A', hint: '新的代价' }, now: 100 });
+    assert.equal(res.ok, true);
+    const byId = Object.fromEntries(res.roadmap.nodes.map((n) => [n.id, n]));
+    assert.equal(byId.past.status, 'past');
+    assert.equal(byId.cur.status, 'current');
+    assert.equal(byId.b.stale, false);
+    assert.equal(byId.c.stale, true);
+    assert.equal(byId.d.stale, true);
+    assert.equal(byId.e.stale, true);
+    assert.equal(byId.lock.stale, false);
+    assert.ok(byId.c.rippleReason);
+    assert.equal(res.roadmap.crossLinks.find((l) => l.id === 'xa').fromId, res.nodeId);
+    assert.notEqual(res.nodeId, 'a');
 });

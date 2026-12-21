@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import { normalizeTaste, compileTastePolicy, reconcileBehaviorDigest, textSig } from '../src/taste.js';
 import { normalizeHotState } from '../src/schema.js';
+import { needsEventRefill } from '../src/engine.js';
 
 register('./mock-loader.mjs', import.meta.url);
 const { AutoDirectorApp } = await import('../src/index.js');
@@ -201,8 +202,9 @@ test('controller mock: roadmap reroll goes through the lightweight LLM plan, not
     assert.ok(call);
     assert.match(call.prompt, /branchSeed/);
     assert.match(call.prompt, /已拒绝/);
-    const node = app.hot.roadmap.nodes.find((n) => n.id === 'f1');
-    assert.equal(node.title, '新未来');
+    const node = app.hot.roadmap.nodes.find((n) => n.title === '新未来');
+    assert.ok(node);
+    assert.notEqual(node.id, 'f1');
     assert.equal(node.origin, 'reroll');
     assert.equal(app.cold.rejectedDrafts.some((d) => d.title === '午夜的试探'), true);
 });
@@ -491,4 +493,87 @@ test('controller mock: run logs keep full long inputs/outputs past the old 8000-
     assert.equal(log.input.length, 20000);
     assert.equal(log.output.length, 16000);
     assert.ok(mock.coldWrites > 0);
+});
+
+test('controller mock: deep read → random event graph → cue used on finalize → reroll ripple → downstream reroll', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        worldEntries: [{ uid: 'w1', world: '旧钟楼', key: ['钟楼', '钥匙'], content: '旧钟楼在午夜停摆，钥匙被调换。', comment: '', constant: false, disable: false, order: 1, position: 0 }],
+        chat: baseChat(),
+    });
+    mock.llmHandler = (req) => {
+        if (req.purpose === 'spine') return JSON.stringify(spineFixture());
+        if (req.purpose === 'events') return JSON.stringify({ newEvents: [] });
+        if (req.purpose === 'roadmap') {
+            if (req.prompt.includes('联动重骰下游')) return JSON.stringify({ seeds: [{ branchSeed: 'down', title: '下游新节点', spoiler: '下游新摘要' }], crossLinks: [] });
+            return JSON.stringify({ branchSeed: 'new-key', title: '新未来', spoiler: '新摘要' });
+        }
+        throw new Error('unexpected purpose ' + req.purpose);
+    };
+    const app = new AutoDirectorApp();
+    app.start();
+    assert.equal(await app.runDeepRead({ reread: false }), true);
+    const rm = app.hot.roadmap;
+    const nextRoadmap = normalizeHotState({
+        ...app.hot,
+        roadmap: {
+            ...rm,
+            nodes: [...rm.nodes,
+                { id: 'f2', order: 3, title: '下游节点', spoiler: '受上游影响的节点', status: 'forecast', lineIds: ['main', 'char:林晚'], origin: 'extract', fromNodeIds: ['f1'], branchSeed: 'down-old', locked: false, stale: false },
+                { id: 'unrelated', order: 4, title: '无关节点', spoiler: '不相关', status: 'forecast', lineIds: ['main'], origin: 'extract', fromNodeIds: ['st1'], branchSeed: 'other', locked: false, stale: false },
+                { id: 'flock', order: 5, title: '锁定节点', spoiler: '锁定', status: 'forecast', lineIds: ['main', 'char:林晚'], origin: 'extract', fromNodeIds: ['f1'], branchSeed: 'locked', locked: true, stale: false },
+            ],
+            crossLinks: [{ id: 'x-ripple', fromId: 'f1', toId: 'f2', kind: 'cross', label: '联动' }],
+        },
+    }).roadmap;
+    app.hot = app.fitHot({ ...app.hot, roadmap: nextRoadmap });
+    app.cold.eventDeck = [{
+        id: 'ev_rand', cat: 'bond', act: [1], hook: '林晚在旧钟楼主动试探', used: false,
+        ownerChars: ['林晚'], traitAxis: 'flaw', intensity: 'high', linkTarget: 'main', tags: ['截胡'],
+    }];
+    const drawn = app.drawRandomEvent({ manual: true, characterName: '林晚', turn: 1, rng: () => 0.2 });
+    assert.ok(drawn);
+    assert.equal(drawn.card.id, 'ev_rand');
+    assert.equal(drawn.graphAdded, true);
+    const eventNode = app.hot.roadmap.nodes.find((n) => n.origin === 'random_event');
+    assert.ok(eventNode);
+    assert.ok(app.hot.roadmap.crossLinks.some((l) => l.toId === eventNode.id));
+    assert.ok(app.hot.queue.some((c) => c.eventId === 'ev_rand'));
+    assert.equal(app.cold.eventDeck.find((e) => e.id === 'ev_rand').used, false, 'queued event must not be consumed yet');
+
+    app.prepareTurn('normal');
+    assert.equal(app.pendingTurn.cueEventId, 'ev_rand');
+    mock.chat.push({ is_user: false, is_system: false, mes: '林晚把钥匙扣在掌心，先开口试探。', send_date: '3', extra: {}, swipe_id: 0, swipe_info: [{}] });
+    await app.finalizeMessage(mock.chat.length - 1, 'normal');
+    assert.equal(app.cold.eventDeck.find((e) => e.id === 'ev_rand').used, true, 'event is consumed only after its cue is finalized');
+    assert.ok(app.hot.antiRepeat.recentEvents.some((e) => e.id === 'ev_rand' && e.char === '林晚'));
+    assert.equal(needsEventRefill(app.cold.eventDeck, { act: 1, threshold: 5, focus: 'solo' }), true, 'used event must create a refill deficit');
+    assert.equal(app.maybeAutoRandomEvent({ turn: 2, rng: () => 0 }), null, 'auto event must respect the two-turn cooldown');
+
+    assert.equal(await app.rerollRoadmapStation('f1'), true);
+    assert.ok(app.hot.roadmap.nodes.some((n) => n.id === 'f2' && n.stale === true), 'downstream is stale after linked reroll');
+    assert.equal(app.hot.roadmap.nodes.find((n) => n.id === 'unrelated').stale, false);
+    assert.equal(app.hot.roadmap.nodes.find((n) => n.id === 'flock').stale, false);
+    assert.equal(await app.rerollRoadmapDownstream(), true);
+    assert.ok(app.hot.roadmap.nodes.some((n) => n.title === '下游新节点'));
+    assert.equal(app.hot.roadmap.nodes.some((n) => n.id === 'f2'), false);
+    assert.equal(app.hot.roadmap.nodes.some((n) => n.stale === true), false);
+    assert.ok(mock.calls.some((c) => c.purpose === 'roadmap' && c.prompt.includes('联动重骰下游')));
+    // Deleting the finalised turn rolls the hot anti-repeat state back to the
+    // previous snapshot, so the recent-event cooldown does not leak forward.
+    assert.ok(app.hot.antiRepeat.recentEvents.some((e) => e.id === 'ev_rand'));
+    mock.chat.pop();
+    app.onChatMutated();
+    assert.equal(app.hot.antiRepeat.recentEvents.length, 0);
+    app.settings.storyTone = 'twist';
+    app.hot.pace.flatStreak = 1;
+    app.cold.eventDeck.push({
+        id: 'ev_auto', cat: 'bond', act: [1], hook: '林晚在钟楼里被旧事逼问', used: false,
+        ownerChars: ['林晚'], traitAxis: 'contrast', intensity: 'high', linkTarget: 'main', tags: ['主动'],
+    });
+    const auto = app.maybeAutoRandomEvent({ turn: 10, rng: () => 0.01 });
+    assert.ok(auto);
+    assert.equal(auto.graphAdded, true);
+    assert.ok(app.hot.roadmap.nodes.some((n) => n.origin === 'random_event' && n.title.includes('林晚')));
 });

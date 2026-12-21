@@ -15,7 +15,7 @@ import {
     findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision,
     shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue,
     canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices,
-    makeFallbackCue, pickActor, evaluateIntimateRest,
+    makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent,
 } from './engine.js';
 import {
     buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
@@ -198,6 +198,7 @@ export class AutoDirectorApp {
             updateNotice: this.updateNotice,
             updateBusy: this.updateBusy,
             logs: this.cold?.runLog || [],
+            roadmapTexts: this.cold?.roadmapTexts || {},
             baiBaiAvailable: (() => {
                 try { return !!(globalThis.STBaiBaiBook && globalThis.STBaiBaiBook.apiVersion === 1); } catch { return false; }
             })(),
@@ -552,9 +553,9 @@ export class AutoDirectorApp {
         this.cold.turnsSinceProfile = reconciled.turnsSinceProfile;
         this.cold.turnsSinceLearn = reconciled.turnsSinceProfile;
         const found = findLatestSnapshot(chat);
-        this.hot = fitSnapshot(found ? found.snapshot : defaultHotState());
+        this.hot = this.fitHot(found ? found.snapshot : defaultHotState());
         this.hot.castFocus = resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
-        this.hot = fitSnapshot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
+        this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
         this.lastSnapshotFloor = found ? found.index : null;
         this.pendingTurn = null;
         this.preparedNonce = -1;
@@ -590,7 +591,7 @@ export class AutoDirectorApp {
     seedChoicesInMemory() {
         if (!this.settings.showChoicesBar) {
             if (this.hot.choices.length) {
-                this.hot = fitSnapshot({ ...this.hot, choices: [] });
+                this.hot = this.fitHot({ ...this.hot, choices: [] });
                 return true;
             }
             return false;
@@ -602,7 +603,7 @@ export class AutoDirectorApp {
         const merged = sanitizeChoices([...this.hot.choices, ...fallback], {
             hot: this.hot, settings, futureQueue: this.hot.queue, ensureMinimum: false, rng,
         });
-        this.hot = fitSnapshot({ ...this.hot, choices: merged.slice(0, LIMITS.choicesMax) });
+        this.hot = this.fitHot({ ...this.hot, choices: merged.slice(0, LIMITS.choicesMax) });
         return true;
     }
 
@@ -614,7 +615,7 @@ export class AutoDirectorApp {
 
     /** Persist the current hot snapshot to the latest AI floor and save the chat. */
     persistHot({ hot = null, floor = null, save = true } = {}) {
-        if (hot) this.hot = fitSnapshot(hot);
+        if (hot) this.hot = this.fitHot(hot);
         const target = floor !== null ? floor : this.stateFloor();
         let ok = false;
         if (target !== null && target >= 0) {
@@ -738,11 +739,14 @@ export class AutoDirectorApp {
             }
         }
 
-        const fitted = fitSnapshot(hotForTurn);
+        const fitted = this.fitHot(hotForTurn);
+        const cueEvent = cue?.eventId ? this.cold.eventDeck.find((e) => e.id === cue.eventId) || null : null;
         this.pendingTurn = {
             nonce: this.generationNonce, chatId, type, hotForTurn: fitted, prompt, decision,
             preparedAt: Date.now(),
             cueType: cue?.type || null, cueStop: cue?.stop === true, cueUsed: !!cue, consumedQueue,
+            cueEventId: cue?.eventId || null, cueEventAxis: cueEvent?.traitAxis || '',
+            cueEventChars: cueEvent?.ownerChars?.length ? cueEvent.ownerChars : (cueEvent && actor?.name ? [actor.name] : []),
             usedFallback, shortInput: shortInput || autoRound, autoRound, restActive: restEval.active, input, behavior,
         };
         this.preparedNonce = this.generationNonce;
@@ -814,6 +818,24 @@ export class AutoDirectorApp {
         this.cold = normalizeColdState(adapter.readChatCold() || this.cold);
         this.syncCardFallbackToCold();
         this.pendingTurn = null;
+        // A random-event card is consumed only when finalising the turn that
+        // actually used its cue. Queuing it earlier must never burn the card.
+        if (turn?.cueUsed && turn.cueEventId) {
+            const eventCard = this.cold.eventDeck.find((e) => e.id === turn.cueEventId);
+            if (eventCard) {
+                eventCard.used = true;
+                const chars = (Array.isArray(turn.cueEventChars) && turn.cueEventChars.length)
+                    ? turn.cueEventChars : (eventCard.ownerChars || []);
+                const rows = chars.map((char) => ({
+                    id: eventCard.id, char, axis: eventCard.traitAxis || turn.cueEventAxis || '', turn: id,
+                }));
+                hot.antiRepeat = {
+                    ...hot.antiRepeat,
+                    recentEvents: [...(hot.antiRepeat.recentEvents || []), ...rows].slice(-LIMITS.recentEvents),
+                };
+            }
+            this.cold = normalizeColdState(this.cold);
+        }
 
         // Local writing-health scan (current reply + previous for class-5 repetition).
         const prevText = getRecentAssistantTexts(chat.slice(0, id), 1)[0] || '';
@@ -856,7 +878,7 @@ export class AutoDirectorApp {
             }
         }
 
-        this.hot = fitSnapshot(this.syncRoadmapHot(
+        this.hot = this.fitHot(this.syncRoadmapHot(
             { ...hot, castFocus: resolveCastFocus({ hot, settings: this.settings, coreCastCount: this.coreCastCount }) },
             { autoExtend: this.settings.autoExtendRoadmap },
         ));
@@ -877,6 +899,15 @@ export class AutoDirectorApp {
             rolled: !!turn?.decision?.roll,
             rollOutcome: turn?.decision?.roll?.outcome || null,
         };
+        try {
+            this.maybeAutoRandomEvent({ turn: id });
+        } catch (e) {
+            logUnexpected('maybeAutoRandomEvent', e);
+        }
+        if (this.chatId === chatId) {
+            adapter.writeSnapshotAt(id, this.hot);
+            adapter.writeChatCold(this.cold);
+        }
         this.alignLocks();
         adapter.decorateRollTags();
         this.emit();
@@ -1345,7 +1376,7 @@ export class AutoDirectorApp {
             const tiltSource = isPlainObject(review.deckTilt) ? review.deckTilt : (isPlainObject(parsed.deckTilt) ? parsed.deckTilt : null);
             if (tiltSource) this.cold.deckTilt = normalizeDeckTilt(tiltSource);
             if ((manual || tune) && Array.isArray(review.l2)) hotChanged = this.applyReviewL2(review.l2) || hotChanged;
-            if (hotChanged) this.hot = fitSnapshot(this.hot);
+            if (hotChanged) this.hot = this.fitHot(this.hot);
             // A successful review consumes the evidence window and resets the counter.
             this.cold.behaviorDigest = committed.behaviorDigest;
             this.cold.turnsSinceProfile = committed.turnsSinceProfile;
@@ -1598,14 +1629,14 @@ export class AutoDirectorApp {
         }
         const merged = mergeCustomFit(this.hot.arc.customFit, { [field]: value });
         if (!merged.ok) return false;
-        this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, customFit: merged.customFit } });
+        this.hot = this.fitHot({ ...this.hot, arc: { ...this.hot.arc, customFit: merged.customFit } });
         this.persistHot();
         this.tasteNotice = null;
         return true;
     }
 
     toggleCustomFitLock() {
-        this.hot = fitSnapshot({
+        this.hot = this.fitHot({
             ...this.hot,
             arc: { ...this.hot.arc, customFit: { ...this.hot.arc.customFit, locked: !this.hot.arc.customFit.locked } },
         });
@@ -1835,7 +1866,7 @@ export class AutoDirectorApp {
             authorIntent: fb.hot.arc.authorIntent, cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile,
             cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
         });
-        this.hot = fitSnapshot({
+        this.hot = this.fitHot({
             ...fb.hot,
             arc: { ...fb.hot.arc, customFit: localFit },
             castFocus: focus,
@@ -1881,7 +1912,7 @@ export class AutoDirectorApp {
             // old L1/L2 timeline. ensureCharacterRoutes only fills missing character branches.
             newHot.roadmap = ensureCharacterRoutes(newHot.roadmap, Object.keys(newHot.cast || {}));
             this.archiveHotPastOverflow(newHot);
-            newHot = fitSnapshot(newHot);
+            newHot = this.fitHot(newHot);
             this.hot = newHot;
             if (parsed.events?.length) this.cold = normalizeColdState({ ...this.cold, eventDeck: this.cold.eventDeck });
         } else {
@@ -1919,7 +1950,7 @@ export class AutoDirectorApp {
                 newHot.roadmap = ensureCharacterRoutes(parsed.hot.roadmap, Object.keys(newHot.cast || {}));
             }
             this.archiveHotPastOverflow(newHot);
-            this.hot = fitSnapshot(newHot);
+            this.hot = this.fitHot(newHot);
         }
         if (parsed.events?.length) {
             const hooks = new Set(this.cold.eventDeck.map((c) => c.hook.toLowerCase()));
@@ -2076,7 +2107,11 @@ export class AutoDirectorApp {
             request: { ...req, purpose: 'events', minTokens: 1200 },
         });
         if (!out || out.stale || out.aborted || out.error) return false;
-        const events = parseEventBatchResponse(out.result);
+        const events = parseEventBatchResponse(out.result, {
+            castNames: Object.keys(hotBase.cast || {}),
+            focus: hotBase.castFocus || resolveCastFocus({ hot: hotBase, settings: this.settings, coreCastCount: this.coreCastCount }),
+            requireAnchor: true,
+        });
         if (!events) {
             this.markBackgroundError({ name: 'BadResponse' }, '牌堆补牌');
             return false;
@@ -2100,6 +2135,121 @@ export class AutoDirectorApp {
         return true;
     }
 
+    _nextRandomEventNodeId(rm) {
+        const used = new Set((rm.nodes || []).map((n) => n.id));
+        for (let i = 0; i < 1000; i++) {
+            const id = (`ev${(Date.now() + i).toString(36)}`).slice(-16);
+            if (!used.has(id)) return id;
+        }
+        return `ev${Math.random().toString(36).slice(2, 12)}`.slice(0, 16);
+    }
+
+    _attachRandomEventRoadmap(hot, result) {
+        const rm = hot.roadmap;
+        if (!rm?.nodes?.length || !result?.card) return { hot, added: false };
+        const card = result.card;
+        const safeCue = result.cue?.cue || card.hook;
+        const lines = rm.lines || [];
+        const lineIds = ['main'];
+        for (const owner of result.ownerChars || []) {
+            const lineId = `char:${owner}`;
+            if (lines.some((l) => l.id === lineId)) lineIds.push(lineId);
+        }
+        if (result.linkTarget && !['main', 'cross'].includes(result.linkTarget) && lines.some((l) => l.id === result.linkTarget)) {
+            lineIds.push(result.linkTarget);
+        }
+        const parent = rm.nodes.find((n) => n.status === 'current')
+            || [...rm.nodes].sort((a, b) => b.order - a.order).find((n) => n.status !== 'past')
+            || rm.nodes[rm.nodes.length - 1];
+        if (!parent) return { hot, added: false };
+        const id = this._nextRandomEventNodeId(rm);
+        const node = {
+            id,
+            order: Math.max(...rm.nodes.map((n) => n.order || 0)) + 1,
+            title: cleanString(safeCue, 30, '随机事件'),
+            spoiler: cleanString(safeCue, 80, ''),
+            status: 'forecast',
+            lineIds: [...new Set(lineIds)],
+            origin: 'random_event',
+            fromNodeIds: [parent.id],
+            locked: false,
+            stale: false,
+            branchSeed: cleanString(card.traitAxis || card.id, 40, ''),
+            triggerHint: '',
+            rippleReason: '',
+        };
+        const links = [...(rm.crossLinks || []), {
+            id: `x_${id}`, fromId: parent.id, toId: id, kind: 'random_event', label: cleanString(safeCue, 24, ''),
+        }];
+        const undo = makeRoadmapUndo(this.roadmapWithTexts(rm));
+        this.cold.lastRoadmapUndo = undo;
+        return {
+            hot: { ...hot, roadmap: normalizeRoadmap({ ...rm, nodes: [...rm.nodes, node], crossLinks: links }) },
+            added: true,
+        };
+    }
+
+    drawRandomEvent({ lineId = null, characterName = null, manual = false, turn = null, rng = Math.random, persist = true } = {}) {
+        if (!this.settings.enabled) return null;
+        const fromLine = lineId && String(lineId).startsWith('char:') ? String(lineId).slice(5) : '';
+        const target = characterName || fromLine || null;
+        const focus = this.hot.castFocus || resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
+        const turnNo = Number.isFinite(Number(turn)) ? Number(turn) : Math.max(0, adapter.getChat().length - 1);
+        const result = rollCharacterRandomEvent({
+            hot: this.hot, cold: this.cold, settings: this.settings, focus, characterName: target,
+            rng, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste), turn: turnNo,
+        });
+        if (!result) {
+            this.setStatus('当前没有可用的随机事件种子', 'warn');
+            return null;
+        }
+        this.cold = normalizeColdState(result.cold || this.cold);
+        const queue = [...(this.hot.queue || []).filter((c) => c.eventId !== result.cue.eventId), result.cue].slice(-LIMITS.queue);
+        let nextHot = { ...this.hot, queue };
+        const shouldGraph = manual || ['mid', 'high'].includes(result.card.intensity)
+            || ['main', 'cross'].includes(result.card.linkTarget || '');
+        let graphAdded = false;
+        if (shouldGraph) {
+            const attached = this._attachRandomEventRoadmap(nextHot, result);
+            nextHot = attached.hot;
+            graphAdded = attached.added;
+        }
+        this.hot = this.fitHot(nextHot);
+        this.setStatus(graphAdded
+            ? `已安排随机事件并挂入路线：${cleanString(result.cue.cue, 30, '')}`
+            : `已安排随机事件：${cleanString(result.cue.cue, 30, '')}`, 'ok');
+        this.emit();
+        if (persist) {
+            this.persistHot();
+            adapter.writeChatCold(this.cold);
+            void adapter.persistChat();
+        }
+        return { ...result, graphAdded };
+    }
+
+    maybeAutoRandomEvent({ turn = null, rng = Math.random } = {}) {
+        if (!this.settings.enabled) return null;
+        const names = Object.keys(this.hot.cast || {});
+        if (!names.length) return null;
+        const recent = this.hot.antiRepeat?.recentEvents || [];
+        const turnNo = Number.isFinite(Number(turn)) ? Number(turn) : Math.max(0, adapter.getChat().length - 1);
+        const lastTurn = recent.reduce((m, e) => Math.max(m, Number(e.turn) || 0), 0);
+        if (lastTurn && turnNo - lastTurn < 2) return null;
+        const tone = ['twist', 'chaos'].includes(this.settings.storyTone);
+        const flat = (this.hot.pace?.flatStreak || 0) >= 1;
+        const recentChars = new Set(recent.slice(-3).map((e) => e.char).filter(Boolean));
+        const absent = names.filter((n) => !recentChars.has(n));
+        let chance = 0.04;
+        if (flat) chance += 0.25;
+        if (tone) chance += 0.2;
+        if (absent.length) chance += 0.2;
+        chance = Math.min(0.9, chance);
+        if (Number(rng()) >= chance) return null;
+        const pool = absent.length ? absent : names;
+        const pick = pool[Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * pool.length)] || pool[0];
+        return this.drawRandomEvent({ characterName: pick, manual: false, turn: turnNo, rng, persist: false });
+    }
+
     /* ------------------------------------------------------------ */
     /* Combined daily director & replan                             */
     /* ------------------------------------------------------------ */
@@ -2114,6 +2264,7 @@ export class AutoDirectorApp {
         const chat = adapter.getChat();
         const hotBase = deepClone(this.hot);
         const coldBase = deepClone(this.cold);
+        const hotForPrompt = { ...hotBase, roadmap: this.roadmapWithTexts(hotBase.roadmap) };
         const taste = this.getTasteContext();
         const profileContext = this.getProfileContext();
         const profileReviewDue = this.settings.autoLearnTaste !== false
@@ -2121,9 +2272,9 @@ export class AutoDirectorApp {
         const driftDetected = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || (hotBase.pace?.flatStreak || 0) >= 2;
         const roadmapUpdateDue = forceRoadmap || this.roadmapUpdateDue({ profileReviewDue, driftDetected });
         const recent = buildRecentDialogue(chat, { floors: 3, maxChars: 360 });
-        const inputs = selectCombinedInputs({ hot: hotBase, cold: coldBase, settings, rng: Math.random, likes: taste.likes, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste) });
+        const inputs = selectCombinedInputs({ hot: hotForPrompt, cold: coldBase, settings, rng: Math.random, likes: taste.likes, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste) });
         const built = buildCombinedMessages({
-            hot: hotBase, cold: coldBase, settings, recentText: recent, inputs, rng: Math.random,
+            hot: hotForPrompt, cold: coldBase, settings, recentText: recent, inputs, rng: Math.random,
             taste, profileContext, profileReviewDue, roadmapUpdateDue,
             baiBaiContext: this.baiBaiContextText({ withHistory: false, maxChars: 3000 }),
         });
@@ -2197,11 +2348,15 @@ export class AutoDirectorApp {
         const tiltSource = (profileReviewDue ? review?.deckTilt : null) || obj.deckTilt;
         if (isPlainObject(tiltSource)) nextCold.deckTilt = normalizeDeckTilt(tiltSource);
         if (Array.isArray(obj.roadmapForecast) && obj.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
-            const planned = applyRoadmapForecastPlan({ roadmap: nextHot.roadmap, nodes: obj.roadmapForecast, source: 'director' });
+            const planned = applyRoadmapForecastPlan({
+                roadmap: nextHot.roadmap, nodes: obj.roadmapForecast,
+                crossLinks: Array.isArray(obj.roadmapCrossLinks) ? obj.roadmapCrossLinks : undefined,
+                source: 'director',
+            });
             if (planned.ok) nextHot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(nextHot.cast || {}));
             else this.setStatus('合体编剧返回了空路线计划，保留原路线图', 'warn');
         }
-        nextHot = fitSnapshot(this.syncRoadmapHot(nextHot, { autoExtend: this.settings.autoExtendRoadmap }));
+        nextHot = this.fitHot(this.syncRoadmapHot(nextHot, { autoExtend: this.settings.autoExtendRoadmap }));
         nextCold.cardTaste = deepClone(this.cardTaste);
         nextCold.cardProfile = deepClone(this.cardProfile);
 
@@ -2247,14 +2402,14 @@ export class AutoDirectorApp {
         if (needsBootstrap(this.hot, this.cold)) {
             if (changeDirection) {
                 this.preemptDailyForEdit();
-                this.hot = fitSnapshot({ ...this.hot, queue: [], pendingCheck: null });
+                this.hot = this.fitHot({ ...this.hot, queue: [], pendingCheck: null });
                 this.persistHot();
             }
             return this.runDeepRead({ reread: false });
         }
         if (changeDirection) {
             this.preemptDailyForEdit();
-            this.hot = fitSnapshot({ ...this.hot, queue: [], pendingCheck: null });
+            this.hot = this.fitHot({ ...this.hot, queue: [], pendingCheck: null });
             this.persistHot();
             ctx = this.prepareContext();
             if (!ctx.ok) return false;
@@ -2285,8 +2440,9 @@ export class AutoDirectorApp {
         const instruction = changeDirection
             ? `玩家点了“换个走向”${reason ? `，原因：${cleanString(reason, 160)}` : ''}：清空原 queue，重排后续走向；已发生事实与锁定节点必须保留。`
             : '玩家要求结合历史与记忆重算大纲，只重排后续走向。';
+        const hotForPrompt = { ...hotBase, roadmap: this.roadmapWithTexts(hotBase.roadmap) };
         const built = buildReplanMessages({
-            hot: hotBase, cold: coldBase, settings, recentText: recent,
+            hot: hotForPrompt, cold: coldBase, settings, recentText: recent,
             externalMemory: external.text, userInstruction: instruction,
             focus: hotBase.castFocus, rng: Math.random, taste, profileContext,
             roadmapUpdateDue: this.settings.autoExtendRoadmap && !!hotBase.roadmap?.nodes?.length,
@@ -2316,10 +2472,14 @@ export class AutoDirectorApp {
         this.hot = applied.hot;
         this.cold = applied.cold;
         if (Array.isArray(parsed.roadmapForecast) && parsed.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
-            const planned = applyRoadmapForecastPlan({ roadmap: this.hot.roadmap, nodes: parsed.roadmapForecast, source: 'replan' });
+            const planned = applyRoadmapForecastPlan({
+                roadmap: this.hot.roadmap, nodes: parsed.roadmapForecast,
+                crossLinks: Array.isArray(parsed.roadmapCrossLinks) ? parsed.roadmapCrossLinks : undefined,
+                source: 'replan',
+            });
             if (planned.ok) this.hot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(this.hot.cast || {}));
         }
-        this.hot = fitSnapshot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
+        this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
         this.syncCardFallbackToCold();
         adapter.writeSnapshotAt(ctx.floorId, this.hot);
         adapter.writeChatCold(this.cold);
@@ -2445,7 +2605,48 @@ export class AutoDirectorApp {
 
     /* ---- v8 subway roadmap ------------------------------------ */
 
+    roadmapWithTexts(roadmap) {
+        const rm = normalizeRoadmap(roadmap || {});
+        const texts = this.cold?.roadmapTexts || {};
+        return {
+            ...rm,
+            nodes: rm.nodes.map((n) => ({
+                ...n,
+                spoiler: n.spoiler || texts[n.id]?.spoiler || '',
+                triggerHint: n.triggerHint || texts[n.id]?.triggerHint || '',
+            })),
+        };
+    }
+
+    stashRoadmapTexts(roadmap) {
+        if (!this.cold.roadmapTexts || typeof this.cold.roadmapTexts !== 'object') this.cold.roadmapTexts = {};
+        const nodes = Array.isArray(roadmap?.nodes) ? roadmap.nodes : [];
+        for (const n of nodes) {
+            if (!n?.id) continue;
+            const spoiler = String(n.spoiler ?? '').trim();
+            const triggerHint = String(n.triggerHint ?? '').trim();
+            if (!spoiler && !triggerHint) continue;
+            const prev = this.cold.roadmapTexts[n.id] || {};
+            this.cold.roadmapTexts[n.id] = {
+                spoiler: spoiler || prev.spoiler || '',
+                triggerHint: triggerHint || prev.triggerHint || '',
+            };
+        }
+        const keys = Object.keys(this.cold.roadmapTexts);
+        if (keys.length > LIMITS.roadmapTexts) {
+            for (const key of keys.slice(0, keys.length - LIMITS.roadmapTexts)) delete this.cold.roadmapTexts[key];
+        }
+    }
+
+    fitHot(rawHot) {
+        const normalized = normalizeHotState(rawHot);
+        this.stashRoadmapTexts(normalized.roadmap);
+        const nodes = normalized.roadmap.nodes.map((n) => ({ ...n, spoiler: '', triggerHint: '' }));
+        return fitSnapshot({ ...normalized, roadmap: { ...normalized.roadmap, nodes } });
+    }
+
     archiveHotPastOverflow(hot) {
+        this.stashRoadmapTexts(hot.roadmap);
         const archived = archiveRoadmapPast(hot.roadmap || {});
         if (archived.archived.length) {
             this.cold.pastArchive = [...(this.cold.pastArchive || []), ...archived.archived].slice(-LIMITS.pastArchive);
@@ -2468,7 +2669,7 @@ export class AutoDirectorApp {
 
     syncRoadmapHot(hot, { autoExtend = true } = {}) {
         const arc = { l1: hot.arc?.l1 || [], l2: hot.arc?.l2 || [], act: hot.arc?.act || 1 };
-        const archived = archiveRoadmapPast(hot.roadmap || {});
+        const archived = archiveRoadmapPast(this.roadmapWithTexts(hot.roadmap || {}));
         if (archived.archived?.length && Array.isArray(this.cold?.pastArchive)) {
             this.cold.pastArchive = [...this.cold.pastArchive, ...archived.archived].slice(-40);
         }
@@ -2479,7 +2680,7 @@ export class AutoDirectorApp {
 
     refreshRoadmap({ autoExtend = true, persist = true } = {}) {
         const next = this.syncRoadmapHot(this.hot, { autoExtend });
-        this.hot = fitSnapshot(next);
+        this.hot = this.fitHot(next);
         if (persist) this.persistHot();
         return this.hot.roadmap;
     }
@@ -2493,14 +2694,19 @@ export class AutoDirectorApp {
         }
         const title = typeof patch === 'string' ? patch : patch?.title;
         const spoiler = isPlainObject(patch) ? patch.spoiler : undefined;
-        const undo = makeRoadmapUndo(this.hot.roadmap);
+        const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
+        if (spoiler !== undefined) {
+            const prev = this.cold.roadmapTexts?.[id] || {};
+            if (!this.cold.roadmapTexts) this.cold.roadmapTexts = {};
+            this.cold.roadmapTexts[id] = { ...prev, spoiler: cleanString(spoiler, 80, '') };
+        }
         const nodes = this.hot.roadmap.nodes.map((n) => (n.id === id ? {
             ...n,
             title: title !== undefined ? cleanString(title, 30, n.title) : n.title,
-            spoiler: spoiler !== undefined ? cleanString(spoiler, 80, n.spoiler) : n.spoiler,
+            spoiler: '',
         } : n));
         this.cold.lastRoadmapUndo = undo;
-        this.hot = fitSnapshot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
+        this.hot = this.fitHot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
         this.persistHot();
         return true;
     }
@@ -2510,7 +2716,7 @@ export class AutoDirectorApp {
         if (!ctx.ok) return null;
         this.preemptDailyForEdit();
         const built = buildRoadmapRerollMessages({
-            roadmap: this.hot.roadmap, mode, targetId, rejectedDrafts: this.cold.rejectedDrafts || [],
+            roadmap: this.roadmapWithTexts(this.hot.roadmap), mode, targetId, rejectedDrafts: this.cold.rejectedDrafts || [],
             recentText: buildRecentDialogue(adapter.getChat(), { floors: 5, maxChars: 2400 }),
             settings: this.settings, taste: this.getTasteContext(),
             baiBaiContext: this.baiBaiContextText({ withHistory: false, maxChars: 2500 }),
@@ -2546,12 +2752,12 @@ export class AutoDirectorApp {
         if (rejectedTitles.has(plan.title)) { this.setStatus('模型复用了被拒绝的旧标题，原路线已保留', 'warn'); return false; }
         const seed = { key: plan.branchSeed || plan.title, title: plan.title, hint: plan.spoiler, lineIds: plan.lineIds, fromNodeIds: plan.fromNodeIds };
         if (seed.key && seed.key === node.branchSeed) { this.setStatus('模型用了相同 branchSeed，原路线已保留', 'warn'); return false; }
-        const undo = makeRoadmapUndo(this.hot.roadmap);
-        const res = rerollRoadmapNodePure({ roadmap: this.hot.roadmap, nodeId: id, seed, now: Date.now() });
+        const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
+        const res = rerollRoadmapNodePure({ roadmap: this.hot.roadmap, nodeId: id, seed, crossLinks: plan.crossLinks, now: Date.now() });
         if (!res.ok) { this.setStatus('这个站点暂时不能重骰（可能已锁定或没有新种子）', 'warn'); return false; }
         this.cold.lastRoadmapUndo = undo;
         this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), res.rejected].slice(-5);
-        this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
+        this.hot = this.fitHot({ ...this.hot, roadmap: res.roadmap });
         this.persistHot();
         this.setStatus(`已用独立 API 重骰站点，换路种子：${plan.branchSeed || '新的变数'}`, 'ok');
         return true;
@@ -2570,21 +2776,44 @@ export class AutoDirectorApp {
         const rejectedTitles = new Set((this.cold.rejectedDrafts || []).map((d) => cleanString(d.title, 60, '')));
         const seeds = (plan.seeds || []).filter((s) => !rejectedTitles.has(s.title)).slice(0, 8);
         if (!seeds.length) { this.setStatus('模型没有给出可用的新未来，原路线已保留', 'warn'); return false; }
-        const undo = makeRoadmapUndo(this.hot.roadmap);
-        const res = rerollRoadmapFuturePure({ roadmap: this.hot.roadmap, seeds, now: Date.now() });
+        const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
+        const res = rerollRoadmapFuturePure({ roadmap: this.hot.roadmap, seeds, crossLinks: plan.crossLinks, now: Date.now() });
         if (!res.ok) { this.setStatus('未来段重骰失败，原路线已保留', 'warn'); return false; }
         this.cold.lastRoadmapUndo = undo;
         this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), ...res.rejected].slice(-5);
-        this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
+        this.hot = this.fitHot({ ...this.hot, roadmap: res.roadmap });
         this.persistHot();
         this.setStatus('已用独立 API 整体重骰未来路线，已发生与锁定站点保持不变', 'ok');
+        return true;
+    }
+
+    async rerollRoadmapDownstream() {
+        const stale = (this.hot.roadmap?.nodes || []).filter((n) => n.status === 'forecast' && !n.locked && n.stale);
+        if (!stale.length) { this.setStatus('当前没有待联动的下游节点', 'warn'); return false; }
+        if (!this.settings.api?.baseUrl || !this.settings.api?.model) {
+            this.setStatus('未配置独立 API，无法进行联动重骰', 'warn');
+            return false;
+        }
+        const plan = await this.requestRoadmapRerollPlan({ mode: 'downstream' });
+        if (!plan) { this.setStatus('联动重骰请求失败，原路线已保留', 'warn'); return false; }
+        const rejectedTitles = new Set((this.cold.rejectedDrafts || []).map((d) => cleanString(d.title, 60, '')));
+        const seeds = (plan.seeds || []).filter((s) => !rejectedTitles.has(s.title)).slice(0, 8);
+        if (!seeds.length) { this.setStatus('模型没有给出可用的下游未来，原路线已保留', 'warn'); return false; }
+        const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
+        const res = rerollRoadmapFuturePure({ roadmap: this.hot.roadmap, seeds, crossLinks: plan.crossLinks, now: Date.now(), onlyStale: true });
+        if (!res.ok) { this.setStatus('联动重骰失败，原路线已保留', 'warn'); return false; }
+        this.cold.lastRoadmapUndo = undo;
+        this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), ...res.rejected].slice(-5);
+        this.hot = this.fitHot({ ...this.hot, roadmap: res.roadmap });
+        this.persistHot();
+        this.setStatus('已联动重骰受影响的跨线下游节点', 'ok');
         return true;
     }
 
     undoRoadmapChange() {
         const res = undoRoadmapPure({ roadmap: this.hot.roadmap, undo: this.cold.lastRoadmapUndo });
         if (!res.ok) { this.setStatus('没有可回滚的路线图改动', 'warn'); return false; }
-        this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
+        this.hot = this.fitHot({ ...this.hot, roadmap: res.roadmap });
         this.cold.lastRoadmapUndo = null;
         this.persistHot();
         this.setStatus('已回滚上一版路线图', 'ok');
@@ -2595,10 +2824,10 @@ export class AutoDirectorApp {
         const node = this.hot.roadmap?.nodes?.find((n) => n.id === id);
         if (!node) return false;
         if (node.status === 'past') { this.setStatus('已发生站点永远是只读事实', 'warn'); return false; }
-        const undo = makeRoadmapUndo(this.hot.roadmap);
+        const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
         const nodes = this.hot.roadmap.nodes.map((n) => (n.id === id ? { ...n, locked: !n.locked } : n));
         this.cold.lastRoadmapUndo = undo;
-        this.hot = fitSnapshot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
+        this.hot = this.fitHot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
         this.persistHot();
         return true;
     }
@@ -2627,7 +2856,7 @@ export class AutoDirectorApp {
     cancelPendingCheck() {
         if (!this.hot.pendingCheck) return;
         this.preemptDailyForEdit();
-        this.hot = fitSnapshot({ ...this.hot, pendingCheck: null });
+        this.hot = this.fitHot({ ...this.hot, pendingCheck: null });
         this.persistHot();
     }
 
@@ -2635,7 +2864,7 @@ export class AutoDirectorApp {
         const wish = cleanString(text, 120, '');
         if (wish === this.hot.wish) return;
         this.preemptDailyForEdit();
-        this.hot = fitSnapshot({ ...this.hot, wish });
+        this.hot = this.fitHot({ ...this.hot, wish });
         this.wishDirty = wish.length > 0;
         this.persistHot();
         this.cancelWishTimer();
@@ -2710,7 +2939,7 @@ export class AutoDirectorApp {
         }
         if (hotChanged) {
             this.preemptDailyForEdit();
-            this.hot = fitSnapshot(this.hot);
+            this.hot = this.fitHot(this.hot);
             this.persistHot();
         } else {
             this.emit();
@@ -2754,7 +2983,7 @@ export class AutoDirectorApp {
         const actor = pickActor(this.hot);
         const tpl = drawTemplate('compress', { rng: Math.random, vars: { ...(actor ? { actor: actor.name } : {}) } });
         if (!tpl) return false;
-        this.hot = fitSnapshot({
+        this.hot = this.fitHot({
             ...this.hot,
             queue: [{ type: 'compress', cue: tpl.text, stop: false }],
             pace: { ...this.hot.pace, flatStreak: 0 },
@@ -2808,7 +3037,7 @@ export class AutoDirectorApp {
         const node = this.hot.arc.l1.find((n) => n.id === id);
         if (!node) return false;
         this.preemptDailyForEdit();
-        this.hot = fitSnapshot({
+        this.hot = this.fitHot({
             ...this.hot,
             arc: { ...this.hot.arc, l1: this.hot.arc.l1.map((n) => (n.id === id ? { ...n, locked: !n.locked, stale: n.locked ? n.stale : false } : n)) },
         });
@@ -2835,7 +3064,7 @@ export class AutoDirectorApp {
         this.preemptDailyForEdit();
         const before = this.hot.arc.l0;
         const after = cleanString(text, 120, '');
-        this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, l0: after } });
+        this.hot = this.fitHot({ ...this.hot, arc: { ...this.hot.arc, l0: after } });
         this.recordEditFeedback('edit_outline', before, after, '手改 L0 主线');
         this.persistHot();
     }
@@ -2844,7 +3073,7 @@ export class AutoDirectorApp {
         this.preemptDailyForEdit();
         const before = this.hot.arc.endgame;
         const after = cleanString(text, 120, '');
-        this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, endgame: after } });
+        this.hot = this.fitHot({ ...this.hot, arc: { ...this.hot.arc, endgame: after } });
         this.recordEditFeedback('edit_outline', before, after, '手改终局');
         this.persistHot();
     }
@@ -2859,7 +3088,7 @@ export class AutoDirectorApp {
         const value = cleanString(text, 100, '');
         if (!value) return false;
         this.preemptDailyForEdit();
-        this.hot = fitSnapshot({
+        this.hot = this.fitHot({
             ...this.hot,
             arc: { ...this.hot.arc, l2: this.hot.arc.l2.map((n) => (n.id === id ? { ...n, text: value } : n)) },
         });
@@ -2872,7 +3101,7 @@ export class AutoDirectorApp {
         const node = this.hot.arc.l2.find((n) => n.id === id);
         if (!node) return false;
         this.preemptDailyForEdit();
-        this.hot = fitSnapshot({
+        this.hot = this.fitHot({
             ...this.hot,
             arc: { ...this.hot.arc, l2: this.hot.arc.l2.map((n) => (n.id === id ? { ...n, locked: !n.locked } : n)) },
         });
@@ -2884,7 +3113,7 @@ export class AutoDirectorApp {
         const node = this.hot.arc.l2.find((n) => n.id === id);
         if (!node) return false;
         this.preemptDailyForEdit();
-        this.hot = fitSnapshot({
+        this.hot = this.fitHot({
             ...this.hot,
             arc: { ...this.hot.arc, l2: this.hot.arc.l2.map((n) => (n.id === id ? { ...n, done: !n.done } : n)) },
         });
@@ -2908,7 +3137,7 @@ export class AutoDirectorApp {
         this.preemptDailyForEdit();
         const before = field === 'hookSeeds' ? (ai.hookSeeds || []).join('；') : (ai[field] || '');
         const after = field === 'hookSeeds' ? (nextAi.hookSeeds || []).join('；') : (nextAi[field] || '');
-        this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, authorIntent: nextAi } });
+        this.hot = this.fitHot({ ...this.hot, arc: { ...this.hot.arc, authorIntent: nextAi } });
         this.recordEditFeedback('edit_author_intent', before, after, `手改作者意图.${field}`);
         this.persistHot();
         return true;
@@ -2916,7 +3145,7 @@ export class AutoDirectorApp {
 
     toggleAuthorIntentLock() {
         this.preemptDailyForEdit();
-        this.hot = fitSnapshot({
+        this.hot = this.fitHot({
             ...this.hot,
             arc: { ...this.hot.arc, authorIntent: { ...this.hot.arc.authorIntent, locked: !this.hot.arc.authorIntent.locked } },
         });
@@ -2930,7 +3159,7 @@ export class AutoDirectorApp {
         this.preemptDailyForEdit();
         const beforeVoice = cast.voice[field] || '';
         const voice = normalizeVoice({ ...cast.voice, [field]: value });
-        this.hot = fitSnapshot({ ...this.hot, cast: { ...this.hot.cast, [name]: { ...cast, voice } } });
+        this.hot = this.fitHot({ ...this.hot, cast: { ...this.hot.cast, [name]: { ...cast, voice } } });
         this.recordEditFeedback('edit_voice', beforeVoice, voice[field] || '', `手改声线 ${name}.${field}`);
         this.persistHot();
         return true;

@@ -2766,3 +2766,56 @@ input.ad-input {
     color: var(--ad-muted);
     font-size: 10px;
 }
+
+/* Tree interaction: cross links, ripple highlight, link pills */
+.ad-tree-edge {
+    transition: opacity 0.15s ease, stroke 0.15s ease;
+}
+
+.ad-tree-edge.ad-tree-cross {
+    stroke: rgba(226, 168, 86, 0.72);
+    stroke-width: 1.5;
+    stroke-dasharray: 5 4;
+}
+
+.ad-tree-edge.ad-tree-dim {
+    opacity: 0.16;
+}
+
+.ad-tree-arrow {
+    fill: rgba(226, 168, 86, 0.9);
+}
+
+.ad-tree-node.ad-tree-dim {
+    opacity: 0.28;
+}
+
+.ad-tree-node.ad-tree-dim:hover {
+    opacity: 0.72;
+}
+
+.ad-rm-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 2px 0 4px;
+}
+
+.ad-link-pill {
+    max-width: 100%;
+    padding: 2px 7px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    border: 1px solid var(--ad-border);
+    border-radius: 999px;
+    background: rgba(122, 168, 232, 0.08);
+    color: var(--ad-muted);
+    font-size: 10px;
+    cursor: pointer;
+}
+
+.ad-link-pill:hover {
+    border-color: var(--ad-border-strong);
+    color: var(--ad-text);
+}

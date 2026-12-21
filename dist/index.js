@@ -1720,9 +1720,9 @@ const __ad_modules = {
     const { normalizeTaste, normalizeFeedbackQueue, normalizePlayProfile, normalizeBehaviorDigest, normalizeDismissedGuesses, normalizeCustomFit, emptyCustomFit, normalizeDeckTilt, emptyPlayProfile } = __require("taste.js");
     
     const SNAPSHOT_VERSION = 8;
-    const SNAPSHOT_BUDGET_BYTES = 4096;
+    const SNAPSHOT_BUDGET_BYTES = 8192;
     
-    const ROADMAP_LIMITS = Object.freeze({ lines: 9, forecast: 8, pastHot: 6, title: 30, spoiler: 80, horizon: 3 });
+    const ROADMAP_LIMITS = Object.freeze({ lines: 9, forecast: 8, pastHot: 6, title: 30, spoiler: 80, horizon: 3, crossLinks: 16 });
     const ROADMAP_LINE_TYPES = Object.freeze(['main', 'char', 'side']);
     const ROADMAP_STATUSES = Object.freeze(['past', 'current', 'forecast']);
     const ROADMAP_PALETTE = Object.freeze(['#7aa8e8', '#7ec49c', '#d995e8', '#e78f8f', '#8fd6d0']);
@@ -1739,6 +1739,8 @@ const __ad_modules = {
     
     const THREAD_STAGES = ['plant', 'press', 'reveal'];
     const EVENT_CATS = ['main', 'bond', 'world', 'daily', 'solo'];
+    const EVENT_TRAIT_AXES = ['coreDrive', 'flaw', 'contrast', 'tabooEdge', 'rel', 'memo', 'crossLine'];
+    const EVENT_INTENSITIES = ['low', 'mid', 'high'];
     const DICE_DOMAINS = ['social', 'bond', 'escalate', 'external'];
     const DICE_OUTCOMES = ['crit', 'success', 'partial', 'fail'];
     const CAST_FOCUS_MODES = ['auto', 'solo', 'ensemble'];
@@ -1760,6 +1762,8 @@ const __ad_modules = {
         scenes: 5,
         intimates: 4,
         eventDeck: 120,
+        recentEvents: 6,
+        roadmapTexts: 600,
         directorChat: 20,
         archivedThreads: 20,
         coldArchive: 400,
@@ -2070,6 +2074,21 @@ const __ad_modules = {
         return out.slice(-LIMITS.intimates);
     }
     
+    function normalizeRecentEvents(raw) {
+        if (!Array.isArray(raw)) return [];
+        const out = [];
+        for (const item of raw) {
+            if (!isPlainObject(item)) continue;
+            const id = cleanString(item.id, 24, '');
+            const char = cleanString(item.char, 24, '');
+            const axis = cleanString(item.axis, 24, '');
+            const turn = clampInt(item.turn, 0, 999999, 0);
+            if (!id && !char) continue;
+            out.push({ id, char, axis, turn });
+        }
+        return out.slice(-LIMITS.recentEvents);
+    }
+    
     function normalizeCastEntry(name, raw) {
         const r = isPlainObject(raw) ? raw : {};
         return {
@@ -2143,6 +2162,7 @@ const __ad_modules = {
             type: allowed.includes(raw.type) ? raw.type : 'tease',
             cue,
             stop: raw.stop === true,
+            eventId: cleanString(raw.eventId, 24, ''),
         };
     }
     
@@ -2155,6 +2175,12 @@ const __ad_modules = {
         acts = [...new Set(acts.map((x) => clampInt(x, 1, 4, 1)))].sort((a, b) => a - b);
         if (!acts.length) acts = [1];
         const id = cleanString(raw.id, 24, '') || `ev_${cat}_${hashString(hook)}`;
+        const owners = cleanStringArray(
+            (Array.isArray(raw.ownerChars) ? raw.ownerChars : [raw.ownerChars])
+                .flatMap((x) => String(x ?? '').split(/[,，、]/)),
+            { maxItems: 4, maxLen: 24 },
+        );
+        const traitAxis = EVENT_TRAIT_AXES.includes(raw.traitAxis) ? raw.traitAxis : '';
         return {
             id,
             cat,
@@ -2162,6 +2188,10 @@ const __ad_modules = {
             tags: cleanStringArray(raw.tags, { maxItems: 5, maxLen: 16 }),
             hook,
             used: raw.used === true,
+            ownerChars: owners,
+            traitAxis,
+            intensity: EVENT_INTENSITIES.includes(raw.intensity) ? raw.intensity : 'mid',
+            linkTarget: cleanString(raw.linkTarget, 24, ''),
         };
     }
     
@@ -2211,7 +2241,41 @@ const __ad_modules = {
             stale: raw.stale === true,
             branchSeed: cleanString(raw.branchSeed, 40, ''),
             triggerHint: cleanString(raw.triggerHint, 80, ''),
+            rippleReason: raw.stale === true ? cleanString(raw.rippleReason, 80, '') : '',
         };
+    }
+    
+    function normalizeCrossLinks(rawLinks, nodesById) {
+        if (!Array.isArray(rawLinks) || !nodesById.size) return [];
+        const out = [];
+        const seenIds = new Set();
+        const seenPairs = new Set();
+        for (const raw of rawLinks) {
+            if (!isPlainObject(raw)) continue;
+            const fromId = cleanString(raw.fromId, 16, '');
+            const toId = cleanString(raw.toId, 16, '');
+            const from = nodesById.get(fromId);
+            const to = nodesById.get(toId);
+            if (!from || !to || fromId === toId) continue;
+            // Keep the layer order as the DAG topological order. Cross-links can
+            // only point forward, so they cannot introduce a cycle.
+            if (from.order >= to.order) continue;
+            const pair = `${fromId}|${toId}`;
+            if (seenPairs.has(pair)) continue;
+            let id = cleanString(raw.id, 32, '') || `x_${fromId}_${toId}`;
+            while (seenIds.has(id)) id = `${id}_${out.length + 1}`;
+            seenIds.add(id);
+            seenPairs.add(pair);
+            out.push({
+                id,
+                fromId,
+                toId,
+                kind: cleanString(raw.kind, 24, 'cross') || 'cross',
+                label: cleanString(raw.label, 24, ''),
+            });
+            if (out.length >= ROADMAP_LIMITS.crossLinks) break;
+        }
+        return out;
     }
     
     function generatedRoadmapLines(cast) {
@@ -2325,9 +2389,11 @@ const __ad_modules = {
             ...n,
             fromNodeIds: [...new Set((n.fromNodeIds || []).filter((id) => id !== n.id && byId.has(id) && byId.get(id).order < n.order))],
         }));
+        const crossLinks = normalizeCrossLinks(r.crossLinks, byId);
         return {
             lines,
             nodes,
+            crossLinks,
             autoExtendedAt: Number.isFinite(Number(r.autoExtendedAt)) ? Number(r.autoExtendedAt) : 0,
             horizonCount: clampInt(r.horizonCount, 2, 4, ROADMAP_LIMITS.horizon),
         };
@@ -2379,7 +2445,7 @@ const __ad_modules = {
     
     /** Replace unlocked forecast nodes from a director/reroll plan. Past/current/
      * locked nodes and all historical facts stay intact. */
-    function applyRoadmapForecastPlan({ roadmap, nodes, source = 'director' } = {}) {
+    function applyRoadmapForecastPlan({ roadmap, nodes, crossLinks = undefined, source = 'director' } = {}) {
         const rm = normalizeRoadmap(roadmap);
         if (!Array.isArray(nodes) || !nodes.length) return { ok: false, reason: 'empty', roadmap: rm };
         const protectedNodes = rm.nodes.filter((n) => n.status !== 'forecast' || n.locked);
@@ -2388,13 +2454,33 @@ const __ad_modules = {
         const fallbackSource = [...protectedNodes].reverse().find((n) => n.status === 'current')?.id
             || [...protectedNodes].reverse().find((n) => n.status === 'past')?.id
             || protectedNodes[0]?.id || '';
+        const usedIncomingIds = new Set(rm.nodes.map((n) => n.id));
+        const idMap = new Map();
+        for (const rawN of nodes) {
+            if (!isPlainObject(rawN)) continue;
+            const rawId = cleanString(rawN.id, 16, '');
+            if (!rawId) continue;
+            if (usedIncomingIds.has(rawId)) {
+                const fresh = freshRoadmapNodeId({ nodes: [...rm.nodes, ...[...idMap.values()].map((id) => ({ id }))] }, Date.now() + idMap.size);
+                idMap.set(rawId, fresh);
+                usedIncomingIds.add(fresh);
+            } else {
+                usedIncomingIds.add(rawId);
+            }
+        }
+        const incomingFinalIds = new Set(nodes.filter(isPlainObject).map((n) => {
+            const rawId = cleanString(n.id, 16, '');
+            return idMap.get(rawId) || rawId;
+        }).filter(Boolean));
         const incoming = nodes.map((rawN) => {
             if (!isPlainObject(rawN)) return null;
+            const rawId = cleanString(rawN.id, 16, '');
             const srcIds = (Array.isArray(rawN.fromNodeIds) ? rawN.fromNodeIds : (Array.isArray(rawN.from) ? rawN.from : []))
-                .map((x) => cleanString(x, 16, '')).filter(Boolean);
-            const kept = srcIds.filter((id) => protectedIds.has(id) || nodes.some((n) => n?.id === id));
+                .map((x) => idMap.get(cleanString(x, 16, '')) || cleanString(x, 16, '')).filter(Boolean);
+            const kept = srcIds.filter((id) => protectedIds.has(id) || incomingFinalIds.has(id));
             return {
                 ...rawN,
+                id: idMap.get(rawId) || rawId || rawN.id,
                 status: 'forecast',
                 origin: source,
                 fromNodeIds: kept.length ? kept : (fallbackSource ? [fallbackSource] : []),
@@ -2403,13 +2489,21 @@ const __ad_modules = {
         }).filter(Boolean);
         if (!incoming.length) return { ok: false, reason: 'empty', roadmap: rm };
         let combined = [...protectedNodes, ...incoming];
-        let next = normalizeRoadmap({ ...rm, nodes: combined });
+        const incomingLinks = Array.isArray(crossLinks) ? crossLinks.map((l) => ({
+            ...l,
+            fromId: idMap.get(cleanString(l?.fromId, 16, '')) || l?.fromId,
+            toId: idMap.get(cleanString(l?.toId, 16, '')) || l?.toId,
+        })) : null;
+        const baseLinks = incomingLinks
+            ? [...(rm.crossLinks || []).filter((l) => protectedIds.has(l.fromId) && protectedIds.has(l.toId)), ...incomingLinks]
+            : (rm.crossLinks || []);
+        let next = normalizeRoadmap({ ...rm, nodes: combined, crossLinks: baseLinks });
         // Fill the minimum horizon from old forecasts only if the plan came back too short.
         let forecastCount = next.nodes.filter((n) => n.status === 'forecast').length;
         if (forecastCount < 2 && oldForecast.length) {
             const existingTitles = new Set(next.nodes.map((n) => n.title));
             const fill = oldForecast.filter((n) => !existingTitles.has(n.title));
-            if (fill.length) next = normalizeRoadmap({ ...rm, nodes: [...next.nodes, ...fill] });
+            if (fill.length) next = normalizeRoadmap({ ...rm, nodes: [...next.nodes, ...fill], crossLinks: next.crossLinks });
         }
         return { ok: true, roadmap: next, replaced: oldForecast.length, added: incoming.length };
     }
@@ -2464,8 +2558,51 @@ const __ad_modules = {
         };
     }
     
+    function freshRoadmapNodeId(rm, now = Date.now()) {
+        const used = new Set((rm.nodes || []).map((n) => n.id));
+        const base = Number(now) || Date.now();
+        for (let i = 0; i < 10000; i++) {
+            const id = (`r${base.toString(36)}${i ? i.toString(36) : ''}`).slice(-16);
+            if (!used.has(id)) return id;
+        }
+        return `r${Math.random().toString(36).slice(2, 10)}`.slice(0, 16);
+    }
+    
+    function roadmapAdjacency(rm) {
+        const forward = new Map();
+        const reverse = new Map();
+        for (const n of rm.nodes || []) {
+            forward.set(n.id, new Set());
+            reverse.set(n.id, new Set());
+        }
+        const addEdge = (fromId, toId) => {
+            if (!fromId || !toId || fromId === toId) return;
+            if (!forward.has(fromId) || !forward.has(toId)) return;
+            forward.get(fromId).add(toId);
+            reverse.get(toId).add(fromId);
+        };
+        for (const n of rm.nodes || []) for (const fromId of n.fromNodeIds || []) addEdge(fromId, n.id);
+        for (const link of rm.crossLinks || []) addEdge(link.fromId, link.toId);
+        return { forward, reverse };
+    }
+    
+    function remapRoadmapNodeIds(rm, idMap) {
+        if (!idMap.size) return normalizeRoadmap(rm);
+        const nodes = (rm.nodes || []).map((n) => ({
+            ...n,
+            id: idMap.get(n.id) || n.id,
+            fromNodeIds: (n.fromNodeIds || []).map((id) => idMap.get(id) || id),
+        }));
+        const crossLinks = (rm.crossLinks || []).map((l) => ({
+            ...l,
+            fromId: idMap.get(l.fromId) || l.fromId,
+            toId: idMap.get(l.toId) || l.toId,
+        }));
+        return normalizeRoadmap({ ...rm, nodes, crossLinks });
+    }
+    
     /** Reroll one forecast station. Past/current/locked nodes are immutable. */
-    function rerollRoadmapNode({ roadmap, nodeId, seed, now = Date.now() } = {}) {
+    function rerollRoadmapNode({ roadmap, nodeId, seed, crossLinks = undefined, now = Date.now() } = {}) {
         const rm = normalizeRoadmap(roadmap);
         const idx = rm.nodes.findIndex((n) => n.id === nodeId);
         const target = idx >= 0 ? rm.nodes[idx] : null;
@@ -2475,32 +2612,65 @@ const __ad_modules = {
         const part = seedParts(seed, '新的变数');
         if (part.key && part.key === target.branchSeed) return { ok: false, reason: 'same-seed', roadmap: rm };
         const rejected = { id: target.id, title: target.title, spoiler: target.spoiler, at: Number(now) || Date.now() };
+        const oldId = target.id;
+        const newId = freshRoadmapNodeId(rm, now);
+        const { forward } = roadmapAdjacency(rm);
+        const downstream = new Set();
+        const stack = [oldId];
+        while (stack.length) {
+            const id = stack.pop();
+            for (const child of forward.get(id) || []) {
+                if (downstream.has(child) || child === oldId) continue;
+                downstream.add(child);
+                stack.push(child);
+            }
+        }
         const nodes = rm.nodes.map((n) => {
-            if (n.id === target.id) {
-                return {
-                    ...n, title: part.title, spoiler: part.hint, branchSeed: part.key || part.title, origin: 'reroll', stale: false,
+            let next = n;
+            if (n.id === oldId) {
+                next = {
+                    ...next,
+                    id: newId,
+                    title: part.title,
+                    spoiler: part.hint,
+                    branchSeed: part.key || part.title,
+                    origin: 'reroll',
+                    stale: false,
+                    rippleReason: '',
                     lineIds: part.lineIds?.length ? part.lineIds : n.lineIds,
                     fromNodeIds: part.fromNodeIds ? part.fromNodeIds : n.fromNodeIds,
                 };
+            } else if (downstream.has(n.id) && n.status === 'forecast' && !n.locked) {
+                next = { ...next, stale: true, rippleReason: '上游节点已重骰' };
             }
-            if (n.order > target.order && n.status === 'forecast' && !n.locked) return { ...n, stale: true };
-            return n;
+            if ((next.fromNodeIds || []).includes(oldId)) {
+                next = { ...next, fromNodeIds: next.fromNodeIds.map((id) => id === oldId ? newId : id) };
+            }
+            return next;
         });
-        return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes }), rejected, nodeId: target.id };
+        const linksInput = Array.isArray(crossLinks) ? crossLinks : (rm.crossLinks || []);
+        const nextCrossLinks = linksInput.map((l) => ({
+            ...l,
+            fromId: l.fromId === oldId ? newId : l.fromId,
+            toId: l.toId === oldId ? newId : l.toId,
+        }));
+        return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes, crossLinks: nextCrossLinks }), rejected, nodeId: newId, previousNodeId: oldId };
     }
     
     /** Reroll the unlocked forecast segment. Past/current/locked are preserved. */
-    function rerollRoadmapFuture({ roadmap, seeds = [], now = Date.now() } = {}) {
+    function rerollRoadmapFuture({ roadmap, seeds = [], crossLinks = undefined, now = Date.now(), onlyStale = false } = {}) {
         const rm = normalizeRoadmap(roadmap);
-        const targets = rm.nodes.filter((n) => n.status === 'forecast' && !n.locked);
-        if (!targets.length) return { ok: false, reason: 'no-forecast', roadmap: rm, rejected: [] };
+        const targets = rm.nodes.filter((n) => n.status === 'forecast' && !n.locked && (!onlyStale || n.stale));
+        if (!targets.length) return { ok: false, reason: onlyStale ? 'no-stale' : 'no-forecast', roadmap: rm, rejected: [] };
         const pool = (Array.isArray(seeds) ? seeds : [seeds]).filter(Boolean);
         if (!pool.length) return { ok: false, reason: 'no-seeds', roadmap: rm, rejected: [] };
         const rejected = [];
         const used = new Map();
-        const nodes = rm.nodes.map((n) => {
-            if (!targets.some((t) => t.id === n.id)) return n;
-            const start = used.get(n.id) || (n.order - 1) % pool.length;
+        const idMap = new Map();
+        for (const n of targets) idMap.set(n.id, freshRoadmapNodeId(rm, now + idMap.size));
+        const replaced = new Map();
+        targets.forEach((n, index) => {
+            const start = used.get(n.id) || (index) % pool.length;
             let picked = null;
             for (let k = 0; k < pool.length; k++) {
                 const candidate = seedParts(pool[(start + k) % pool.length], '新的变数');
@@ -2508,13 +2678,32 @@ const __ad_modules = {
             }
             if (!picked) picked = seedParts(pool[start % pool.length], '新的变数');
             rejected.push({ id: n.id, title: n.title, spoiler: n.spoiler, at: Number(now) || Date.now() });
-            return {
-                ...n, title: picked.title, spoiler: picked.hint, branchSeed: picked.key || picked.title, origin: 'reroll', stale: false,
+            replaced.set(n.id, {
+                ...n,
+                id: idMap.get(n.id),
+                title: picked.title,
+                spoiler: picked.hint,
+                branchSeed: picked.key || picked.title,
+                origin: 'reroll',
+                stale: false,
+                rippleReason: '',
                 lineIds: picked.lineIds?.length ? picked.lineIds : n.lineIds,
                 fromNodeIds: picked.fromNodeIds ? picked.fromNodeIds : n.fromNodeIds,
-            };
+            });
         });
-        return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes }), rejected };
+        const nodes = rm.nodes.map((n) => {
+            const base = replaced.get(n.id) || n;
+            const mappedFrom = (base.fromNodeIds || []).map((id) => idMap.get(id) || id);
+            return { ...base, fromNodeIds: mappedFrom };
+        });
+        const linksInput = Array.isArray(crossLinks) ? crossLinks : (rm.crossLinks || []);
+        const nextCrossLinks = linksInput.map((l) => ({
+            ...l,
+            fromId: idMap.get(l.fromId) || l.fromId,
+            toId: idMap.get(l.toId) || l.toId,
+        }));
+        // Replaced nodes keep their old edges remapped above; all non-targets remain intact.
+        return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes, crossLinks: nextCrossLinks }), rejected };
     }
     
     function normalizeHotState(raw) {
@@ -2591,6 +2780,7 @@ const __ad_modules = {
             antiRepeat: {
                 recentScenes: normalizeRecentScenes(ar.recentScenes),
                 recentIntimate: normalizeRecentIntimates(ar.recentIntimate),
+                recentEvents: normalizeRecentEvents(ar.recentEvents),
             },
             threads,
             queue,
@@ -2717,6 +2907,20 @@ const __ad_modules = {
         return rows;
     }
     
+    function normalizeRoadmapTexts(raw) {
+        if (!isPlainObject(raw)) return {};
+        const out = {};
+        for (const [rawId, value] of Object.entries(raw)) {
+            if (Object.keys(out).length >= LIMITS.roadmapTexts) break;
+            const id = cleanString(rawId, 16, '');
+            if (!id || !isPlainObject(value)) continue;
+            const spoiler = cleanString(value.spoiler, ROADMAP_LIMITS.spoiler, '');
+            const triggerHint = cleanString(value.triggerHint, ROADMAP_LIMITS.spoiler, '');
+            if (spoiler || triggerHint) out[id] = { spoiler, triggerHint };
+        }
+        return out;
+    }
+    
     function normalizeColdState(raw) {
         const r = isPlainObject(raw) ? raw : {};
         let deck = Array.isArray(r.eventDeck) ? r.eventDeck.map(normalizeEventCard).filter(Boolean) : [];
@@ -2753,6 +2957,7 @@ const __ad_modules = {
                 ? { before: normalizeRoadmap(r.lastRoadmapUndo.before), at: Number(r.lastRoadmapUndo.at) || 0 }
                 : null,
             eventDeck: deck,
+            roadmapTexts: normalizeRoadmapTexts(r.roadmapTexts),
             coldMemo: normalizeColdArchive(r.coldMemo),
             coldAspects: normalizeColdArchive(r.coldAspects),
             sceneHistory: normalizeRecentScenes(r.sceneHistory).slice(-30),
@@ -2896,9 +3101,10 @@ const __ad_modules = {
      * Fit a snapshot within the byte budget. Trims decorative/optional detail first,
      * then progressively compresses all strings. Hard constraints (caps) stay intact.
      */
-    function roadmapSqueeze(state, { title = 30, spoiler = 80, past = 6, forecast = 4, label = 24 } = {}) {
+    function roadmapSqueeze(state, { title = 30, spoiler = 80, past = 6, forecast = 4, label = 24, links = ROADMAP_LIMITS.crossLinks, hint = 32, linkLabel = label } = {}) {
         const rm = state.roadmap;
         if (!rm || !Array.isArray(rm.nodes)) return;
+        rm.crossLinks = (rm.crossLinks || []).slice(0, links).map((l) => ({ ...l, label: short(l.label, Math.max(0, Math.min(24, linkLabel))) }));
         const pastNodes = rm.nodes.filter((n) => n.status === 'past').slice(-past);
         const openAll = rm.nodes.filter((n) => n.status !== 'past');
         const required = [];
@@ -2916,8 +3122,14 @@ const __ad_modules = {
             title: short(n.title, title),
             spoiler: short(n.spoiler, spoiler),
             branchSeed: short(n.branchSeed, 24),
-            triggerHint: short(n.triggerHint, 32),
+            triggerHint: short(n.triggerHint, hint),
+            rippleReason: n.stale ? short(n.rippleReason, 40) : '',
         }));
+        const keptIds = new Set(rm.nodes.map((n) => n.id));
+        rm.crossLinks = (rm.crossLinks || [])
+            .filter((l) => keptIds.has(l.fromId) && keptIds.has(l.toId))
+            .slice(0, links)
+            .map((l) => ({ ...l, label: short(l.label, Math.max(0, Math.min(24, linkLabel))) }));
     }
     
     function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
@@ -2929,33 +3141,28 @@ const __ad_modules = {
         state.roadmap = normalizeRoadmap({ ...state.roadmap, nodes: [...pastNodes, ...restNodes] });
         if (snapshotBytes(state) <= budgetBytes) return state;
     
-        // Tier 1 — trim secondary detail.
-        castSqueeze(state);
-        state.threads = state.threads.slice(0, 2).map((t) => ({ ...t, note: short(t.note, 26) }));
-        state.queue = state.queue.slice(0, 2).map((c) => ({ ...c, cue: short(c.cue, 80) }));
-        state.arc.l2 = state.arc.l2.slice(0, 2).map((n) => ({ ...n, text: short(n.text, 42) }));
-        state.arc.l1 = state.arc.l1.map((n) => ({ ...n, goal: short(n.goal, 48) }));
-        state.arc.secrets = state.arc.secrets.slice(0, 2).map((s) => short(s, 34));
+        // Tier 1 — shorten text aggressively without dropping lanes, cast, queue,
+        // recent event cooldown, or roadmap topology.
+        castSqueeze(state, { voice: 4, mask: '', vibe: '', gate: 6, flaw: 5, truth: 6, memo: 0, aspects: 0 });
+        state.threads = state.threads.slice(0, 1).map((t) => ({ ...t, note: short(t.note, 8) }));
+        state.queue = state.queue.slice(0, LIMITS.queue).map((c) => ({ ...c, cue: short(c.cue, 8) }));
+        state.arc.l2 = state.arc.l2.slice(0, 2).map((n) => ({ ...n, text: short(n.text, 8) }));
+        state.arc.l1 = state.arc.l1.map((n) => ({ ...n, goal: short(n.goal, 4) }));
+        state.arc.secrets = state.arc.secrets.slice(0, 1).map((s) => short(s, 8));
         state.arc.authorIntent = {
             ...state.arc.authorIntent,
-            premise: short(state.arc.authorIntent.premise, 56),
-            tone: short(state.arc.authorIntent.tone, 24),
-            hookSeeds: state.arc.authorIntent.hookSeeds.slice(0, 3).map((s) => short(s, 26)),
+            premise: short(state.arc.authorIntent.premise, 18),
+            tone: short(state.arc.authorIntent.tone, 8),
+            hookSeeds: state.arc.authorIntent.hookSeeds.slice(0, 1).map((s) => short(s, 8)),
         };
-        state.arc.l0 = short(state.arc.l0, 56);
-        state.arc.endgame = short(state.arc.endgame, 56);
-        state.offscreen = short(state.offscreen, 40);
-        state.wish = short(state.wish, 40);
-        state.optionalReplies = state.optionalReplies.slice(0, 2).map((s) => short(s, 20));
-        roadmapSqueeze(state, { title: 22, spoiler: 50, past: 4, forecast: 4, label: 14 });
-        state.arc.customFit = normalizeCustomFit({
-            ...state.arc.customFit,
-            tropeBlend: short(state.arc.customFit.tropeBlend || state.arc.customFit.coreTwist, 34),
-            coreTwist: short(state.arc.customFit.coreTwist || state.arc.customFit.tropeBlend, 34),
-            pacingStyle: short(state.arc.customFit.pacingStyle, 34),
-            castAngle: short(state.arc.customFit.castAngle, 34),
-            surpriseSlot: short(state.arc.customFit.surpriseSlot, 34),
-        });
+        state.arc.l0 = short(state.arc.l0, 14);
+        state.arc.endgame = short(state.arc.endgame, 14);
+        state.offscreen = '';
+        state.wish = short(state.wish, 12);
+        state.optionalReplies = [];
+        roadmapSqueeze(state, { title: 6, spoiler: 0, past: 6, forecast: 6, label: 6, links: 12, hint: 0, linkLabel: 0 });
+        state.antiRepeat.recentEvents = (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents);
+        state.arc.customFit = normalizeCustomFit({ locked: state.arc.customFit?.locked === true });
         if (state.turn) {
             state.turn = {
                 cueType: state.turn.cueType ? short(state.turn.cueType, 12) : null,
@@ -2969,9 +3176,9 @@ const __ad_modules = {
                 } : null,
             };
         }
-        choicesSqueeze(state, { count: 4, label: 12, text: 42, checkLabel: 10, stakes: 36 });
-        state.antiRepeat.recentScenes = state.antiRepeat.recentScenes.slice(-2);
-        state.antiRepeat.recentIntimate = state.antiRepeat.recentIntimate.slice(-1);
+        choicesSqueeze(state, { count: 4, label: 4, text: 8, checkLabel: 4, stakes: 0 });
+        state.antiRepeat.recentScenes = state.antiRepeat.recentScenes.slice(-1);
+        state.antiRepeat.recentIntimate = [];
         if (state.lastRoll) state.lastRoll.label = short(state.lastRoll.label, 16);
         if (snapshotBytes(state) <= budgetBytes) return state;
     
@@ -2993,7 +3200,8 @@ const __ad_modules = {
         state.offscreen = short(state.offscreen, 20);
         state.wish = short(state.wish, 20);
         state.optionalReplies = state.optionalReplies.slice(0, 1).map((s) => short(s, 10));
-        roadmapSqueeze(state, { title: 12, spoiler: 24, past: 2, forecast: 2, label: 8 });
+        roadmapSqueeze(state, { title: 12, spoiler: 24, past: 4, forecast: 4, label: 8, links: 8 });
+        state.antiRepeat.recentEvents = (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents);
         state.arc.customFit = normalizeCustomFit({
             ...state.arc.customFit,
             tropeBlend: short(state.arc.customFit.tropeBlend || state.arc.customFit.coreTwist, 16),
@@ -3029,8 +3237,8 @@ const __ad_modules = {
         state.offscreen = '';
         state.wish = '';
         state.optionalReplies = [];
-        roadmapSqueeze(state, { title: 8, spoiler: 14, past: 1, forecast: 2, label: 6 });
-        state.antiRepeat = { recentScenes: [], recentIntimate: [] };
+        roadmapSqueeze(state, { title: 8, spoiler: 14, past: 2, forecast: 3, label: 6, links: 4 });
+        state.antiRepeat = { recentScenes: [], recentIntimate: [], recentEvents: (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents) };
         choicesSqueeze(state, { count: 3, label: 7, text: 24, checkLabel: 6, stakes: 0 });
         if (state.pendingCheck) state.pendingCheck.stakes = '';
         if (state.lastRoll) state.lastRoll.label = short(state.lastRoll.label, 8);
@@ -3048,7 +3256,7 @@ const __ad_modules = {
         state.arc.endgame = short(state.arc.endgame, 22);
         state.arc.authorIntent.premise = short(state.arc.authorIntent.premise, 20);
         state.arc.authorIntent.tone = short(state.arc.authorIntent.tone, 8);
-        roadmapSqueeze(state, { title: 6, spoiler: 10, past: 0, forecast: 2, label: 4 });
+        roadmapSqueeze(state, { title: 6, spoiler: 10, past: 1, forecast: 2, label: 4, links: 2 });
         if (state.pendingCheck) {
             state.pendingCheck.label = short(state.pendingCheck.label, 6);
             state.pendingCheck.stakes = '';
@@ -3760,6 +3968,8 @@ const __ad_modules = {
     exports.STAGE_LABELS = STAGE_LABELS;
     exports.THREAD_STAGES = THREAD_STAGES;
     exports.EVENT_CATS = EVENT_CATS;
+    exports.EVENT_TRAIT_AXES = EVENT_TRAIT_AXES;
+    exports.EVENT_INTENSITIES = EVENT_INTENSITIES;
     exports.DICE_DOMAINS = DICE_DOMAINS;
     exports.DICE_OUTCOMES = DICE_OUTCOMES;
     exports.CAST_FOCUS_MODES = CAST_FOCUS_MODES;
@@ -4696,7 +4906,7 @@ const __ad_modules = {
      * Owns rollback lookup, relation hard locks, commit transition, scene and
      * intimate anti-repeat, local d100 decisions, Galgame choices and the leak guard.
      */
-    const { normalizeHotState, normalizeColdState, normalizeSettings, normalizeChoice, normalizeChoices, normalizeCheck, normalizeRoll, normalizeSceneTag, normalizeIntimateTag, normalizeCue, normalizeThread, normalizeEventCard, normalizeCastEntry, normalizeVoice, normalizeL1Node, normalizeL2Node, STAGES, STAGE_INDEX, THREAD_STAGES, LIMITS, cleanString, cleanStringArray, clipText, deepClone, clampInt, clampNumber, fitSnapshot, isPlainObject } = __require("schema.js");
+    const { normalizeHotState, normalizeColdState, normalizeSettings, normalizeChoice, normalizeChoices, normalizeCheck, normalizeRoll, normalizeSceneTag, normalizeIntimateTag, normalizeCue, normalizeThread, normalizeEventCard, normalizeCastEntry, normalizeVoice, normalizeL1Node, normalizeL2Node, EVENT_TRAIT_AXES, STAGES, STAGE_INDEX, THREAD_STAGES, LIMITS, cleanString, cleanStringArray, clipText, deepClone, clampInt, clampNumber, fitSnapshot, isPlainObject } = __require("schema.js");
     const { drawTemplate, drawFallbackChoices, templatesOf, BASE_WEIGHTS } = __require("templates.js");
     const { isPositiveStyleRule } = __require("taste.js");
     const { resolveCheck, detectRiskCheck, synthesizeAlwaysCheck, evaluateChance, isContinuationCommand, outcomeLabel, DICE_DOMAIN_LABEL, DICE_OUTCOME_DIRECTIVE } = __require("dice.js");
@@ -5228,31 +5438,85 @@ const __ad_modules = {
     /* Event deck helpers                                                  */
     /* ------------------------------------------------------------------ */
 
-    function getEventCandidates(eventDeck, { act = 1, limit = 3, rng = Math.random, focus = 'ensemble', tastePolicy = null } = {}) {
+    function getEventCandidates(eventDeck, {
+        act = 1, limit = 3, rng = Math.random, focus = 'ensemble', tastePolicy = null,
+        ownerChars = null, traitAxis = null, intensity = null, linkTarget = null,
+        recentEvents = [], castNames = [], excludeIds = [],
+    } = {}) {
         const cards = normalizeColdState({ eventDeck }).eventDeck;
-        let pool = cards.filter((c) => !c.used && c.act.includes(act));
+        const ownersWant = cleanStringArray(ownerChars, { maxItems: 4, maxLen: 24 });
+        const exclude = new Set(Array.isArray(excludeIds) ? excludeIds : []);
+        const castSet = new Set((Array.isArray(castNames) ? castNames : []).map((x) => String(x)));
+        const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : null;
+        const exclusionTags = (policy?.exclusionTags || []).map((x) => String(x).toLowerCase()).filter((x) => x.length >= 2);
+        const recentBlocked = new Set((Array.isArray(recentEvents) ? recentEvents : []).slice(-3)
+            .filter((e) => e?.char && e?.axis).map((e) => `${e.char}|${e.axis}`));
+        const oneOnOne = !!policy?.oneOnOne;
+        const forbidThird = !!policy?.forbiddenThirdParty;
+        const passive = /(protagonist_victim|protagonist_passive|被绿|苦主|受害者|戴绿|被ntr|ntr被动|被动绿)/i;
+        const steal = /(截胡|抢人|夺走|绿帽|第三者|插足|背叛|ntr)/i;
+        const active = /(protagonist_active|主动截胡|主动抢|主动夺|主动介入|截胡|抢人|夺走)/i;
+
+        const filtered = cards.filter((c) => !c.used && c.act.includes(act) && !exclude.has(c.id));
+        let pool = filtered.filter((card) => {
+            const owners = card.ownerChars || [];
+            const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat || ''} ${card.linkTarget || ''}`.toLowerCase();
+            if (exclusionTags.some((tag) => hay.includes(tag))) return false;
+            if ((oneOnOne || forbidThird || focus === 'solo') && card.linkTarget === 'cross') return false;
+            if ((oneOnOne || forbidThird || focus === 'solo') && owners.length > 1) return false;
+            if ((oneOnOne || forbidThird || focus === 'solo') && card.cat === 'world') return false;
+            if (castSet.size && owners.some((owner) => !castSet.has(owner))) return false;
+            if (ownersWant.length && owners.length && !owners.some((owner) => ownersWant.includes(owner))) {
+                // A specific requested character can still see generic cards without
+                // owners, but cards explicitly owned by someone else are less relevant.
+                return false;
+            }
+            if (recentBlocked.size && owners.some((owner) => recentBlocked.has(`${owner}|${card.traitAxis}`))) return false;
+            if (policy?.victimPerspectiveExcluded && passive.test(hay)) return false;
+            if (policy?.allowActiveSteal && policy?.victimPerspectiveExcluded && steal.test(hay) && !active.test(hay)) return false;
+            return true;
+        });
+        if (!pool.length) {
+            // If an owner filter removed everything, retry without the owner lens so
+            // a manual request still gets a safe generic card when available.
+            pool = filtered.filter((card) => {
+                const owners = card.ownerChars || [];
+                const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat || ''} ${card.linkTarget || ''}`.toLowerCase();
+                if (exclusionTags.some((tag) => hay.includes(tag))) return false;
+                if ((oneOnOne || forbidThird || focus === 'solo') && (card.linkTarget === 'cross' || owners.length > 1 || card.cat === 'world')) return false;
+                if (castSet.size && owners.some((owner) => !castSet.has(owner))) return false;
+                if (card.traitAxis && owners.some((owner) => recentBlocked.has(`${owner}|${card.traitAxis}`))) return false;
+                if (policy?.victimPerspectiveExcluded && passive.test(hay)) return false;
+                if (policy?.allowActiveSteal && policy?.victimPerspectiveExcluded && steal.test(hay) && !active.test(hay)) return false;
+                return true;
+            });
+        }
         if (focus === 'solo') {
             const preferred = pool.filter((c) => ['solo', 'bond', 'daily'].includes(c.cat));
             if (preferred.length) pool = preferred;
             else pool = pool.filter((c) => c.cat !== 'world');
         }
         const arr = [...pool];
-        const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : null;
         const policyTags = policy ? [...(policy.tropeTags || []), ...(policy.kinkTags || []), ...(policy.styleTags || [])] : [];
         const policyActive = !!policy && (policyTags.length > 0 || policy.allowActiveSteal || policy.oneOnOne || policy.forbiddenThirdParty || policy.preferIntimacy);
-        if (policyActive) {
-            // Policy weights event category and tag matches; random jitter keeps variety.
+        const hasPreference = policyActive || ownersWant.length || traitAxis || intensity || linkTarget || recentBlocked.size;
+        if (hasPreference) {
             const score = (card) => {
+                const owners = card.ownerChars || [];
                 const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat}`;
                 let s = 0;
                 for (const tag of policyTags) if (tag.length >= 2 && hay.includes(tag)) s += 2;
-                if (policy.oneOnOne) {
+                if (policy?.oneOnOne) {
                     if (card.cat === 'world') s -= 3;
                     if (['bond', 'daily', 'solo'].includes(card.cat)) s += 1;
                 }
-                if (policy.allowActiveSteal && ['main', 'world', 'bond'].includes(card.cat)) s += 1;
-                if (policy.preferIntimacy && ['bond', 'solo'].includes(card.cat)) s += 1;
-                if (policy.forbiddenThirdParty && !policy.allowActiveSteal && card.cat === 'world') s -= 2;
+                if (policy?.allowActiveSteal && ['main', 'world', 'bond'].includes(card.cat)) s += 1;
+                if (policy?.preferIntimacy && ['bond', 'solo'].includes(card.cat)) s += 1;
+                if (policy?.forbiddenThirdParty && !policy?.allowActiveSteal && card.cat === 'world') s -= 2;
+                if (ownersWant.length && owners.some((owner) => ownersWant.includes(owner))) s += 4;
+                if (traitAxis && card.traitAxis === traitAxis) s += 2;
+                if (intensity && card.intensity === intensity) s += 1;
+                if (linkTarget && card.linkTarget === linkTarget) s += 2;
                 return s + (Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * 0.6);
             };
             arr.sort((a, b) => score(b) - score(a));
@@ -5319,6 +5583,132 @@ const __ad_modules = {
             added.push(card);
         }
         return { cold, added };
+    }
+
+    function filterGeneratedEventCards(rawCards, { castNames = [], focus = null, requireAnchor = false } = {}) {
+        const cast = new Set(Array.isArray(castNames) ? castNames : []);
+        return (Array.isArray(rawCards) ? rawCards : []).map(normalizeEventCard).filter(Boolean).filter((card) => {
+            if (cast.size && card.ownerChars.some((name) => !cast.has(name))) return false;
+            if (cast.size && requireAnchor) {
+                const anchored = card.ownerChars.length || card.traitAxis || card.linkTarget;
+                if (!anchored) return false;
+                if (focus === 'solo' && card.linkTarget === 'cross') return false;
+            }
+            return true;
+        });
+    }
+
+    function eventCueType(cat) {
+        if (cat === 'world') return 'world_hook';
+        if (cat === 'solo') return 'solo_spark';
+        if (cat === 'daily') return 'daily_echo';
+        if (cat === 'bond') return 'tease';
+        return 'twist';
+    }
+
+    function fallbackRandomEventCard({ hot, characterName, settings, focus, turn = 0 }) {
+        const names = Object.keys(hot.cast || {});
+        if (!names.length) return null;
+        const name = names.includes(characterName) ? characterName : names[Math.abs(Number(turn) || 0) % names.length];
+        const cast = hot.cast[name] || {};
+        const voice = cast.voice || {};
+        const axisOrder = ['contrast', 'coreDrive', 'rel', 'memo', 'flaw', 'tabooEdge', 'crossLine'];
+        const blockedAxes = new Set((hot.antiRepeat.recentEvents || []).slice(-3)
+            .filter((e) => e.char === name && e.axis).map((e) => e.axis));
+        const axis = axisOrder.find((a) => {
+            if (blockedAxes.has(a)) return false;
+            if (a === 'contrast') return !!voice.contrast;
+            if (a === 'coreDrive') return !!voice.coreDrive;
+            if (a === 'rel') return !!cast.rel;
+            if (a === 'memo') return !!(cast.memo?.[0] || cast.aspects?.[0]);
+            if (a === 'flaw') return !!cast.actorMask;
+            if (a === 'tabooEdge') return !!cast.actorMask;
+            return true;
+        }) || 'contrast';
+        const safeBits = {
+            contrast: voice.contrast, coreDrive: voice.coreDrive, rel: cast.rel,
+            memo: cast.memo?.[0] || cast.aspects?.[0], flaw: cast.actorMask,
+            tabooEdge: cast.actorMask, crossLine: cast.aspects?.[0] || voice.contrast,
+        };
+        const bit = cleanString(safeBits[axis] || '', 40, '');
+        const phrase = bit ? `（${bit}）` : '';
+        const hook = axis === 'crossLine'
+            ? `${name}的一个日常动作把两条角色线牵到同一个场面：${bit || '原本不该同时出现的人，被迫面对彼此的选择'}。`
+            : axis === 'flaw'
+                ? `${name}被一个小选择逼到惯常反应失效：表面仍端着${phrase}，动作却先露出矛盾。`
+                : axis === 'tabooEdge'
+                    ? `${name}在别人都以为会退让的时刻停住：${bit || '一句没说出口的话'}让在场的人重新判断他/她的底线。`
+                    : axis === 'rel'
+                        ? `${name}当众把关系站位往前提了一步：${bit || '一个原本属于私下照顾的动作'}，被所有人看见。`
+                        : axis === 'memo'
+                            ? `${name}忽然提起一段只属于过去的细节：${bit || '一件旧物'}，语气像随口一说，却让场面安静下来。`
+                            : `${name}的一件小事露出真实底色：${bit || '他/她先顾的东西'}，和平时表现出的样子并不完全一致。`;
+        return normalizeEventCard({
+            id: `ev_fb_${name}_${Number(turn) || 0}`.slice(0, 24),
+            cat: focus === 'solo' ? 'solo' : (axis === 'crossLine' ? 'world' : 'bond'),
+            act: [hot.arc?.act || 1],
+            tags: [axis],
+            hook,
+            used: false,
+            ownerChars: [name],
+            traitAxis: axis,
+            intensity: 'mid',
+            linkTarget: axis === 'crossLine' ? 'cross' : 'main',
+        });
+    }
+
+    /** Pick one real cast character's random event cue. Reuses eventDeck and
+     * local weights; if no suitable card exists, derives a structured seed from
+     * cast fields without making an extra LLM request. */
+    function rollCharacterRandomEvent({
+        hot: hotRaw, cold: coldRaw, settings: settingsRaw = {}, focus = null, characterName = null,
+        rng = Math.random, tastePolicy = null, turn = 0,
+    } = {}) {
+        const hot = normalizeHotState(hotRaw);
+        const cold = normalizeColdState(coldRaw);
+        const settings = normalizeSettings(settingsRaw);
+        const f = focus || resolveCastFocus({ hot, settings });
+        const names = Object.keys(hot.cast || {});
+        let target = cleanString(characterName, 24, '');
+        if (!target || !hot.cast[target]) {
+            const recentChars = new Set((hot.antiRepeat.recentEvents || []).slice(-3).map((e) => e.char).filter(Boolean));
+            const absent = names.filter((n) => !recentChars.has(n));
+            const pool = absent.length ? absent : names;
+            target = pool.length ? pool[Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * pool.length)] : '';
+        }
+        const queuedIds = (hot.queue || []).map((c) => c.eventId).filter(Boolean);
+        const candidates = getEventCandidates(cold.eventDeck, {
+            act: hot.arc.act, limit: 12, rng, focus: f, tastePolicy,
+            ownerChars: target ? [target] : [], recentEvents: hot.antiRepeat.recentEvents,
+            castNames: names, excludeIds: queuedIds,
+        });
+        let card = candidates[0] || null;
+        let nextCold = cold;
+        let fromFallback = false;
+        if (!card) {
+            const fallback = fallbackRandomEventCard({ hot, characterName: target, settings, focus: f, turn });
+            if (!fallback) return null;
+            const appended = appendEventCards(cold, [fallback]);
+            nextCold = appended.cold;
+            card = appended.added[0] || nextCold.eventDeck.find((e) => e.hook === fallback.hook) || fallback;
+            fromFallback = true;
+        }
+        const ownerChars = card.ownerChars?.length ? card.ownerChars : (target ? [target] : []);
+        let cue = sanitizeActorCue(card.hook, {
+            hot, settings, futureQueue: hot.queue,
+            extraHidden: [card.traitAxis, ...ownerChars].filter((x) => x && !names.includes(x)),
+        });
+        if (!cue || !stripPunctuation(cue)) {
+            if (card.cat === 'world' && f === 'solo') return null;
+            cue = sanitizeActorCue(fallbackRandomEventCard({ hot, characterName: target, settings, focus: f, turn })?.hook || '', { hot, settings, futureQueue: hot.queue });
+            if (!cue || !stripPunctuation(cue)) return null;
+        }
+        return {
+            card, cold: nextCold, fromFallback,
+            cue: { type: eventCueType(card.cat), cue, stop: false, eventId: card.id },
+            ownerChars, traitAxis: card.traitAxis || '', intensity: card.intensity || 'mid',
+            linkTarget: card.linkTarget || '', focus: f,
+        };
     }
 
     /* ------------------------------------------------------------------ */
@@ -5823,7 +6213,9 @@ const __ad_modules = {
 
         // Events (small refill batches).
         if (Array.isArray(res.newEvents)) {
-            const { cold: nextCold, added } = appendEventCards(cold, res.newEvents);
+            const castNames = Object.keys(hot.cast || {});
+            const cards = filterGeneratedEventCards(res.newEvents, { castNames, focus: hot.castFocus, requireAnchor: false });
+            const { cold: nextCold, added } = appendEventCards(cold, cards);
             cold = nextCold;
             flags.eventsAdded = added.length;
         }
@@ -5901,6 +6293,8 @@ const __ad_modules = {
     exports.getEventDeficits = getEventDeficits;
     exports.needsEventRefill = needsEventRefill;
     exports.appendEventCards = appendEventCards;
+    exports.filterGeneratedEventCards = filterGeneratedEventCards;
+    exports.rollCharacterRandomEvent = rollCharacterRandomEvent;
     exports.buildTemplateVars = buildTemplateVars;
     exports.makeFallbackCue = makeFallbackCue;
     exports.getAutoTurnLimit = getAutoTurnLimit;
@@ -5927,7 +6321,7 @@ const __ad_modules = {
      * event refill, single-node reroll, private director chat and the triple lock.
      */
     const { repairJson, normalizeHotState, normalizeColdState, normalizeSettings, normalizeCastEntry, normalizeEventCard, normalizeChoice, normalizeChoices, normalizeCheck, normalizeStoryBible, normalizeThread, normalizeCue, cleanString, cleanStringArray, deepClone, isPlainObject, clipText, fitSnapshot, LIMITS, STAGES, THREAD_STAGES, EVENT_CATS, normalizeL1Node, normalizeL2Node, normalizeSceneTag, normalizeAuthorIntent } = __require("schema.js");
-    const { applyDirectorResponse, sanitizeChoices, sanitizePendingCheck, sanitizeActorCue, collectSensitiveTerms, buildTemplateVars, getEventCandidates, getEventDeficits, pickActor, resolveCastFocus, evaluateIntimateRest, applyL1Reroll, buildActorPrompt } = __require("engine.js");
+    const { applyDirectorResponse, sanitizeChoices, sanitizePendingCheck, sanitizeActorCue, collectSensitiveTerms, buildTemplateVars, getEventCandidates, getEventDeficits, pickActor, resolveCastFocus, evaluateIntimateRest, applyL1Reroll, buildActorPrompt, filterGeneratedEventCards } = __require("engine.js");
     const { drawWeightedCue, drawIntimateVariation, drawFallbackChoices, templatesOf, BRANCH_SEEDS } = __require("templates.js");
     const { DICE_DOMAIN_LABEL, DICE_OUTCOME_LABEL, DICE_OUTCOME_DIRECTIVE, evaluateChance, detectRiskCheck } = __require("dice.js");
     const { tastePromptBlock, profileReviewContextBlock, PROFILE_REVIEW_INSTRUCTIONS, PROFILE_REVIEW_SCHEMA_TEXT, mergeCustomFit, normalizeDeckTilt } = __require("taste.js");
@@ -6093,10 +6487,10 @@ const __ad_modules = {
     - castFocus=solo 时，禁止设置情敌/第三者/无关反派；world 类事件尽量少给，改给 solo/bond/daily 的二人高浓度事件。
     - arc.customFit 是「口味 × 原卡」定制：把后面 prompt 给出的全局/当前卡画像与喜好，翻译成当前卡允许的势力、规则、道具与人物反差；不得违背 authorIntent 或强改题材底色，必须保留 surpriseSlot（约 20%~30% 意外留白）。若没有画像，也要给出贴合原卡的保底 customFit。locked 初始为 false。
     - 画像、喜好、feedback 与 dislikes 只供后台，绝不可写进 choices 或 offscreen。
-    - 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点以 fromNodeIds 数组表达 DAG（多线交汇可多亲，order 拓扑递增）；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 3~8 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。
+    - 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点以 fromNodeIds 数组表达 DAG（多线交汇可多亲，order 拓扑递增）；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 3~8 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。可输出紧凑 crossLinks：[{"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}]；两端必须存在于 roadmap.nodes、fromId 的 order 必须小于 toId（保持拓扑防环），最多 16 条。
     ${JSON_ONLY}
     输出格式：
-    {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":""},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":""}]}}`;
+    {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":""},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":""}],"crossLinks":[]}}`;
     
     const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责正文演出，你负责根据已发生事实规划下一步剧情并更新状态。${JSON_ONLY}
     
@@ -6125,7 +6519,7 @@ const __ad_modules = {
     
     五、去重与牌堆
     - threads 最多 3 条。新 thread 只能从 plant 起步；已有 thread 的 stage 每次最多前进一级（plant→press→reveal）。stage=reveal 后可在本拍 resolved=true 收束。
-    - 若 prompt 给出“牌堆缺口”，newEvents 才给 4~6 张（id 用 e 开头唯一，hook 单行事件种子，cat 按缺口和使用者 focus 分配）；没有缺口时 newEvents 必须是 []。
+    - 若 prompt 给出“牌堆缺口”，newEvents 才给 4~6 张（id 用 e 开头唯一，hook 单行事件种子，cat 按缺口和使用者 focus 分配）；没有缺口时 newEvents 必须是 []。newEvents 可选带 ownerChars（必须来自现有 cast）、traitAxis（coreDrive|flaw|contrast|tabooEdge|rel|memo|crossLine）、intensity（low|mid|high）、linkTarget（main|cross 或现有角色名）；无角色锚点的空泛卡不要输出。
     
     六、场景指纹
     - sceneTag 记录“最近正文刚刚发生”的场景（不是未来 cue）：{mode,loc,activity,register,intimate}。
@@ -6138,13 +6532,13 @@ const __ad_modules = {
     
     八、路线图（唯一未来计划）
     - roadmap 是唯一未来计划；旧版 L1/L2 仅作兼容读取，不得用来改写路线图。
-    - 当 prompt 标记 roadmapUpdateDue=true 时，输出 roadmapForecast：2~8 个新的 forecast 节点，替换未锁定的旧未来节点。必须保留已发生/进行中/锁定节点；用 fromNodeIds 数组表达多线汇合（可多亲）；order 拓扑递增；每条角色路线至少保留一个节点；无效/被拒绝站点标题不得复用；必须根据最近已发生事实、当前角色关系、wish 与最新偏好重推，不能只改标题换皮。
+    - 当 prompt 标记 roadmapUpdateDue=true 时，输出 roadmapForecast 和可选 roadmapCrossLinks：roadmapForecast 给 2~8 个新的 forecast 节点，替换未锁定的旧未来节点；必须保留已发生/进行中/锁定节点；用 fromNodeIds 数组表达多线汇合（可多亲）；order 拓扑递增；每条角色路线至少保留一个节点；无效/被拒绝站点标题不得复用；必须根据最近已发生事实、当前角色关系、wish 与最新偏好重推，不能只改标题换皮。roadmapCrossLinks 格式为 {"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}，两端必须在 roadmap 中，fromId 的 order 小于 toId，最多 16 条。
     - 新节点格式：{"id":"","order":1,"title":"","spoiler":"","status":"forecast","lineIds":["main","char:角色名"],"fromNodeIds":["当前节点id"],"origin":"director","locked":false,"stale":false,"branchSeed":"","triggerHint":""}。
     - 若 prompt 没有要求 roadmapUpdateDue，或没有路线图（尚未精读提取），roadmapForecast 必须为 null。
     - 同时必须输出布尔 driftDetected：仅当最近已发生事实明显偏离当前 roadmap（换幕、关系/事件失控、玩家拒绝当前未来）时为 true；普通成功或平稳推进必须为 false。它是下一轮路线重推的触发信号。
     
     输出 JSON（未提到的字段可保持空数组/null）：
-    {"pace":{"tension":0,"heat":0,"cooldown":0},"l1Done":[],"l2":[{"id":"n1","text":"","done":false}],"cast":{"角色名":{"rel":"guarded","affDelta":0,"guardDelta":0,"gateMet":false,"flawHit":false,"gate":"","flaw":"","truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","stage":"plant","ttl":3,"note":"","resolved":false}],"queue":[{"type":"tease","cue":"","stop":false}],"choices":[{"label":"","text":"","tone":"soft","check":{"enabled":true,"domain":"social","target":"","label":"","dc":55,"stakes":""}}],"pendingCheck":null,"sceneTag":{"mode":"daily","loc":"","activity":"","register":"","intimate":false},"intimateTag":null,"offscreen":"","newEvents":[],"replanArc":false,"customFitUpdate":null,"profileReview":null,"roadmapForecast":null,"driftDetected":false}`;
+    {"pace":{"tension":0,"heat":0,"cooldown":0},"l1Done":[],"l2":[{"id":"n1","text":"","done":false}],"cast":{"角色名":{"rel":"guarded","affDelta":0,"guardDelta":0,"gateMet":false,"flawHit":false,"gate":"","flaw":"","truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","stage":"plant","ttl":3,"note":"","resolved":false}],"queue":[{"type":"tease","cue":"","stop":false}],"choices":[{"label":"","text":"","tone":"soft","check":{"enabled":true,"domain":"social","target":"","label":"","dc":55,"stakes":""}}],"pendingCheck":null,"sceneTag":{"mode":"daily","loc":"","activity":"","register":"","intimate":false},"intimateTag":null,"offscreen":"","newEvents":[],"replanArc":false,"customFitUpdate":null,"profileReview":null,"roadmapForecast":null,"roadmapCrossLinks":[],"driftDetected":false}`;
     
     const REPLAN_SYSTEM = `你是 AutoDirector 的重排大纲编剧。用户要求结合历史与记忆重新规划后续走向。
     硬规则：
@@ -6154,10 +6548,10 @@ const __ad_modules = {
     - 避开用户已经表示讨厌的支线，体面地收束，不硬拗。
     - 保护作者本意：authorIntent 若未锁定可微调，但不得脱离原卡基调；storyBible 只读。
     - queue 2~3 拍，摄影机可见；choices 3~4 条（若 showChoicesBar）；checks 只写 DC，不写骰点。newEvents 仅当 prompt 给出缺口时给 4~6 张。
-    - 路线图是唯一未来计划：重算/换幕时必须输出 roadmapForecast（若当前已有路线图），替换未锁定的 forecast，保留 past/current/locked；用 fromNodeIds 表达交汇，order 拓扑递增，每条角色线至少一个节点；禁止复用 rejectedDrafts 标题；根据最新已发生事实与偏好重推，不得只改标题换皮。若本轮事实明显偏离当前路线，同时输出 driftDetected=true，否则 false。
+    - 路线图是唯一未来计划：重算/换幕时必须输出 roadmapForecast（若当前已有路线图），替换未锁定的 forecast，保留 past/current/locked；用 fromNodeIds 表达交汇，order 拓扑递增，每条角色线至少一个节点；禁止复用 rejectedDrafts 标题；根据最新已发生事实与偏好重推，不得只改标题换皮。若本轮事实明显偏离当前路线，同时输出 driftDetected=true，否则 false。可同时输出 roadmapCrossLinks（{"id","fromId","toId","kind","label"} 数组，最多 16 条，两端必须存在且保持从前到后的方向）。
     - 若 prompt 给出画像/口味本或 arc.customFit：把抽象偏好本土化翻译进当前卡（势力/规则/道具/人物反差），不得违背 authorIntent 或强改题材底色，不照搬上一张卡专名；customFit 未锁定时输出 customFitUpdate（含 surpriseSlot）；locked=true 时不要输出或原样返回空。推荐同时给出 deckTilt（未来补牌偏好，可选）。
     ${JSON_ONLY}
-    输出 JSON：{"authorIntent":{"premise":"","tone":"","hookSeeds":[]},"l0":"","endgame":"","secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFitUpdate":null,"deckTilt":null,"roadmapForecast":null,"driftDetected":false,"cast":{"角色名":{"truth":"","gate":"","flaw":"","actorMask":"","vibe":"","voice":{"speech":"","coreDrive":"","taboo":"","contrast":""}}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"queue":[],"choices":[],"pendingCheck":null,"offscreen":"","newEvents":[]}`;
+    输出 JSON：{"authorIntent":{"premise":"","tone":"","hookSeeds":[]},"l0":"","endgame":"","secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFitUpdate":null,"deckTilt":null,"roadmapForecast":null,"roadmapCrossLinks":[],"driftDetected":false,"cast":{"角色名":{"truth":"","gate":"","flaw":"","actorMask":"","vibe":"","voice":{"speech":"","coreDrive":"","taboo":"","contrast":""}}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"queue":[],"choices":[],"pendingCheck":null,"offscreen":"","newEvents":[]}`;
     
     const PRIVATE_SYSTEM = `你是 AutoDirector 的独立导演私聊助手，与正文演员完全隔离；这里可以谈剧透、底牌与红线，因为内容只保存在 directorChat。
     你唯一能做的是：用人话回复用户，并给出待用户确认的修改补丁。不要直接改正文，不写骰点，不写续写。
@@ -6461,6 +6855,7 @@ const __ad_modules = {
             `【作者意图】${JSON.stringify(hot.arc.authorIntent)}`,
             sb ? `【世界核心】\n${sb.coreRules.slice(0, 6).map((r) => `- ${r}`).join('\n')}\n【钩子】\n${sb.hooks.slice(0, 6).map((r) => `- ${r}`).join('\n')}` : '【世界核心】尚未建档，保持与原卡一致的氛围，不凭空加入无关大反派。',
             `【当前主线】${hot.arc.l0}；终局：${hot.arc.endgame}`,
+            `【可用角色（ownerChars 只能从这里选）】${Object.keys(hot.cast || {}).join('、') || '（无）'}`,
             `【牌堆缺口】${JSON.stringify(deficits)}`,
             f === 'solo'
                 ? `【solo 规则】本次给 ${targetCount} 张牌：solo / bond / daily 为主，可给 1 张 main 作为角色自身困局，world 最多 1 张且不得是无关情敌/反派抢戏。`
@@ -6471,12 +6866,12 @@ const __ad_modules = {
         return { systemPrompt: `你是 AutoDirector 的牌堆补牌员。输出严格 JSON，不写解释。每个 hook 必须是一行可被后续剧情自然使用的事件种子，不写抽象情绪形容词。${JSON_ONLY}`, prompt };
     }
     
-    function parseEventBatchResponse(raw) {
+    function parseEventBatchResponse(raw, { castNames = [], focus = null, requireAnchor = castNames.length > 0 } = {}) {
         const obj = repairJson(raw);
         if (!isPlainObject(obj)) return null;
         const list = Array.isArray(obj.newEvents) ? obj.newEvents : (Array.isArray(obj.events) ? obj.events : null);
         if (!list) return null;
-        return list.map(normalizeEventCard).filter(Boolean);
+        return filterGeneratedEventCards(list, { castNames, focus, requireAnchor });
     }
     
     /* ------------------------------------------------------------------ */
@@ -6511,7 +6906,10 @@ const __ad_modules = {
         const f = focus || hot.castFocus || resolveCastFocus({ hot, settings });
         const vars = buildTemplateVars(hot, { rng });
         const mold = drawWeightedCue({ hot, settings, focus: f, rng, vars, likes, tastePolicy });
-        const eventCandidates = getEventCandidates(cold.eventDeck, { act: hot.arc.act, limit: 3, rng, focus: f, tastePolicy });
+        const eventCandidates = getEventCandidates(cold.eventDeck, {
+            act: hot.arc.act, limit: 3, rng, focus: f, tastePolicy,
+            recentEvents: hot.antiRepeat.recentEvents, castNames: Object.keys(hot.cast || {}),
+        });
         const deficits = getEventDeficits(cold.eventDeck, { act: hot.arc.act, focus: f });
         const refillNeeded = Object.values(deficits).some((d) => d > 0);
     
@@ -6902,27 +7300,30 @@ const __ad_modules = {
         const rm = isPlainObject(roadmap) ? roadmap : {};
         const nodes = Array.isArray(rm.nodes) ? rm.nodes : [];
         const target = targetId ? nodes.find((n) => n.id === targetId) : null;
-        const unlocked = nodes.filter((n) => n.status === 'forecast' && !n.locked);
+        const downstream = mode === 'downstream';
+        const unlocked = nodes.filter((n) => n.status === 'forecast' && !n.locked && (!downstream || n.stale));
         const systemPrompt = `你是 AutoDirector 的路线重骰规划师。你只重写未锁定的未来 forecast，绝不改写 past/current/locked，不编造已经发生的事实，也不能把路线改成与原卡题材无关的模板。
     规则：
     1. 严格遵守已有 roadmap 的 lines、角色线与 fromNodeIds；不能用被否过的标题换皮。
     2. branchSeed 优先从候选换路种子中选，且必须与当前分支的 branchSeed 不同；也可给新的短 key。
     3. title <=30 字、spoiler <=80 字；只写未来可能发生的事，不复述过去事实。
-    4. 单站重骰只给一个站点；整段未来重骰给 seeds，数量覆盖未锁定 forecast 节点数，且每条角色线至少保留一个未来节点。
-    5. 结合最近正文、已发生事实、玩家偏好与事件代价；不要只改标题，不照抄旧未来。
+    4. 单站重骰只给一个站点；整段未来/联动下游重骰给 seeds，数量覆盖对应 forecast 节点，且每条角色线至少保留一个未来节点。
+    5. 联动下游重骰只能重写 stale=true 的节点，并保持其它节点不动。
+    6. 可同时输出可选 crossLinks 数组（{"id","fromId","toId","kind","label"}），只能连接当前存在的节点，最多 16 条。
+    7. 结合最近正文、已发生事实、玩家偏好与事件代价；不要只改标题，不照抄旧未来。
     只输出严格 JSON，不要解释。${JSON_ONLY}`;
-        const list = unlocked.map((n) => ({ id: n.id, order: n.order, title: n.title, spoiler: n.spoiler, lineIds: n.lineIds, fromNodeIds: n.fromNodeIds || [], branchSeed: n.branchSeed }));
+        const list = unlocked.map((n) => ({ id: n.id, order: n.order, title: n.title, spoiler: n.spoiler, lineIds: n.lineIds, fromNodeIds: n.fromNodeIds || [], branchSeed: n.branchSeed, stale: n.stale === true }));
         const prompt = [
-            `【模式】${mode === 'future' ? '整段未来重骰' : '单站重骰'}`,
+            `【模式】${mode === 'future' ? '整段未来重骰' : mode === 'downstream' ? '联动重骰下游（只重算受影响的 stale 节点）' : '单站重骰'}`,
             target ? `【目标站点】${JSON.stringify({ id: target.id, title: target.title, spoiler: target.spoiler, lineIds: target.lineIds, fromNodeIds: target.fromNodeIds || [], branchSeed: target.branchSeed })}` : '',
-            `【路线图（只读）】\n${JSON.stringify({ lines: rm.lines || [], nodes })}`,
+            `【路线图（只读）】\n${JSON.stringify({ lines: rm.lines || [], nodes, crossLinks: rm.crossLinks || [] })}`,
             `【当前未锁定的 forecast】\n${JSON.stringify(list)}`,
             `【已拒绝的旧草稿标题（禁止复用）】\n${JSON.stringify(rejectedDrafts || [])}`,
             `【候选 branchSeeds】\n${JSON.stringify(BRANCH_SEEDS)}`,
             `【最近正文】\n${cleanString(recentText, 6000, '') || '（无）'}`,
             tastePromptBlock(isPlainObject(taste?.cardTaste) || isPlainObject(taste?.globalTaste) ? taste : { cardTaste: taste || {} }),
             baiBaiContext ? `【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}` : '',
-            `【输出】${mode === 'future' ? '{"seeds":[{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[]}]}' : '{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[]}'}`,
+            `【输出】${mode === 'future' || mode === 'downstream' ? '{"seeds":[{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[]}],"crossLinks":[]}' : '{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[],"crossLinks":[]}'}`,
         ].filter(Boolean).join('\n\n');
         return { systemPrompt, prompt };
     }
@@ -6940,12 +7341,18 @@ const __ad_modules = {
             const fromNodeIds = Array.isArray(item.fromNodeIds) ? item.fromNodeIds.map((x) => cleanString(x, 16, '')).filter(Boolean).slice(0, 8) : null;
             return { branchSeed, title, spoiler, lineIds, fromNodeIds };
         };
-        if (mode === 'future') {
+        const normalizeCross = (rawLinks) => (Array.isArray(rawLinks) ? rawLinks : []).filter(isPlainObject).map((l) => ({
+            id: cleanString(l.id, 32, ''), fromId: cleanString(l.fromId, 16, ''), toId: cleanString(l.toId, 16, ''),
+            kind: cleanString(l.kind, 24, 'cross') || 'cross', label: cleanString(l.label, 24, ''),
+        })).filter((l) => l.fromId && l.toId).slice(0, 16);
+        if (mode === 'future' || mode === 'downstream') {
             const seeds = (Array.isArray(obj.seeds) ? obj.seeds : []).map(normalize).filter(Boolean).slice(0, 8);
-            return seeds.length ? { seeds } : null;
+            return seeds.length ? { seeds, crossLinks: normalizeCross(obj.crossLinks) } : null;
         }
         const one = normalize(obj);
-        return one || null;
+        if (!one) return null;
+        one.crossLinks = normalizeCross(obj.crossLinks);
+        return one;
     }
     
     function buildL1RerollMessages({
@@ -8056,11 +8463,17 @@ const __ad_modules = {
             if (bytes > SNAPSHOT_BUDGET_BYTES) console.warn(`[AutoDirector] hot snapshot still ${bytes} bytes after fit (limit ${SNAPSHOT_BUDGET_BYTES})`);
         }
         if (!message.extra || typeof message.extra !== 'object') message.extra = {};
-        message.extra[SNAPSHOT_KEY] = copy;
         const swipeId = Number.isInteger(message.swipe_id) ? message.swipe_id : 0;
-        if (Array.isArray(message.swipe_info) && message.swipe_info[swipeId]) {
+        const hasSwipeStore = Array.isArray(message.swipe_info);
+        if (hasSwipeStore) {
+            if (!message.swipe_info[swipeId]) message.swipe_info[swipeId] = {};
             if (!message.swipe_info[swipeId].extra || typeof message.swipe_info[swipeId].extra !== 'object') message.swipe_info[swipeId].extra = {};
             message.swipe_info[swipeId].extra[SNAPSHOT_KEY] = clone(copy);
+            // The full snapshot lives in the current swipe slot. Keep only a tiny
+            // shared placeholder for legacy readers; never duplicate the payload.
+            message.extra[SNAPSHOT_KEY] = { v: 8 };
+        } else {
+            message.extra[SNAPSHOT_KEY] = copy;
         }
         // Cap per-message swipe snapshots: keep current + the most recent 4 swipes.
         if (Array.isArray(message.swipe_info) && message.swipe_info.length > 5) {
@@ -9569,6 +9982,11 @@ const __ad_modules = {
             return Object.prototype.hasOwnProperty.call(this.drafts, key) ? this.drafts[key] : (base ?? '');
         }
 
+        _roadmapText(node, field) {
+            const cold = this.view.roadmapTexts?.[node?.id];
+            return String(cold?.[field] ?? node?.[field] ?? '');
+        }
+
         _currentCardLabel() {
             const info = this.view.characters;
             if (!info) return '未读取（切换聊天后自动刷新）';
@@ -9625,7 +10043,7 @@ const __ad_modules = {
             return `${header}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
         }
 
-        _roadmapTreeHtml(nodes, { statusLabel, lineById, blurFuture }) {
+        _roadmapTreeHtml(nodes, { statusLabel, lineById, blurFuture, filterLine = 'all', selectedId = null, crossLinks = [] }) {
             if (!Array.isArray(nodes) || !nodes.length) return '';
             const nodeW = 150, nodeH = 58, gapX = 16, gapY = 62, padX = 14, padY = 12;
             const orderValues = [...new Set(nodes.map((n) => Number(n.order) || 0))].sort((a, b) => a - b);
@@ -9643,35 +10061,86 @@ const __ad_modules = {
                     y: padY + rowIndex * (nodeH + gapY),
                 }));
             });
-            const edges = [];
-            for (const n of nodes) {
-                const child = pos.get(n.id);
-                if (!child) continue;
-                for (const fromId of (n.fromNodeIds || [])) {
-                    const parent = pos.get(fromId);
-                    if (!parent) continue;
-                    const x1 = parent.x + nodeW / 2, y1 = parent.y + nodeH;
-                    const x2 = child.x + nodeW / 2, y2 = child.y;
-                    edges.push(`<path class="ad-tree-edge" d="M ${x1} ${y1} C ${x1} ${y1 + gapY / 2}, ${x2} ${y2 - gapY / 2}, ${x2} ${y2}"/>`);
-                }
+            const forward = new Map();
+            const reverse = new Map();
+            for (const n of nodes) { forward.set(n.id, new Set()); reverse.set(n.id, new Set()); }
+            const addEdge = (fromId, toId) => {
+                if (!fromId || !toId || fromId === toId || !forward.has(fromId) || !forward.has(toId)) return;
+                forward.get(fromId).add(toId);
+                reverse.get(toId).add(fromId);
+            };
+            for (const n of nodes) for (const fromId of n.fromNodeIds || []) addEdge(fromId, n.id);
+            for (const link of crossLinks || []) addEdge(link.fromId, link.toId);
+            const selectedChain = new Set();
+            if (selectedId && forward.has(selectedId)) {
+                selectedChain.add(selectedId);
+                const walk = (start, dir) => {
+                    const stack = [start];
+                    const seen = new Set([start]);
+                    while (stack.length) {
+                        const id = stack.pop();
+                        for (const next of dir.get(id) || []) {
+                            if (seen.has(next)) continue;
+                            seen.add(next);
+                            selectedChain.add(next);
+                            stack.push(next);
+                        }
+                    }
+                };
+                walk(selectedId, forward);
+                walk(selectedId, reverse);
             }
+            const dimMap = new Map();
+            for (const n of nodes) {
+                const lineOk = filterLine === 'all' || (n.lineIds || []).includes(filterLine) || (n.lineIds || []).length >= 2;
+                const chainOk = !selectedId || selectedChain.has(n.id);
+                dimMap.set(n.id, selectedId ? !chainOk : !lineOk);
+            }
+            const edges = [];
+            const addPath = (fromId, toId, cls, title, marker) => {
+                const parent = pos.get(fromId);
+                const child = pos.get(toId);
+                if (!parent || !child) return;
+                const x1 = parent.x + nodeW / 2, y1 = parent.y + nodeH;
+                const x2 = child.x + nodeW / 2, y2 = child.y;
+                const dim = dimMap.get(fromId) || dimMap.get(toId) ? ' ad-tree-dim' : '';
+                edges.push(`<path class="ad-tree-edge ${cls}${dim}" d="M ${x1} ${y1} C ${x1} ${y1 + gapY / 2}, ${x2} ${y2 - gapY / 2}, ${x2} ${y2}" ${marker ? 'marker-end="url(#ad-tree-arrow)"' : ''}><title>${esc(title || '关联')}</title></path>`);
+            };
+            for (const n of nodes) for (const fromId of n.fromNodeIds || []) addPath(fromId, n.id, 'ad-tree-link', '路线连接', false);
+            for (const link of crossLinks || []) addPath(link.fromId, link.toId, 'ad-tree-cross', link.label || '跨线关联', true);
             const cards = nodes.map((n) => {
                 const at = pos.get(n.id);
                 if (!at) return '';
                 const dots = (n.lineIds || []).map((id) => `<span class="ad-tree-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
                 const status = statusLabel[n.status] || n.status || 'forecast';
                 const open = this.local.roadmapOpenId === n.id;
-                const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : ''].filter(Boolean).join(' · ');
-                return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
+                const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : ''].filter(Boolean).join(' · ');
+                return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''} ${dimMap.get(n.id) ? 'ad-tree-dim' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
                     <span class="ad-tree-top">${dots}<span class="ad-tree-title">${esc(n.title)}</span></span>
                     <span class="ad-tree-meta">${esc(meta)}</span>
                 </button>`;
             }).join('');
-            return `<div class="ad-tree-caption">路线图概览 · 点击节点展开详情${blurFuture ? '（未来节点标题仍可见，摘要已遮罩）' : ''}</div>
+            return `<div class="ad-tree-caption">路线图概览 · 点击节点查看因果链${filterLine !== 'all' ? ' · 已高亮所选线路与交汇节点' : ''}${blurFuture ? '（未来节点标题仍可见，摘要已遮罩）' : ''}</div>
                 <div class="ad-tree-wrap"><div class="ad-tree" style="width:${innerW}px;height:${innerH}px">
-                    <svg class="ad-tree-edges" width="${innerW}" height="${innerH}" viewBox="0 0 ${innerW} ${innerH}" aria-hidden="true">${edges.join('')}</svg>
+                    <svg class="ad-tree-edges" width="${innerW}" height="${innerH}" viewBox="0 0 ${innerW} ${innerH}" aria-hidden="true">
+                        <defs><marker id="ad-tree-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 Z" class="ad-tree-arrow"/></marker></defs>
+                        ${edges.join('')}
+                    </svg>
                     ${cards}
                 </div></div>`;
+        }
+
+        _roadmapAdjacency(roadmap) {
+            const forward = new Map();
+            const reverse = new Map();
+            for (const n of roadmap?.nodes || []) { forward.set(n.id, new Set()); reverse.set(n.id, new Set()); }
+            const add = (fromId, toId) => {
+                if (!fromId || !toId || fromId === toId || !forward.has(fromId) || !forward.has(toId)) return;
+                forward.get(fromId).add(toId); reverse.get(toId).add(fromId);
+            };
+            for (const n of roadmap?.nodes || []) for (const id of n.fromNodeIds || []) add(id, n.id);
+            for (const l of roadmap?.crossLinks || []) add(l.fromId, l.toId);
+            return { forward, reverse };
         }
 
         _roadmapHtml() {
@@ -9692,6 +10161,7 @@ const __ad_modules = {
                 .filter((n) => filter === 'all' || (n.lineIds || []).includes(filter))
                 .sort((a, b) => a.order - b.order);
             const mergeCount = visibleNodes.filter((n) => (n.lineIds || []).length >= 2).length;
+            const adjacency = this._roadmapAdjacency(rm);
             const nodeHtml = visibleNodes.length ? visibleNodes.map((n) => {
                 const isPast = n.status === 'past';
                 const isOpen = this.local.roadmapOpenId === n.id;
@@ -9701,14 +10171,24 @@ const __ad_modules = {
                 const fromLabel = sources.length > 1
                     ? `<div class="ad-rm-from ad-rm-merge">交汇自：${esc(sources.join(' + '))}</div>`
                     : (sources.length === 1 ? `<div class="ad-rm-from">来自：${esc(sources[0])}</div>` : '');
-                const actions = isPast ? '' : `<div class="ad-rm-actions">
+                const upIds = [...(adjacency.reverse.get(n.id) || [])].map((id) => nodeMap.get(id)).filter(Boolean);
+                const downIds = [...(adjacency.forward.get(n.id) || [])].map((id) => nodeMap.get(id)).filter(Boolean);
+                const linkPills = [
+                    ...upIds.map((u) => `<button type="button" class="ad-link-pill" data-ad-action="roadmap-jump" data-id="${esc(u.id)}">上游：${esc(u.title)}</button>`),
+                    ...downIds.map((d) => `<button type="button" class="ad-link-pill" data-ad-action="roadmap-jump" data-id="${esc(d.id)}">下游：${esc(d.title)}</button>`),
+                ].join('');
+                const staleDown = downIds.some((d) => d.status === 'forecast' && d.stale && !d.locked);
+                const actions = isPast
+                    ? (isOpen && staleDown ? '<div class="ad-rm-actions"><button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button></div>' : '')
+                    : `<div class="ad-rm-actions">
                     ${isEditing ? `
                         <input type="text" class="ad-input" data-ad-field="roadmap-title" data-ad-focus="roadmap-title-${esc(n.id)}" data-ad-id="${esc(n.id)}" maxlength="30" value="${esc(this._fieldValue(`roadmap-title-${n.id}`, n.title))}" placeholder="节点标题">
-                        <textarea class="ad-input" data-ad-field="roadmap-spoiler" data-ad-focus="roadmap-spoiler-${esc(n.id)}" data-ad-id="${esc(n.id)}" rows="2" maxlength="80" placeholder="简短剧情摘要">${esc(this._fieldValue(`roadmap-spoiler-${n.id}`, n.spoiler || ''))}</textarea>
+                        <textarea class="ad-input" data-ad-field="roadmap-spoiler" data-ad-focus="roadmap-spoiler-${esc(n.id)}" data-ad-id="${esc(n.id)}" rows="2" maxlength="80" placeholder="简短剧情摘要">${esc(this._fieldValue(`roadmap-spoiler-${n.id}`, this._roadmapText(n, 'spoiler')))}</textarea>
                         <button type="button" class="ad-mini" data-ad-action="roadmap-edit-done">完成</button>
                     ` : `
                         ${n.locked ? '' : `<button type="button" class="ad-mini" data-ad-action="roadmap-edit" data-id="${esc(n.id)}">编辑</button>`}
                         ${n.status === 'forecast' && !n.locked ? `<button type="button" class="ad-mini" data-ad-action="roadmap-reroll-node" data-id="${esc(n.id)}">重骰节点</button>` : ''}
+                        ${staleDown ? '<button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button>' : ''}
                         <button type="button" class="ad-mini" data-ad-action="roadmap-lock" data-id="${esc(n.id)}">${n.locked ? '解锁' : '锁定'}</button>
                         <button type="button" class="ad-mini" data-ad-action="roadmap-discuss" data-id="${esc(n.id)}">讨论调整</button>
                     `}
@@ -9718,10 +10198,11 @@ const __ad_modules = {
                     <div class="ad-rm-body">
                         <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
                             <span class="ad-rm-title">${esc(n.title)}</span>
-                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                         </button>
                         ${fromLabel}
-                        <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(n.spoiler || '尚未展开')}</p>
+                        ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
+                        <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(this._roadmapText(n, 'spoiler') || '尚未展开')}</p>
                         ${isOpen ? actions : ''}
                     </div>
                 </article>`;
@@ -9731,7 +10212,10 @@ const __ad_modules = {
                 ${allNodes.length ? '' : `<button type="button" class="ad-btn" data-ad-action="bootstrap-roadmap" ${this.view.busyKind === 'deep' ? 'disabled' : ''}>${this.view.busyKind === 'deep' ? '正在精读并生成路线图…' : '开始精读并生成路线图'}</button>`}
             </div>`;
 
-            const treeHtml = this._roadmapTreeHtml(visibleNodes, { statusLabel, lineById, blurFuture });
+            const treeHtml = this._roadmapTreeHtml(allNodes, {
+                statusLabel, lineById, blurFuture, filterLine: filter,
+                selectedId: this.local.roadmapOpenId, crossLinks: rm.crossLinks || [],
+            });
 
             const ai = hot.arc.authorIntent || {};
             const fit = hot.arc.customFit || {};
@@ -9765,6 +10249,7 @@ const __ad_modules = {
                     <div class="ad-roadmap-filters">${legend}</div>
                     <label class="ad-check"><input type="checkbox" data-ad-toggle="spoilerBlur" ${settings.spoilerBlur ? 'checked' : ''}><span>隐藏未来剧透</span></label>
                     <span class="ad-inline-actions">
+                        <button type="button" class="ad-btn ad-btn-small" data-ad-action="roll-random-event" ${this.view.busyKind || !settings.enabled ? 'disabled' : ''}>随机事件</button>
                         <button type="button" class="ad-btn ad-btn-small" data-ad-action="reroll-roadmap-future" ${this.view.busyKind ? 'disabled' : ''}>重骰后续</button>
                         ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
                     </span>
@@ -10108,11 +10593,22 @@ const __ad_modules = {
                     this.local.roadmapLine = value || 'all';
                     this._renderDrawer();
                     break;
-                case 'roadmap-toggle':
+                case 'roadmap-toggle': {
+                    const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);
+                    if (node && this.local.roadmapLine !== 'all' && !(node.lineIds || []).includes(this.local.roadmapLine) && (node.lineIds || []).length < 2) this.local.roadmapLine = 'all';
                     this.local.roadmapOpenId = this.local.roadmapOpenId === id ? null : id;
                     if (this.local.roadmapOpenId !== id) this.local.roadmapEditId = null;
                     this._renderDrawer();
                     break;
+                }
+                case 'roadmap-jump': {
+                    const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);
+                    if (node && this.local.roadmapLine !== 'all' && !(node.lineIds || []).includes(this.local.roadmapLine) && (node.lineIds || []).length < 2) this.local.roadmapLine = 'all';
+                    this.local.roadmapOpenId = id;
+                    this.local.roadmapEditId = null;
+                    this._renderDrawer();
+                    break;
+                }
                 case 'roadmap-edit':
                     this.local.roadmapOpenId = id;
                     this.local.roadmapEditId = id;
@@ -10135,6 +10631,12 @@ const __ad_modules = {
                     break;
                 }
                 case 'reroll-roadmap-future': this._run(c.rerollRoadmapFuture()); break;
+                case 'reroll-roadmap-downstream': this._run(c.rerollRoadmapDownstream()); break;
+                case 'roll-random-event': {
+                    const lineId = this.local.roadmapLine && this.local.roadmapLine !== 'all' ? this.local.roadmapLine : null;
+                    this._run(c.drawRandomEvent({ lineId, manual: true }));
+                    break;
+                }
                 case 'undo-roadmap': c.undoRoadmapChange(); break;
                 case 'confirm-pref': c.confirmPreferenceItem(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
                 case 'pin-pref': c.togglePreferencePin(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
@@ -10405,7 +10907,7 @@ const __ad_modules = {
     const adapter = __require("adapter.js");
     const { createUI } = __require("ui.js");
     const { normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, isPlainObject, LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node, normalizeRoadmap, rerollRoadmapNode: rerollRoadmapNodePure, rerollRoadmapFuture: rerollRoadmapFuturePure, makeRoadmapUndo, undoRoadmap: undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes, applyRoadmapForecastPlan } = __require("schema.js");
-    const { findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision, shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue, canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices, makeFallbackCue, pickActor, evaluateIntimateRest } = __require("engine.js");
+    const { findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision, shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue, canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices, makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent } = __require("engine.js");
     const { buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory } = __require("lore.js");
     const { diagnoseBagu } = __require("bagu.js");
     const { formatBaiBaiContext, baiBaiComplete } = __require("baibai.js");
@@ -10569,6 +11071,7 @@ const __ad_modules = {
                 updateNotice: this.updateNotice,
                 updateBusy: this.updateBusy,
                 logs: this.cold?.runLog || [],
+                roadmapTexts: this.cold?.roadmapTexts || {},
                 baiBaiAvailable: (() => {
                     try { return !!(globalThis.STBaiBaiBook && globalThis.STBaiBaiBook.apiVersion === 1); } catch { return false; }
                 })(),
@@ -10923,9 +11426,9 @@ const __ad_modules = {
             this.cold.turnsSinceProfile = reconciled.turnsSinceProfile;
             this.cold.turnsSinceLearn = reconciled.turnsSinceProfile;
             const found = findLatestSnapshot(chat);
-            this.hot = fitSnapshot(found ? found.snapshot : defaultHotState());
+            this.hot = this.fitHot(found ? found.snapshot : defaultHotState());
             this.hot.castFocus = resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
-            this.hot = fitSnapshot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
+            this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
             this.lastSnapshotFloor = found ? found.index : null;
             this.pendingTurn = null;
             this.preparedNonce = -1;
@@ -10961,7 +11464,7 @@ const __ad_modules = {
         seedChoicesInMemory() {
             if (!this.settings.showChoicesBar) {
                 if (this.hot.choices.length) {
-                    this.hot = fitSnapshot({ ...this.hot, choices: [] });
+                    this.hot = this.fitHot({ ...this.hot, choices: [] });
                     return true;
                 }
                 return false;
@@ -10973,7 +11476,7 @@ const __ad_modules = {
             const merged = sanitizeChoices([...this.hot.choices, ...fallback], {
                 hot: this.hot, settings, futureQueue: this.hot.queue, ensureMinimum: false, rng,
             });
-            this.hot = fitSnapshot({ ...this.hot, choices: merged.slice(0, LIMITS.choicesMax) });
+            this.hot = this.fitHot({ ...this.hot, choices: merged.slice(0, LIMITS.choicesMax) });
             return true;
         }
     
@@ -10985,7 +11488,7 @@ const __ad_modules = {
     
         /** Persist the current hot snapshot to the latest AI floor and save the chat. */
         persistHot({ hot = null, floor = null, save = true } = {}) {
-            if (hot) this.hot = fitSnapshot(hot);
+            if (hot) this.hot = this.fitHot(hot);
             const target = floor !== null ? floor : this.stateFloor();
             let ok = false;
             if (target !== null && target >= 0) {
@@ -11109,11 +11612,14 @@ const __ad_modules = {
                 }
             }
     
-            const fitted = fitSnapshot(hotForTurn);
+            const fitted = this.fitHot(hotForTurn);
+            const cueEvent = cue?.eventId ? this.cold.eventDeck.find((e) => e.id === cue.eventId) || null : null;
             this.pendingTurn = {
                 nonce: this.generationNonce, chatId, type, hotForTurn: fitted, prompt, decision,
                 preparedAt: Date.now(),
                 cueType: cue?.type || null, cueStop: cue?.stop === true, cueUsed: !!cue, consumedQueue,
+                cueEventId: cue?.eventId || null, cueEventAxis: cueEvent?.traitAxis || '',
+                cueEventChars: cueEvent?.ownerChars?.length ? cueEvent.ownerChars : (cueEvent && actor?.name ? [actor.name] : []),
                 usedFallback, shortInput: shortInput || autoRound, autoRound, restActive: restEval.active, input, behavior,
             };
             this.preparedNonce = this.generationNonce;
@@ -11185,6 +11691,24 @@ const __ad_modules = {
             this.cold = normalizeColdState(adapter.readChatCold() || this.cold);
             this.syncCardFallbackToCold();
             this.pendingTurn = null;
+            // A random-event card is consumed only when finalising the turn that
+            // actually used its cue. Queuing it earlier must never burn the card.
+            if (turn?.cueUsed && turn.cueEventId) {
+                const eventCard = this.cold.eventDeck.find((e) => e.id === turn.cueEventId);
+                if (eventCard) {
+                    eventCard.used = true;
+                    const chars = (Array.isArray(turn.cueEventChars) && turn.cueEventChars.length)
+                        ? turn.cueEventChars : (eventCard.ownerChars || []);
+                    const rows = chars.map((char) => ({
+                        id: eventCard.id, char, axis: eventCard.traitAxis || turn.cueEventAxis || '', turn: id,
+                    }));
+                    hot.antiRepeat = {
+                        ...hot.antiRepeat,
+                        recentEvents: [...(hot.antiRepeat.recentEvents || []), ...rows].slice(-LIMITS.recentEvents),
+                    };
+                }
+                this.cold = normalizeColdState(this.cold);
+            }
     
             // Local writing-health scan (current reply + previous for class-5 repetition).
             const prevText = getRecentAssistantTexts(chat.slice(0, id), 1)[0] || '';
@@ -11227,7 +11751,7 @@ const __ad_modules = {
                 }
             }
     
-            this.hot = fitSnapshot(this.syncRoadmapHot(
+            this.hot = this.fitHot(this.syncRoadmapHot(
                 { ...hot, castFocus: resolveCastFocus({ hot, settings: this.settings, coreCastCount: this.coreCastCount }) },
                 { autoExtend: this.settings.autoExtendRoadmap },
             ));
@@ -11248,6 +11772,15 @@ const __ad_modules = {
                 rolled: !!turn?.decision?.roll,
                 rollOutcome: turn?.decision?.roll?.outcome || null,
             };
+            try {
+                this.maybeAutoRandomEvent({ turn: id });
+            } catch (e) {
+                logUnexpected('maybeAutoRandomEvent', e);
+            }
+            if (this.chatId === chatId) {
+                adapter.writeSnapshotAt(id, this.hot);
+                adapter.writeChatCold(this.cold);
+            }
             this.alignLocks();
             adapter.decorateRollTags();
             this.emit();
@@ -11716,7 +12249,7 @@ const __ad_modules = {
                 const tiltSource = isPlainObject(review.deckTilt) ? review.deckTilt : (isPlainObject(parsed.deckTilt) ? parsed.deckTilt : null);
                 if (tiltSource) this.cold.deckTilt = normalizeDeckTilt(tiltSource);
                 if ((manual || tune) && Array.isArray(review.l2)) hotChanged = this.applyReviewL2(review.l2) || hotChanged;
-                if (hotChanged) this.hot = fitSnapshot(this.hot);
+                if (hotChanged) this.hot = this.fitHot(this.hot);
                 // A successful review consumes the evidence window and resets the counter.
                 this.cold.behaviorDigest = committed.behaviorDigest;
                 this.cold.turnsSinceProfile = committed.turnsSinceProfile;
@@ -11969,14 +12502,14 @@ const __ad_modules = {
             }
             const merged = mergeCustomFit(this.hot.arc.customFit, { [field]: value });
             if (!merged.ok) return false;
-            this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, customFit: merged.customFit } });
+            this.hot = this.fitHot({ ...this.hot, arc: { ...this.hot.arc, customFit: merged.customFit } });
             this.persistHot();
             this.tasteNotice = null;
             return true;
         }
     
         toggleCustomFitLock() {
-            this.hot = fitSnapshot({
+            this.hot = this.fitHot({
                 ...this.hot,
                 arc: { ...this.hot.arc, customFit: { ...this.hot.arc.customFit, locked: !this.hot.arc.customFit.locked } },
             });
@@ -12206,7 +12739,7 @@ const __ad_modules = {
                 authorIntent: fb.hot.arc.authorIntent, cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile,
                 cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
             });
-            this.hot = fitSnapshot({
+            this.hot = this.fitHot({
                 ...fb.hot,
                 arc: { ...fb.hot.arc, customFit: localFit },
                 castFocus: focus,
@@ -12252,7 +12785,7 @@ const __ad_modules = {
                 // old L1/L2 timeline. ensureCharacterRoutes only fills missing character branches.
                 newHot.roadmap = ensureCharacterRoutes(newHot.roadmap, Object.keys(newHot.cast || {}));
                 this.archiveHotPastOverflow(newHot);
-                newHot = fitSnapshot(newHot);
+                newHot = this.fitHot(newHot);
                 this.hot = newHot;
                 if (parsed.events?.length) this.cold = normalizeColdState({ ...this.cold, eventDeck: this.cold.eventDeck });
             } else {
@@ -12290,7 +12823,7 @@ const __ad_modules = {
                     newHot.roadmap = ensureCharacterRoutes(parsed.hot.roadmap, Object.keys(newHot.cast || {}));
                 }
                 this.archiveHotPastOverflow(newHot);
-                this.hot = fitSnapshot(newHot);
+                this.hot = this.fitHot(newHot);
             }
             if (parsed.events?.length) {
                 const hooks = new Set(this.cold.eventDeck.map((c) => c.hook.toLowerCase()));
@@ -12447,7 +12980,11 @@ const __ad_modules = {
                 request: { ...req, purpose: 'events', minTokens: 1200 },
             });
             if (!out || out.stale || out.aborted || out.error) return false;
-            const events = parseEventBatchResponse(out.result);
+            const events = parseEventBatchResponse(out.result, {
+                castNames: Object.keys(hotBase.cast || {}),
+                focus: hotBase.castFocus || resolveCastFocus({ hot: hotBase, settings: this.settings, coreCastCount: this.coreCastCount }),
+                requireAnchor: true,
+            });
             if (!events) {
                 this.markBackgroundError({ name: 'BadResponse' }, '牌堆补牌');
                 return false;
@@ -12471,6 +13008,121 @@ const __ad_modules = {
             return true;
         }
     
+        _nextRandomEventNodeId(rm) {
+            const used = new Set((rm.nodes || []).map((n) => n.id));
+            for (let i = 0; i < 1000; i++) {
+                const id = (`ev${(Date.now() + i).toString(36)}`).slice(-16);
+                if (!used.has(id)) return id;
+            }
+            return `ev${Math.random().toString(36).slice(2, 12)}`.slice(0, 16);
+        }
+    
+        _attachRandomEventRoadmap(hot, result) {
+            const rm = hot.roadmap;
+            if (!rm?.nodes?.length || !result?.card) return { hot, added: false };
+            const card = result.card;
+            const safeCue = result.cue?.cue || card.hook;
+            const lines = rm.lines || [];
+            const lineIds = ['main'];
+            for (const owner of result.ownerChars || []) {
+                const lineId = `char:${owner}`;
+                if (lines.some((l) => l.id === lineId)) lineIds.push(lineId);
+            }
+            if (result.linkTarget && !['main', 'cross'].includes(result.linkTarget) && lines.some((l) => l.id === result.linkTarget)) {
+                lineIds.push(result.linkTarget);
+            }
+            const parent = rm.nodes.find((n) => n.status === 'current')
+                || [...rm.nodes].sort((a, b) => b.order - a.order).find((n) => n.status !== 'past')
+                || rm.nodes[rm.nodes.length - 1];
+            if (!parent) return { hot, added: false };
+            const id = this._nextRandomEventNodeId(rm);
+            const node = {
+                id,
+                order: Math.max(...rm.nodes.map((n) => n.order || 0)) + 1,
+                title: cleanString(safeCue, 30, '随机事件'),
+                spoiler: cleanString(safeCue, 80, ''),
+                status: 'forecast',
+                lineIds: [...new Set(lineIds)],
+                origin: 'random_event',
+                fromNodeIds: [parent.id],
+                locked: false,
+                stale: false,
+                branchSeed: cleanString(card.traitAxis || card.id, 40, ''),
+                triggerHint: '',
+                rippleReason: '',
+            };
+            const links = [...(rm.crossLinks || []), {
+                id: `x_${id}`, fromId: parent.id, toId: id, kind: 'random_event', label: cleanString(safeCue, 24, ''),
+            }];
+            const undo = makeRoadmapUndo(this.roadmapWithTexts(rm));
+            this.cold.lastRoadmapUndo = undo;
+            return {
+                hot: { ...hot, roadmap: normalizeRoadmap({ ...rm, nodes: [...rm.nodes, node], crossLinks: links }) },
+                added: true,
+            };
+        }
+    
+        drawRandomEvent({ lineId = null, characterName = null, manual = false, turn = null, rng = Math.random, persist = true } = {}) {
+            if (!this.settings.enabled) return null;
+            const fromLine = lineId && String(lineId).startsWith('char:') ? String(lineId).slice(5) : '';
+            const target = characterName || fromLine || null;
+            const focus = this.hot.castFocus || resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
+            const turnNo = Number.isFinite(Number(turn)) ? Number(turn) : Math.max(0, adapter.getChat().length - 1);
+            const result = rollCharacterRandomEvent({
+                hot: this.hot, cold: this.cold, settings: this.settings, focus, characterName: target,
+                rng, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste), turn: turnNo,
+            });
+            if (!result) {
+                this.setStatus('当前没有可用的随机事件种子', 'warn');
+                return null;
+            }
+            this.cold = normalizeColdState(result.cold || this.cold);
+            const queue = [...(this.hot.queue || []).filter((c) => c.eventId !== result.cue.eventId), result.cue].slice(-LIMITS.queue);
+            let nextHot = { ...this.hot, queue };
+            const shouldGraph = manual || ['mid', 'high'].includes(result.card.intensity)
+                || ['main', 'cross'].includes(result.card.linkTarget || '');
+            let graphAdded = false;
+            if (shouldGraph) {
+                const attached = this._attachRandomEventRoadmap(nextHot, result);
+                nextHot = attached.hot;
+                graphAdded = attached.added;
+            }
+            this.hot = this.fitHot(nextHot);
+            this.setStatus(graphAdded
+                ? `已安排随机事件并挂入路线：${cleanString(result.cue.cue, 30, '')}`
+                : `已安排随机事件：${cleanString(result.cue.cue, 30, '')}`, 'ok');
+            this.emit();
+            if (persist) {
+                this.persistHot();
+                adapter.writeChatCold(this.cold);
+                void adapter.persistChat();
+            }
+            return { ...result, graphAdded };
+        }
+    
+        maybeAutoRandomEvent({ turn = null, rng = Math.random } = {}) {
+            if (!this.settings.enabled) return null;
+            const names = Object.keys(this.hot.cast || {});
+            if (!names.length) return null;
+            const recent = this.hot.antiRepeat?.recentEvents || [];
+            const turnNo = Number.isFinite(Number(turn)) ? Number(turn) : Math.max(0, adapter.getChat().length - 1);
+            const lastTurn = recent.reduce((m, e) => Math.max(m, Number(e.turn) || 0), 0);
+            if (lastTurn && turnNo - lastTurn < 2) return null;
+            const tone = ['twist', 'chaos'].includes(this.settings.storyTone);
+            const flat = (this.hot.pace?.flatStreak || 0) >= 1;
+            const recentChars = new Set(recent.slice(-3).map((e) => e.char).filter(Boolean));
+            const absent = names.filter((n) => !recentChars.has(n));
+            let chance = 0.04;
+            if (flat) chance += 0.25;
+            if (tone) chance += 0.2;
+            if (absent.length) chance += 0.2;
+            chance = Math.min(0.9, chance);
+            if (Number(rng()) >= chance) return null;
+            const pool = absent.length ? absent : names;
+            const pick = pool[Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * pool.length)] || pool[0];
+            return this.drawRandomEvent({ characterName: pick, manual: false, turn: turnNo, rng, persist: false });
+        }
+    
         /* ------------------------------------------------------------ */
         /* Combined daily director & replan                             */
         /* ------------------------------------------------------------ */
@@ -12485,6 +13137,7 @@ const __ad_modules = {
             const chat = adapter.getChat();
             const hotBase = deepClone(this.hot);
             const coldBase = deepClone(this.cold);
+            const hotForPrompt = { ...hotBase, roadmap: this.roadmapWithTexts(hotBase.roadmap) };
             const taste = this.getTasteContext();
             const profileContext = this.getProfileContext();
             const profileReviewDue = this.settings.autoLearnTaste !== false
@@ -12492,9 +13145,9 @@ const __ad_modules = {
             const driftDetected = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || (hotBase.pace?.flatStreak || 0) >= 2;
             const roadmapUpdateDue = forceRoadmap || this.roadmapUpdateDue({ profileReviewDue, driftDetected });
             const recent = buildRecentDialogue(chat, { floors: 3, maxChars: 360 });
-            const inputs = selectCombinedInputs({ hot: hotBase, cold: coldBase, settings, rng: Math.random, likes: taste.likes, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste) });
+            const inputs = selectCombinedInputs({ hot: hotForPrompt, cold: coldBase, settings, rng: Math.random, likes: taste.likes, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste) });
             const built = buildCombinedMessages({
-                hot: hotBase, cold: coldBase, settings, recentText: recent, inputs, rng: Math.random,
+                hot: hotForPrompt, cold: coldBase, settings, recentText: recent, inputs, rng: Math.random,
                 taste, profileContext, profileReviewDue, roadmapUpdateDue,
                 baiBaiContext: this.baiBaiContextText({ withHistory: false, maxChars: 3000 }),
             });
@@ -12568,11 +13221,15 @@ const __ad_modules = {
             const tiltSource = (profileReviewDue ? review?.deckTilt : null) || obj.deckTilt;
             if (isPlainObject(tiltSource)) nextCold.deckTilt = normalizeDeckTilt(tiltSource);
             if (Array.isArray(obj.roadmapForecast) && obj.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
-                const planned = applyRoadmapForecastPlan({ roadmap: nextHot.roadmap, nodes: obj.roadmapForecast, source: 'director' });
+                const planned = applyRoadmapForecastPlan({
+                    roadmap: nextHot.roadmap, nodes: obj.roadmapForecast,
+                    crossLinks: Array.isArray(obj.roadmapCrossLinks) ? obj.roadmapCrossLinks : undefined,
+                    source: 'director',
+                });
                 if (planned.ok) nextHot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(nextHot.cast || {}));
                 else this.setStatus('合体编剧返回了空路线计划，保留原路线图', 'warn');
             }
-            nextHot = fitSnapshot(this.syncRoadmapHot(nextHot, { autoExtend: this.settings.autoExtendRoadmap }));
+            nextHot = this.fitHot(this.syncRoadmapHot(nextHot, { autoExtend: this.settings.autoExtendRoadmap }));
             nextCold.cardTaste = deepClone(this.cardTaste);
             nextCold.cardProfile = deepClone(this.cardProfile);
     
@@ -12618,14 +13275,14 @@ const __ad_modules = {
             if (needsBootstrap(this.hot, this.cold)) {
                 if (changeDirection) {
                     this.preemptDailyForEdit();
-                    this.hot = fitSnapshot({ ...this.hot, queue: [], pendingCheck: null });
+                    this.hot = this.fitHot({ ...this.hot, queue: [], pendingCheck: null });
                     this.persistHot();
                 }
                 return this.runDeepRead({ reread: false });
             }
             if (changeDirection) {
                 this.preemptDailyForEdit();
-                this.hot = fitSnapshot({ ...this.hot, queue: [], pendingCheck: null });
+                this.hot = this.fitHot({ ...this.hot, queue: [], pendingCheck: null });
                 this.persistHot();
                 ctx = this.prepareContext();
                 if (!ctx.ok) return false;
@@ -12656,8 +13313,9 @@ const __ad_modules = {
             const instruction = changeDirection
                 ? `玩家点了“换个走向”${reason ? `，原因：${cleanString(reason, 160)}` : ''}：清空原 queue，重排后续走向；已发生事实与锁定节点必须保留。`
                 : '玩家要求结合历史与记忆重算大纲，只重排后续走向。';
+            const hotForPrompt = { ...hotBase, roadmap: this.roadmapWithTexts(hotBase.roadmap) };
             const built = buildReplanMessages({
-                hot: hotBase, cold: coldBase, settings, recentText: recent,
+                hot: hotForPrompt, cold: coldBase, settings, recentText: recent,
                 externalMemory: external.text, userInstruction: instruction,
                 focus: hotBase.castFocus, rng: Math.random, taste, profileContext,
                 roadmapUpdateDue: this.settings.autoExtendRoadmap && !!hotBase.roadmap?.nodes?.length,
@@ -12687,10 +13345,14 @@ const __ad_modules = {
             this.hot = applied.hot;
             this.cold = applied.cold;
             if (Array.isArray(parsed.roadmapForecast) && parsed.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
-                const planned = applyRoadmapForecastPlan({ roadmap: this.hot.roadmap, nodes: parsed.roadmapForecast, source: 'replan' });
+                const planned = applyRoadmapForecastPlan({
+                    roadmap: this.hot.roadmap, nodes: parsed.roadmapForecast,
+                    crossLinks: Array.isArray(parsed.roadmapCrossLinks) ? parsed.roadmapCrossLinks : undefined,
+                    source: 'replan',
+                });
                 if (planned.ok) this.hot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(this.hot.cast || {}));
             }
-            this.hot = fitSnapshot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
+            this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
             this.syncCardFallbackToCold();
             adapter.writeSnapshotAt(ctx.floorId, this.hot);
             adapter.writeChatCold(this.cold);
@@ -12816,7 +13478,48 @@ const __ad_modules = {
     
         /* ---- v8 subway roadmap ------------------------------------ */
     
+        roadmapWithTexts(roadmap) {
+            const rm = normalizeRoadmap(roadmap || {});
+            const texts = this.cold?.roadmapTexts || {};
+            return {
+                ...rm,
+                nodes: rm.nodes.map((n) => ({
+                    ...n,
+                    spoiler: n.spoiler || texts[n.id]?.spoiler || '',
+                    triggerHint: n.triggerHint || texts[n.id]?.triggerHint || '',
+                })),
+            };
+        }
+    
+        stashRoadmapTexts(roadmap) {
+            if (!this.cold.roadmapTexts || typeof this.cold.roadmapTexts !== 'object') this.cold.roadmapTexts = {};
+            const nodes = Array.isArray(roadmap?.nodes) ? roadmap.nodes : [];
+            for (const n of nodes) {
+                if (!n?.id) continue;
+                const spoiler = String(n.spoiler ?? '').trim();
+                const triggerHint = String(n.triggerHint ?? '').trim();
+                if (!spoiler && !triggerHint) continue;
+                const prev = this.cold.roadmapTexts[n.id] || {};
+                this.cold.roadmapTexts[n.id] = {
+                    spoiler: spoiler || prev.spoiler || '',
+                    triggerHint: triggerHint || prev.triggerHint || '',
+                };
+            }
+            const keys = Object.keys(this.cold.roadmapTexts);
+            if (keys.length > LIMITS.roadmapTexts) {
+                for (const key of keys.slice(0, keys.length - LIMITS.roadmapTexts)) delete this.cold.roadmapTexts[key];
+            }
+        }
+    
+        fitHot(rawHot) {
+            const normalized = normalizeHotState(rawHot);
+            this.stashRoadmapTexts(normalized.roadmap);
+            const nodes = normalized.roadmap.nodes.map((n) => ({ ...n, spoiler: '', triggerHint: '' }));
+            return fitSnapshot({ ...normalized, roadmap: { ...normalized.roadmap, nodes } });
+        }
+    
         archiveHotPastOverflow(hot) {
+            this.stashRoadmapTexts(hot.roadmap);
             const archived = archiveRoadmapPast(hot.roadmap || {});
             if (archived.archived.length) {
                 this.cold.pastArchive = [...(this.cold.pastArchive || []), ...archived.archived].slice(-LIMITS.pastArchive);
@@ -12839,7 +13542,7 @@ const __ad_modules = {
     
         syncRoadmapHot(hot, { autoExtend = true } = {}) {
             const arc = { l1: hot.arc?.l1 || [], l2: hot.arc?.l2 || [], act: hot.arc?.act || 1 };
-            const archived = archiveRoadmapPast(hot.roadmap || {});
+            const archived = archiveRoadmapPast(this.roadmapWithTexts(hot.roadmap || {}));
             if (archived.archived?.length && Array.isArray(this.cold?.pastArchive)) {
                 this.cold.pastArchive = [...this.cold.pastArchive, ...archived.archived].slice(-40);
             }
@@ -12850,7 +13553,7 @@ const __ad_modules = {
     
         refreshRoadmap({ autoExtend = true, persist = true } = {}) {
             const next = this.syncRoadmapHot(this.hot, { autoExtend });
-            this.hot = fitSnapshot(next);
+            this.hot = this.fitHot(next);
             if (persist) this.persistHot();
             return this.hot.roadmap;
         }
@@ -12864,14 +13567,19 @@ const __ad_modules = {
             }
             const title = typeof patch === 'string' ? patch : patch?.title;
             const spoiler = isPlainObject(patch) ? patch.spoiler : undefined;
-            const undo = makeRoadmapUndo(this.hot.roadmap);
+            const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
+            if (spoiler !== undefined) {
+                const prev = this.cold.roadmapTexts?.[id] || {};
+                if (!this.cold.roadmapTexts) this.cold.roadmapTexts = {};
+                this.cold.roadmapTexts[id] = { ...prev, spoiler: cleanString(spoiler, 80, '') };
+            }
             const nodes = this.hot.roadmap.nodes.map((n) => (n.id === id ? {
                 ...n,
                 title: title !== undefined ? cleanString(title, 30, n.title) : n.title,
-                spoiler: spoiler !== undefined ? cleanString(spoiler, 80, n.spoiler) : n.spoiler,
+                spoiler: '',
             } : n));
             this.cold.lastRoadmapUndo = undo;
-            this.hot = fitSnapshot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
+            this.hot = this.fitHot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
             this.persistHot();
             return true;
         }
@@ -12881,7 +13589,7 @@ const __ad_modules = {
             if (!ctx.ok) return null;
             this.preemptDailyForEdit();
             const built = buildRoadmapRerollMessages({
-                roadmap: this.hot.roadmap, mode, targetId, rejectedDrafts: this.cold.rejectedDrafts || [],
+                roadmap: this.roadmapWithTexts(this.hot.roadmap), mode, targetId, rejectedDrafts: this.cold.rejectedDrafts || [],
                 recentText: buildRecentDialogue(adapter.getChat(), { floors: 5, maxChars: 2400 }),
                 settings: this.settings, taste: this.getTasteContext(),
                 baiBaiContext: this.baiBaiContextText({ withHistory: false, maxChars: 2500 }),
@@ -12917,12 +13625,12 @@ const __ad_modules = {
             if (rejectedTitles.has(plan.title)) { this.setStatus('模型复用了被拒绝的旧标题，原路线已保留', 'warn'); return false; }
             const seed = { key: plan.branchSeed || plan.title, title: plan.title, hint: plan.spoiler, lineIds: plan.lineIds, fromNodeIds: plan.fromNodeIds };
             if (seed.key && seed.key === node.branchSeed) { this.setStatus('模型用了相同 branchSeed，原路线已保留', 'warn'); return false; }
-            const undo = makeRoadmapUndo(this.hot.roadmap);
-            const res = rerollRoadmapNodePure({ roadmap: this.hot.roadmap, nodeId: id, seed, now: Date.now() });
+            const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
+            const res = rerollRoadmapNodePure({ roadmap: this.hot.roadmap, nodeId: id, seed, crossLinks: plan.crossLinks, now: Date.now() });
             if (!res.ok) { this.setStatus('这个站点暂时不能重骰（可能已锁定或没有新种子）', 'warn'); return false; }
             this.cold.lastRoadmapUndo = undo;
             this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), res.rejected].slice(-5);
-            this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
+            this.hot = this.fitHot({ ...this.hot, roadmap: res.roadmap });
             this.persistHot();
             this.setStatus(`已用独立 API 重骰站点，换路种子：${plan.branchSeed || '新的变数'}`, 'ok');
             return true;
@@ -12941,21 +13649,44 @@ const __ad_modules = {
             const rejectedTitles = new Set((this.cold.rejectedDrafts || []).map((d) => cleanString(d.title, 60, '')));
             const seeds = (plan.seeds || []).filter((s) => !rejectedTitles.has(s.title)).slice(0, 8);
             if (!seeds.length) { this.setStatus('模型没有给出可用的新未来，原路线已保留', 'warn'); return false; }
-            const undo = makeRoadmapUndo(this.hot.roadmap);
-            const res = rerollRoadmapFuturePure({ roadmap: this.hot.roadmap, seeds, now: Date.now() });
+            const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
+            const res = rerollRoadmapFuturePure({ roadmap: this.hot.roadmap, seeds, crossLinks: plan.crossLinks, now: Date.now() });
             if (!res.ok) { this.setStatus('未来段重骰失败，原路线已保留', 'warn'); return false; }
             this.cold.lastRoadmapUndo = undo;
             this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), ...res.rejected].slice(-5);
-            this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
+            this.hot = this.fitHot({ ...this.hot, roadmap: res.roadmap });
             this.persistHot();
             this.setStatus('已用独立 API 整体重骰未来路线，已发生与锁定站点保持不变', 'ok');
+            return true;
+        }
+    
+        async rerollRoadmapDownstream() {
+            const stale = (this.hot.roadmap?.nodes || []).filter((n) => n.status === 'forecast' && !n.locked && n.stale);
+            if (!stale.length) { this.setStatus('当前没有待联动的下游节点', 'warn'); return false; }
+            if (!this.settings.api?.baseUrl || !this.settings.api?.model) {
+                this.setStatus('未配置独立 API，无法进行联动重骰', 'warn');
+                return false;
+            }
+            const plan = await this.requestRoadmapRerollPlan({ mode: 'downstream' });
+            if (!plan) { this.setStatus('联动重骰请求失败，原路线已保留', 'warn'); return false; }
+            const rejectedTitles = new Set((this.cold.rejectedDrafts || []).map((d) => cleanString(d.title, 60, '')));
+            const seeds = (plan.seeds || []).filter((s) => !rejectedTitles.has(s.title)).slice(0, 8);
+            if (!seeds.length) { this.setStatus('模型没有给出可用的下游未来，原路线已保留', 'warn'); return false; }
+            const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
+            const res = rerollRoadmapFuturePure({ roadmap: this.hot.roadmap, seeds, crossLinks: plan.crossLinks, now: Date.now(), onlyStale: true });
+            if (!res.ok) { this.setStatus('联动重骰失败，原路线已保留', 'warn'); return false; }
+            this.cold.lastRoadmapUndo = undo;
+            this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), ...res.rejected].slice(-5);
+            this.hot = this.fitHot({ ...this.hot, roadmap: res.roadmap });
+            this.persistHot();
+            this.setStatus('已联动重骰受影响的跨线下游节点', 'ok');
             return true;
         }
     
         undoRoadmapChange() {
             const res = undoRoadmapPure({ roadmap: this.hot.roadmap, undo: this.cold.lastRoadmapUndo });
             if (!res.ok) { this.setStatus('没有可回滚的路线图改动', 'warn'); return false; }
-            this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
+            this.hot = this.fitHot({ ...this.hot, roadmap: res.roadmap });
             this.cold.lastRoadmapUndo = null;
             this.persistHot();
             this.setStatus('已回滚上一版路线图', 'ok');
@@ -12966,10 +13697,10 @@ const __ad_modules = {
             const node = this.hot.roadmap?.nodes?.find((n) => n.id === id);
             if (!node) return false;
             if (node.status === 'past') { this.setStatus('已发生站点永远是只读事实', 'warn'); return false; }
-            const undo = makeRoadmapUndo(this.hot.roadmap);
+            const undo = makeRoadmapUndo(this.roadmapWithTexts(this.hot.roadmap));
             const nodes = this.hot.roadmap.nodes.map((n) => (n.id === id ? { ...n, locked: !n.locked } : n));
             this.cold.lastRoadmapUndo = undo;
-            this.hot = fitSnapshot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
+            this.hot = this.fitHot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
             this.persistHot();
             return true;
         }
@@ -12998,7 +13729,7 @@ const __ad_modules = {
         cancelPendingCheck() {
             if (!this.hot.pendingCheck) return;
             this.preemptDailyForEdit();
-            this.hot = fitSnapshot({ ...this.hot, pendingCheck: null });
+            this.hot = this.fitHot({ ...this.hot, pendingCheck: null });
             this.persistHot();
         }
     
@@ -13006,7 +13737,7 @@ const __ad_modules = {
             const wish = cleanString(text, 120, '');
             if (wish === this.hot.wish) return;
             this.preemptDailyForEdit();
-            this.hot = fitSnapshot({ ...this.hot, wish });
+            this.hot = this.fitHot({ ...this.hot, wish });
             this.wishDirty = wish.length > 0;
             this.persistHot();
             this.cancelWishTimer();
@@ -13081,7 +13812,7 @@ const __ad_modules = {
             }
             if (hotChanged) {
                 this.preemptDailyForEdit();
-                this.hot = fitSnapshot(this.hot);
+                this.hot = this.fitHot(this.hot);
                 this.persistHot();
             } else {
                 this.emit();
@@ -13125,7 +13856,7 @@ const __ad_modules = {
             const actor = pickActor(this.hot);
             const tpl = drawTemplate('compress', { rng: Math.random, vars: { ...(actor ? { actor: actor.name } : {}) } });
             if (!tpl) return false;
-            this.hot = fitSnapshot({
+            this.hot = this.fitHot({
                 ...this.hot,
                 queue: [{ type: 'compress', cue: tpl.text, stop: false }],
                 pace: { ...this.hot.pace, flatStreak: 0 },
@@ -13179,7 +13910,7 @@ const __ad_modules = {
             const node = this.hot.arc.l1.find((n) => n.id === id);
             if (!node) return false;
             this.preemptDailyForEdit();
-            this.hot = fitSnapshot({
+            this.hot = this.fitHot({
                 ...this.hot,
                 arc: { ...this.hot.arc, l1: this.hot.arc.l1.map((n) => (n.id === id ? { ...n, locked: !n.locked, stale: n.locked ? n.stale : false } : n)) },
             });
@@ -13206,7 +13937,7 @@ const __ad_modules = {
             this.preemptDailyForEdit();
             const before = this.hot.arc.l0;
             const after = cleanString(text, 120, '');
-            this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, l0: after } });
+            this.hot = this.fitHot({ ...this.hot, arc: { ...this.hot.arc, l0: after } });
             this.recordEditFeedback('edit_outline', before, after, '手改 L0 主线');
             this.persistHot();
         }
@@ -13215,7 +13946,7 @@ const __ad_modules = {
             this.preemptDailyForEdit();
             const before = this.hot.arc.endgame;
             const after = cleanString(text, 120, '');
-            this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, endgame: after } });
+            this.hot = this.fitHot({ ...this.hot, arc: { ...this.hot.arc, endgame: after } });
             this.recordEditFeedback('edit_outline', before, after, '手改终局');
             this.persistHot();
         }
@@ -13230,7 +13961,7 @@ const __ad_modules = {
             const value = cleanString(text, 100, '');
             if (!value) return false;
             this.preemptDailyForEdit();
-            this.hot = fitSnapshot({
+            this.hot = this.fitHot({
                 ...this.hot,
                 arc: { ...this.hot.arc, l2: this.hot.arc.l2.map((n) => (n.id === id ? { ...n, text: value } : n)) },
             });
@@ -13243,7 +13974,7 @@ const __ad_modules = {
             const node = this.hot.arc.l2.find((n) => n.id === id);
             if (!node) return false;
             this.preemptDailyForEdit();
-            this.hot = fitSnapshot({
+            this.hot = this.fitHot({
                 ...this.hot,
                 arc: { ...this.hot.arc, l2: this.hot.arc.l2.map((n) => (n.id === id ? { ...n, locked: !n.locked } : n)) },
             });
@@ -13255,7 +13986,7 @@ const __ad_modules = {
             const node = this.hot.arc.l2.find((n) => n.id === id);
             if (!node) return false;
             this.preemptDailyForEdit();
-            this.hot = fitSnapshot({
+            this.hot = this.fitHot({
                 ...this.hot,
                 arc: { ...this.hot.arc, l2: this.hot.arc.l2.map((n) => (n.id === id ? { ...n, done: !n.done } : n)) },
             });
@@ -13279,7 +14010,7 @@ const __ad_modules = {
             this.preemptDailyForEdit();
             const before = field === 'hookSeeds' ? (ai.hookSeeds || []).join('；') : (ai[field] || '');
             const after = field === 'hookSeeds' ? (nextAi.hookSeeds || []).join('；') : (nextAi[field] || '');
-            this.hot = fitSnapshot({ ...this.hot, arc: { ...this.hot.arc, authorIntent: nextAi } });
+            this.hot = this.fitHot({ ...this.hot, arc: { ...this.hot.arc, authorIntent: nextAi } });
             this.recordEditFeedback('edit_author_intent', before, after, `手改作者意图.${field}`);
             this.persistHot();
             return true;
@@ -13287,7 +14018,7 @@ const __ad_modules = {
     
         toggleAuthorIntentLock() {
             this.preemptDailyForEdit();
-            this.hot = fitSnapshot({
+            this.hot = this.fitHot({
                 ...this.hot,
                 arc: { ...this.hot.arc, authorIntent: { ...this.hot.arc.authorIntent, locked: !this.hot.arc.authorIntent.locked } },
             });
@@ -13301,7 +14032,7 @@ const __ad_modules = {
             this.preemptDailyForEdit();
             const beforeVoice = cast.voice[field] || '';
             const voice = normalizeVoice({ ...cast.voice, [field]: value });
-            this.hot = fitSnapshot({ ...this.hot, cast: { ...this.hot.cast, [name]: { ...cast, voice } } });
+            this.hot = this.fitHot({ ...this.hot, cast: { ...this.hot.cast, [name]: { ...cast, voice } } });
             this.recordEditFeedback('edit_voice', beforeVoice, voice[field] || '', `手改声线 ${name}.${field}`);
             this.persistHot();
             return true;
