@@ -2976,6 +2976,7 @@ export class AutoDirectorApp {
                 server: ['network', 'CORS 或网络失败'], rate_limit: ['network', 'CORS 或网络失败'],
                 auth: ['auth_model', 'Key、URL 或模型错误'], not_found: ['auth_model', 'Key、URL 或模型错误'],
                 http: ['auth_model', 'Key、URL 或模型错误'], response: ['response', '模型拒答或空 JSON'],
+                truncated: ['response', '模型输出被截断'],
             };
             const [kind, label] = map[result.kind] || ['response', '模型拒答或空 JSON'];
             this.apiError = { kind, label, message: result.message || '', at: Date.now(), source: 'test' };

@@ -6083,6 +6083,9 @@ const __ad_modules = {
     硬性要求：
     - authorIntent.premise 要贴合原卡，<=80字；tone 用原卡基调关键词；hookSeeds 从开场白/creator_notes/世界书直接挖，不得凭空编。
     - L1 恰好四幕，每幕一个不可逆目标；第二幕必须让角色“破防”或让关系越过边界；第四幕按筹码、关系与选择结算。L2 只写当前第一幕的 2~3 个节点，严禁展开后面各幕细节。
+    - 输出必须紧凑：storyBible.summary <=260字；coreRules <=8条；worldFacts <=8条；hooks <=6条；relationMap/authorNotes <=160字。voice 只写在 cast[角色名].voice，不要在 storyBible 里重复输出 voices。
+    - cast 只保留当前 focus 的核心角色：castFocus=solo 时只输出原卡核心角色本身（不要把母亲/姐妹/伴侣/追求者/路人写入 cast）；ensemble 时只输出原卡的核心角色，最多 coreCastCount 个。其他人物写进 relationMap/worldFacts，不要为每个 NPC 输出 cast 或 voice。
+    - 输出必须是可被 JSON.parse 直接解析的完整对象；宁可省略次要细节，也不能在中途截断。路线图节点保持精简：past/current 只保留必要节点，forecast 3~8 个，node.spoiler <=50字。
     - 每个核心角色必须有四项 voice（每项<=80字），且 voice 只属于这个角色，不能互换。truth 可以负向，也可以正向；gate 尽量对齐 L1/L2 的真实事件。
     - secrets 写 2~4 条仅编剧可见的幕后真相/底牌；严禁写进 choices/queue/offscreen。
     - choices 3~4 条，label<=14字，text<=60字（第一人称玩家会说/会做的具体动作）；check 可选，dc 10~90。若 diceMode=off，则 check 一律 null。
@@ -6093,7 +6096,7 @@ const __ad_modules = {
     - 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点以 fromNodeIds 数组表达 DAG（多线交汇可多亲，order 拓扑递增）；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 3~8 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。
     ${JSON_ONLY}
     输出格式：
-    {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":"","voices":{}},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":""}]}}`;
+    {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":""},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":""}]}}`;
     
     const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责正文演出，你负责根据已发生事实规划下一步剧情并更新状态。${JSON_ONLY}
     
@@ -8582,7 +8585,7 @@ const __ad_modules = {
         director: 900,
         events: 1200,
         replan: 1800,
-        spine: 1800,
+        spine: 6000,
         taste: 1000,
         profile: 1100,
         roadmap: 700,
@@ -8665,6 +8668,13 @@ const __ad_modules = {
         return err;
     }
 
+    function truncatedResponseError() {
+        const err = new Error('模型输出达到最大字数上限，JSON 可能被截断；请增大最大字数或精简输入');
+        err.name = 'TruncatedResponse';
+        err.code = 'LENGTH';
+        return err;
+    }
+
     function timeoutError() {
         const err = new Error('请求超时');
         err.name = 'TimeoutError';
@@ -8743,6 +8753,7 @@ const __ad_modules = {
                 let buffer = '';
                 let content = '';
                 let reasoning = '';
+                let finishReason = '';
                 let sawData = false;
                 const consumeLine = (line) => {
                     const trimmed = line.trim();
@@ -8761,6 +8772,7 @@ const __ad_modules = {
                     }
                     content += contentFromDelta(chunk?.choices?.[0]?.delta) || contentFromDelta(chunk?.choices?.[0]?.message);
                     reasoning += reasoningFromDelta(chunk?.choices?.[0]?.delta) || reasoningFromDelta(chunk?.choices?.[0]?.message);
+                    if (chunk?.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason;
                     return false;
                 };
                 while (true) {
@@ -8770,7 +8782,10 @@ const __ad_modules = {
                     const lines = buffer.split(/\r?\n/);
                     buffer = lines.pop() || '';
                     for (const line of lines) {
-                        if (consumeLine(line)) return content.trim();
+                        if (consumeLine(line)) {
+                            if (finishReason === 'length') throw truncatedResponseError();
+                            return content.trim();
+                        }
                     }
                 }
                 if (buffer.trim()) consumeLine(buffer);
@@ -8782,6 +8797,7 @@ const __ad_modules = {
                         if (text) return text.trim();
                     } catch { /* noop */ }
                 }
+                if (finishReason === 'length') throw truncatedResponseError();
                 if (!content.trim()) throw emptyContentError(reasoning);
                 return content.trim();
             }
@@ -8791,6 +8807,9 @@ const __ad_modules = {
                 err.name = 'ApiError';
                 err.body = JSON.stringify(data.error).slice(0, 800);
                 throw err;
+            }
+            if (data?.choices?.[0]?.finish_reason === 'length' || data?.finish_reason === 'length') {
+                throw truncatedResponseError();
             }
             const text = contentFromMessageResponse(data);
             if (!text.trim()) throw emptyContentError(reasoningFromMessageResponse(data));
@@ -9002,6 +9021,7 @@ const __ad_modules = {
             if (status >= 500) return { ok: false, kind: 'server', status, message: `上游服务错误（HTTP ${status}）。这是服务端/中转站问题，不是本地扩展阻塞。${body ? `服务端：${body}` : ''}` };
             return { ok: false, kind: 'http', status, message: `请求被拒绝（HTTP ${status}）。常见原因是模型名、Base URL 或请求参数（如 disableThinking 在未知中转站不被支持）不匹配。${body ? `服务端：${body}` : ''}` };
         }
+        if (error?.name === 'TruncatedResponse') return { ok: false, kind: 'truncated', message: error.message };
         if (error?.name === 'BadResponse' || error?.name === 'StreamError') return { ok: false, kind: 'response', message: `接口返回了无法使用的内容：${error.message}` };
         return { ok: false, kind: 'unknown', message: `测试失败：${error?.message || '未知错误'}` };
     }
@@ -13327,6 +13347,7 @@ const __ad_modules = {
                     server: ['network', 'CORS 或网络失败'], rate_limit: ['network', 'CORS 或网络失败'],
                     auth: ['auth_model', 'Key、URL 或模型错误'], not_found: ['auth_model', 'Key、URL 或模型错误'],
                     http: ['auth_model', 'Key、URL 或模型错误'], response: ['response', '模型拒答或空 JSON'],
+                    truncated: ['response', '模型输出被截断'],
                 };
                 const [kind, label] = map[result.kind] || ['response', '模型拒答或空 JSON'];
                 this.apiError = { kind, label, message: result.message || '', at: Date.now(), source: 'test' };

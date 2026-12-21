@@ -861,7 +861,7 @@ const PURPOSE_MIN_TOKENS = Object.freeze({
     director: 900,
     events: 1200,
     replan: 1800,
-    spine: 1800,
+    spine: 6000,
     taste: 1000,
     profile: 1100,
     roadmap: 700,
@@ -944,6 +944,13 @@ function emptyContentError(reasoning = '') {
     return err;
 }
 
+function truncatedResponseError() {
+    const err = new Error('模型输出达到最大字数上限，JSON 可能被截断；请增大最大字数或精简输入');
+    err.name = 'TruncatedResponse';
+    err.code = 'LENGTH';
+    return err;
+}
+
 function timeoutError() {
     const err = new Error('请求超时');
     err.name = 'TimeoutError';
@@ -1022,6 +1029,7 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
             let buffer = '';
             let content = '';
             let reasoning = '';
+            let finishReason = '';
             let sawData = false;
             const consumeLine = (line) => {
                 const trimmed = line.trim();
@@ -1040,6 +1048,7 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
                 }
                 content += contentFromDelta(chunk?.choices?.[0]?.delta) || contentFromDelta(chunk?.choices?.[0]?.message);
                 reasoning += reasoningFromDelta(chunk?.choices?.[0]?.delta) || reasoningFromDelta(chunk?.choices?.[0]?.message);
+                if (chunk?.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason;
                 return false;
             };
             while (true) {
@@ -1049,7 +1058,10 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
                 const lines = buffer.split(/\r?\n/);
                 buffer = lines.pop() || '';
                 for (const line of lines) {
-                    if (consumeLine(line)) return content.trim();
+                    if (consumeLine(line)) {
+                        if (finishReason === 'length') throw truncatedResponseError();
+                        return content.trim();
+                    }
                 }
             }
             if (buffer.trim()) consumeLine(buffer);
@@ -1061,6 +1073,7 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
                     if (text) return text.trim();
                 } catch { /* noop */ }
             }
+            if (finishReason === 'length') throw truncatedResponseError();
             if (!content.trim()) throw emptyContentError(reasoning);
             return content.trim();
         }
@@ -1070,6 +1083,9 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
             err.name = 'ApiError';
             err.body = JSON.stringify(data.error).slice(0, 800);
             throw err;
+        }
+        if (data?.choices?.[0]?.finish_reason === 'length' || data?.finish_reason === 'length') {
+            throw truncatedResponseError();
         }
         const text = contentFromMessageResponse(data);
         if (!text.trim()) throw emptyContentError(reasoningFromMessageResponse(data));
@@ -1281,6 +1297,7 @@ function classifyFetchFailure(error) {
         if (status >= 500) return { ok: false, kind: 'server', status, message: `上游服务错误（HTTP ${status}）。这是服务端/中转站问题，不是本地扩展阻塞。${body ? `服务端：${body}` : ''}` };
         return { ok: false, kind: 'http', status, message: `请求被拒绝（HTTP ${status}）。常见原因是模型名、Base URL 或请求参数（如 disableThinking 在未知中转站不被支持）不匹配。${body ? `服务端：${body}` : ''}` };
     }
+    if (error?.name === 'TruncatedResponse') return { ok: false, kind: 'truncated', message: error.message };
     if (error?.name === 'BadResponse' || error?.name === 'StreamError') return { ok: false, kind: 'response', message: `接口返回了无法使用的内容：${error.message}` };
     return { ok: false, kind: 'unknown', message: `测试失败：${error?.message || '未知错误'}` };
 }

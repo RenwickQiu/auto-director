@@ -4,7 +4,7 @@
 
 ## v8 核心变化
 
-- **真正的 DAG 路线图（含可视化树）**：路线图不是默认生成的，也不是从旧版内部时间线推导的。全新聊天在**尚未精读**时路线图为空；只有先喂入角色卡全字段、完整叙事世界书以及当前聊天已有的游玩记录（若存在），由导演提取 `roadmap` 后才会出现。主线 + 每个核心角色各占一条线；节点通过 `order` + `lineIds[]` + `fromNodeIds[]` 表达分支与多线交汇（交汇站可多亲，不会断线）；每个核心角色路线至少有一个节点，兜底节点标为 `origin: "placeholder"` 且在 UI 显示“待展开”。`status` 区分 `past / current / forecast`，未来节点滚动延伸；已发生与锁定站点不可篡改。路线图页顶部用 SVG 分层树状图绘制节点与 fromNodeIds 连线，点击节点展开详情；下面保留可编辑节点列表与回滚。支持单站/整段**轻量 LLM 重骰**（携带 `branchSeed`、`rejectedDrafts` 与保护约束）、回滚；被否节点进入 `rejectedDrafts`。
+- **真正的 DAG 路线图（含可视化树）**：路线图不是默认生成的，也不是从旧版内部时间线推导的。全新聊天在**尚未精读**时路线图为空；只有先喂入角色卡全字段、完整叙事世界书以及当前聊天已有的游玩记录（若存在），由导演提取 `roadmap` 后才会出现。主线 + 每个核心角色各占一条线；节点通过 `order` + `lineIds[]` + `fromNodeIds[]` 表达分支与多线交汇（交汇站可多亲，不会断线）；每个核心角色路线至少有一个节点，兜底节点标为 `origin: "placeholder"` 且在 UI 显示“待展开”。`status` 区分 `past / current / forecast`，未来节点滚动延伸；已发生与锁定站点不可篡改。路线图页顶部用 SVG 分层树状图绘制节点与 fromNodeIds 连线，点击节点展开详情；下面保留可编辑节点列表与回滚。支持单站/整段**轻量 LLM 重骰**（携带 `branchSeed`、`rejectedDrafts` 与保护约束）、回滚；被否节点进入 `rejectedDrafts`。精读 spine 现在强制至少 6000 输出 token、精简 storyBible/cast 输出；`castFocus=solo` 时只让模型输出原卡核心角色，避免把整张关系网写进 cast 导致 JSON 被截断；`finish_reason=length` 会明确报错而不是静默回退。
 - **四栏偏好学习**：`tropes`（题材与关系）/ `kinks`（情趣与玩法）/ `style`（叙事风格）/ `exclusions`（排除项）。每条包含 `perspective`（`protagonist_active / protagonist_passive / mutual / neutral`）、`polarity`（`prefer / avoid`）、`status`（`inferred / confirmed`）、`evidenceCount`、`evidence`、`pinned`、`isNew`。**主动截胡/给别人戴绿帽（主角主动方）与主角被绿/苦主（主角承受方）是不同身份的独立词条，代码层不会合并或互相覆盖。**
 - **自主低频学习**：每轮实质输入只写一条极短行为观察（纯“继续”/空输入不写，普通 Swipe 不记负面，删楼/重摇同步回滚）；`turnsSinceLearn >= 8` 或 `feedbackQueue >= 4` 时，优先并入当次合体编剧调用，否则阅读间隙做一次轻量复盘。自动推测必须得到 **≥2 个同向实质证据轮次**；`dismissedGuesses` 拦截已删推测；`confirmed` 与 `pinned` 不会被自动改写或淘汰。
 - **口味 × 原卡本土化**：`arc.customFit` 改为 `tropeBlend / pacingStyle / castAngle / surpriseSlot / locked`；按“原卡主题/作者意图 > 排除项 > 已确认偏好 > 自动推测偏好”翻译，不跨卡照搬专名，不因偏好强改题材底色，保留 20%~30% 意外留白。
@@ -47,7 +47,7 @@ auto-director/
   tests/core.test.js       # 65 个纯 JS 核心不变量
   tests/controller.test.js # 14 个控制器级 mock 集成测试
   scripts/build.js         # 零依赖 ESM 单文件打包
-  dist/index.js            # 最终产物（737,158 bytes，gzip 177,769 bytes）
+  dist/index.js            # 最终产物（738,934 bytes，gzip 178,314 bytes）
 ```
 
 ## 极简 5 标签页
@@ -153,7 +153,7 @@ node --test --experimental-test-isolation=none tests/core.test.js
 
 - **79 个测试全部通过**（65 个纯 JS 核心 + 14 个控制器级 mock）：长输入/输出日志不被 8000 字截断、自定义头/尾提示词应用到导演/演员、运行日志捕获输入输出、API 设置显式保存/持久化、推理模型连通性重试、柏宝书完整数据替代原始聊天、覆盖缺口用公共 API 补齐、GitHub 更新检查/更新状态、拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
 - 独立 API：设置 `api.useSecondary` 固定为 true（不回退主 API），UI 表单默认可见；`callLLM` 在未填 Base URL/Model 时直接按配置错误静默降级。
-- `dist/index.js` **737,158 bytes**，gzip **177,769 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件、自定义提示词、运行日志、SVG 路线树与测试支撑使原始体积增加约 52.0KB。
+- `dist/index.js` **738,934 bytes**，gzip **178,314 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件、自定义提示词、运行日志、SVG 路线树与测试支撑使原始体积增加约 53.7KB。
 - CSS：非 `ad-` 类名 0，纯白颜色 0。
 - 用 Node ESM 宿主桩与 TauriTavern 实机验证了 5 标签页模板、路线树、自定义提示词、运行日志、API 保存、角色卡读取与 GitHub 更新；当前聊天实机数据用于确认角色卡与路线图显示。运行时无任何 npm 依赖。
 
