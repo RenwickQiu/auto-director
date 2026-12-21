@@ -53,7 +53,11 @@ class AutoDirectorUI {
         this.view = controller.getView();
         this.root = null;
         this.orb = null;
+        this.updatePill = null;
         this.drawer = null;
+        this.orbPos = null;
+        this.drag = null;
+        this._suppressOrbClickUntil = 0;
         this.dock = null;
         this.choicebar = null;
         this.rollbar = null;
@@ -79,6 +83,10 @@ class AutoDirectorUI {
         this._onInput = this._onInput.bind(this);
         this._onChange = this._onChange.bind(this);
         this._onKeyDown = this._onKeyDown.bind(this);
+        this._onOrbPointerDown = this._onOrbPointerDown.bind(this);
+        this._onOrbPointerMove = this._onOrbPointerMove.bind(this);
+        this._onOrbPointerUp = this._onOrbPointerUp.bind(this);
+        this._onWindowResize = this._onWindowResize.bind(this);
     }
 
     /* ------------------------------------------------------------ */
@@ -90,14 +98,21 @@ class AutoDirectorUI {
         this.root = document.createElement('div');
         this.root.id = 'ad-root';
         this.root.className = 'ad-root';
-        this.root.innerHTML = `<button type="button" class="ad-orb" aria-expanded="false" aria-label="打开 AutoDirector"></button><section class="ad-drawer" hidden></section>`;
+        this.root.innerHTML = `<button type="button" class="ad-orb" aria-expanded="false" aria-label="打开 AutoDirector"></button><button type="button" class="ad-update-pill" data-ad-action="check-update" title="从 GitHub 检查并更新">更新</button><section class="ad-drawer" hidden></section>`;
         document.body.appendChild(this.root);
         this.orb = this.root.querySelector('.ad-orb');
+        this.updatePill = this.root.querySelector('.ad-update-pill');
         this.drawer = this.root.querySelector('.ad-drawer');
         this.root.addEventListener('click', this._onRootClick);
         this.root.addEventListener('input', this._onInput);
         this.root.addEventListener('change', this._onChange);
         document.addEventListener('keydown', this._onKeyDown, true);
+        this.orb.addEventListener('pointerdown', this._onOrbPointerDown);
+        window.addEventListener('pointermove', this._onOrbPointerMove);
+        window.addEventListener('pointerup', this._onOrbPointerUp);
+        window.addEventListener('pointercancel', this._onOrbPointerUp);
+        window.addEventListener('resize', this._onWindowResize);
+        this._loadOrbPos();
         this._mountDock();
         this.unsubscribe = this.controller.subscribe((view) => this.applyView(view));
         this.applyView(this.controller.getView());
@@ -145,9 +160,11 @@ class AutoDirectorUI {
     applyView(view) {
         this.view = view;
         this._renderOrb();
+        this._renderUpdatePill();
         if (this.local.open) this._renderDrawer();
         this._renderDock();
         if (this.root) this.root.querySelector('.ad-drawer').hidden = !this.local.open;
+        this._positionWidgets();
     }
 
     /* ------------------------------------------------------------ */
@@ -178,8 +195,131 @@ class AutoDirectorUI {
         this.local.open = !!open;
         if (this.drawer) this.drawer.hidden = !this.local.open;
         this._renderOrb();
-        if (this.local.open) this._renderDrawer();
-        else this._renderDock();
+        if (this.local.open) {
+            this._renderDrawer();
+            this._positionWidgets();
+            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => this._positionWidgets());
+        } else {
+            this._renderDock();
+            this._positionWidgets();
+        }
+    }
+
+    _loadOrbPos() {
+        try {
+            const raw = localStorage.getItem('autoDirector.orbPos');
+            const pos = raw ? JSON.parse(raw) : null;
+            if (pos && Number.isFinite(pos.left) && Number.isFinite(pos.top)) this.orbPos = { left: pos.left, top: pos.top };
+        } catch { /* storage unavailable */ }
+    }
+
+    _saveOrbPos() {
+        try {
+            if (this.orbPos) localStorage.setItem('autoDirector.orbPos', JSON.stringify(this.orbPos));
+            else localStorage.removeItem('autoDirector.orbPos');
+        } catch { /* storage unavailable */ }
+    }
+
+    _renderUpdatePill() {
+        if (!this.updatePill) return;
+        const busy = this.view.updateBusy === true;
+        this.updatePill.textContent = busy ? '更新中' : '更新';
+        this.updatePill.disabled = busy;
+        this.updatePill.title = this.view.updateNotice?.text || '从 GitHub 检查并更新';
+    }
+
+    _positionWidgets() {
+        if (!this.orb || typeof window === 'undefined') return;
+        const vw = window.innerWidth || 1024;
+        const vh = window.innerHeight || 768;
+        const orbW = this.orb.offsetWidth || 46;
+        const orbH = this.orb.offsetHeight || orbW;
+        if (this.orbPos) {
+            const left = Math.max(4, Math.min(vw - orbW - 4, Number(this.orbPos.left) || 4));
+            const top = Math.max(4, Math.min(vh - orbH - 4, Number(this.orbPos.top) || 4));
+            this.orbPos = { left, top };
+            this.orb.style.left = `${left}px`;
+            this.orb.style.top = `${top}px`;
+            this.orb.style.right = 'auto';
+            this.orb.style.bottom = 'auto';
+        }
+        const rect = this.orb.getBoundingClientRect();
+        if (this.updatePill) {
+            const pw = this.updatePill.offsetWidth || 46;
+            const ph = this.updatePill.offsetHeight || 28;
+            let left = rect.left - pw - 8;
+            if (left < 4) left = rect.right + 8;
+            left = Math.max(4, Math.min(vw - pw - 4, left));
+            const top = Math.max(4, Math.min(vh - ph - 4, rect.top + (rect.height - ph) / 2));
+            this.updatePill.style.left = `${left}px`;
+            this.updatePill.style.top = `${top}px`;
+            this.updatePill.style.right = 'auto';
+            this.updatePill.style.bottom = 'auto';
+        }
+        if (this.orbPos) this._positionDrawer();
+        else if (this.drawer) {
+            this.drawer.style.left = '';
+            this.drawer.style.top = '';
+            this.drawer.style.right = '';
+            this.drawer.style.bottom = '';
+        }
+    }
+
+    _positionDrawer() {
+        if (!this.drawer || this.drawer.hidden || !this.orbPos || typeof window === 'undefined') return;
+        const vw = window.innerWidth || 1024;
+        const vh = window.innerHeight || 768;
+        const dw = this.drawer.offsetWidth || Math.min(436, vw - 24);
+        const dh = this.drawer.offsetHeight || 0;
+        const rect = this.orb.getBoundingClientRect();
+        let left = rect.left + rect.width / 2 - dw / 2;
+        left = Math.max(8, Math.min(vw - dw - 8, left));
+        let top = rect.top - dh - 12;
+        if (top < 8) top = rect.bottom + 12;
+        top = Math.max(8, Math.min(Math.max(8, vh - dh - 8), top));
+        this.drawer.style.left = `${left}px`;
+        this.drawer.style.top = `${top}px`;
+        this.drawer.style.right = 'auto';
+        this.drawer.style.bottom = 'auto';
+    }
+
+    _onOrbPointerDown(event) {
+        if (event.button !== undefined && event.button !== 0) return;
+        const rect = this.orb.getBoundingClientRect();
+        this.drag = {
+            pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+            origLeft: rect.left, origTop: rect.top, moved: false,
+        };
+        try { this.orb.setPointerCapture?.(event.pointerId); } catch { /* noop */ }
+    }
+
+    _onOrbPointerMove(event) {
+        if (!this.drag) return;
+        if (event.pointerId !== undefined && this.drag.pointerId !== undefined && event.pointerId !== this.drag.pointerId) return;
+        const dx = event.clientX - this.drag.startX;
+        const dy = event.clientY - this.drag.startY;
+        if (!this.drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+        this.drag.moved = true;
+        event.preventDefault?.();
+        this.orbPos = { left: this.drag.origLeft + dx, top: this.drag.origTop + dy };
+        this._positionWidgets();
+    }
+
+    _onOrbPointerUp(event) {
+        if (!this.drag) return;
+        if (event.pointerId !== undefined && this.drag.pointerId !== undefined && event.pointerId !== this.drag.pointerId) return;
+        const moved = this.drag.moved;
+        this.drag = null;
+        try { this.orb?.releasePointerCapture?.(event.pointerId); } catch { /* noop */ }
+        if (moved) {
+            this._suppressOrbClickUntil = Date.now() + 250;
+            this._saveOrbPos();
+            this._positionWidgets();
+        }
+    }
+
+    _onWindowResize() {
+        this._positionWidgets();
     }
 
     /* ------------------------------------------------------------ */
@@ -660,6 +800,7 @@ class AutoDirectorUI {
 
     _onRootClick(event) {
         if (event.target.closest('.ad-orb')) {
+            if (this._suppressOrbClickUntil > Date.now()) return;
             this.setOpen(!this.local.open);
             return;
         }
@@ -945,6 +1086,13 @@ class AutoDirectorUI {
     destroy() {
         if (this.unsubscribe) this.unsubscribe();
         document.removeEventListener('keydown', this._onKeyDown, true);
+        if (this.orb) this.orb.removeEventListener('pointerdown', this._onOrbPointerDown);
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('pointermove', this._onOrbPointerMove);
+            window.removeEventListener('pointerup', this._onOrbPointerUp);
+            window.removeEventListener('pointercancel', this._onOrbPointerUp);
+            window.removeEventListener('resize', this._onWindowResize);
+        }
         if (this.dockRetryTimer) clearInterval(this.dockRetryTimer);
         if (this.dock) this.dock.remove();
         if (this.root) this.root.remove();
