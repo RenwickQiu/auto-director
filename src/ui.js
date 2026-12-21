@@ -53,7 +53,6 @@ class AutoDirectorUI {
         this.view = controller.getView();
         this.root = null;
         this.orb = null;
-        this.updatePill = null;
         this.drawer = null;
         this.orbPos = null;
         this.drag = null;
@@ -98,10 +97,9 @@ class AutoDirectorUI {
         this.root = document.createElement('div');
         this.root.id = 'ad-root';
         this.root.className = 'ad-root';
-        this.root.innerHTML = `<button type="button" class="ad-orb" aria-expanded="false" aria-label="打开 AutoDirector"></button><button type="button" class="ad-update-pill" data-ad-action="check-update" title="从 GitHub 检查并更新">更新</button><section class="ad-drawer" hidden></section>`;
+        this.root.innerHTML = `<button type="button" class="ad-orb" aria-expanded="false" aria-label="打开 AutoDirector"></button><section class="ad-drawer" hidden></section>`;
         document.body.appendChild(this.root);
         this.orb = this.root.querySelector('.ad-orb');
-        this.updatePill = this.root.querySelector('.ad-update-pill');
         this.drawer = this.root.querySelector('.ad-drawer');
         this.root.addEventListener('click', this._onRootClick);
         this.root.addEventListener('input', this._onInput);
@@ -160,7 +158,6 @@ class AutoDirectorUI {
     applyView(view) {
         this.view = view;
         this._renderOrb();
-        this._renderUpdatePill();
         if (this.local.open) this._renderDrawer();
         this._renderDock();
         if (this.root) this.root.querySelector('.ad-drawer').hidden = !this.local.open;
@@ -220,14 +217,6 @@ class AutoDirectorUI {
         } catch { /* storage unavailable */ }
     }
 
-    _renderUpdatePill() {
-        if (!this.updatePill) return;
-        const busy = this.view.updateBusy === true;
-        this.updatePill.textContent = busy ? '更新中' : '更新';
-        this.updatePill.disabled = busy;
-        this.updatePill.title = this.view.updateNotice?.text || '从 GitHub 检查并更新';
-    }
-
     _positionWidgets() {
         if (!this.orb || typeof window === 'undefined') return;
         const vw = window.innerWidth || 1024;
@@ -242,19 +231,6 @@ class AutoDirectorUI {
             this.orb.style.top = `${top}px`;
             this.orb.style.right = 'auto';
             this.orb.style.bottom = 'auto';
-        }
-        const rect = this.orb.getBoundingClientRect();
-        if (this.updatePill) {
-            const pw = this.updatePill.offsetWidth || 46;
-            const ph = this.updatePill.offsetHeight || 28;
-            let left = rect.left - pw - 8;
-            if (left < 4) left = rect.right + 8;
-            left = Math.max(4, Math.min(vw - pw - 4, left));
-            const top = Math.max(4, Math.min(vh - ph - 4, rect.top + (rect.height - ph) / 2));
-            this.updatePill.style.left = `${left}px`;
-            this.updatePill.style.top = `${top}px`;
-            this.updatePill.style.right = 'auto';
-            this.updatePill.style.bottom = 'auto';
         }
         if (this.orbPos) this._positionDrawer();
         else if (this.drawer) {
@@ -472,6 +448,7 @@ class AutoDirectorUI {
         const header = `<header class="ad-header">
             <div class="ad-brand"><span class="ad-brand-mark" aria-hidden="true">AD</span><div class="ad-brand-text"><strong>AutoDirector</strong><span class="ad-status ${this.view.status?.kind === 'warn' ? 'ad-is-warn' : ''}">${esc(statusText)}</span></div></div>
             <div class="ad-header-actions">
+                <button type="button" class="ad-icon-btn ad-update-btn" data-ad-action="check-update" title="${esc(this.view.updateNotice?.text || '从 GitHub 检查并更新')}" ${this.view.updateBusy ? 'disabled' : ''}>${this.view.updateBusy ? '更新中' : '更新'}</button>
                 <button type="button" class="ad-icon-btn ${settings.enabled ? 'ad-is-on' : ''}" data-ad-action="toggle-enabled" title="${settings.enabled ? '暂停 AutoDirector' : '启用 AutoDirector'}" aria-pressed="${settings.enabled ? 'true' : 'false'}">${settings.enabled ? '开' : '停'}</button>
                 <button type="button" class="ad-icon-btn" data-ad-action="close-drawer" title="收起" aria-label="收起抽屉">×</button>
             </div>

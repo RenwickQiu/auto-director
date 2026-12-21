@@ -8546,6 +8546,40 @@ const __ad_modules = {
         return typeof c === 'string' ? c : '';
     }
 
+    function reasoningFromMessageResponse(data) {
+        const choice = data?.choices?.[0];
+        const message = choice?.message || data?.message || {};
+        const candidates = [
+            message.reasoning_content, message.reasoning, message.reasoning_text,
+            choice?.reasoning_content, data?.reasoning_content, data?.reasoning,
+        ];
+        for (const c of candidates) {
+            if (typeof c === 'string' && c.trim()) return c;
+            if (Array.isArray(c)) {
+                const joined = c.map((p) => (typeof p === 'string' ? p : (p?.text ?? ''))).join('');
+                if (joined.trim()) return joined;
+            }
+        }
+        return '';
+    }
+
+    function reasoningFromDelta(delta) {
+        if (!delta) return '';
+        const c = delta.reasoning_content ?? delta.reasoning ?? delta.reasoning_text ?? '';
+        if (Array.isArray(c)) return c.map((p) => (typeof p === 'string' ? p : (p?.text ?? ''))).join('');
+        return typeof c === 'string' ? c : '';
+    }
+
+    function emptyContentError(reasoning = '') {
+        const err = new Error(reasoning.trim()
+            ? '接口返回了推理内容，但没有最终正文（模型可能把最大输出都用于思考；请关闭思考或调大最大字数）'
+            : '响应中没有正文内容');
+        err.name = 'BadResponse';
+        err.hasReasoning = !!reasoning.trim();
+        err.reasoningPreview = reasoning.slice(0, 200);
+        return err;
+    }
+
     function timeoutError() {
         const err = new Error('请求超时');
         err.name = 'TimeoutError';
@@ -8623,6 +8657,7 @@ const __ad_modules = {
                 const decoder = new TextDecoder();
                 let buffer = '';
                 let content = '';
+                let reasoning = '';
                 let sawData = false;
                 const consumeLine = (line) => {
                     const trimmed = line.trim();
@@ -8640,6 +8675,7 @@ const __ad_modules = {
                         throw err;
                     }
                     content += contentFromDelta(chunk?.choices?.[0]?.delta) || contentFromDelta(chunk?.choices?.[0]?.message);
+                    reasoning += reasoningFromDelta(chunk?.choices?.[0]?.delta) || reasoningFromDelta(chunk?.choices?.[0]?.message);
                     return false;
                 };
                 while (true) {
@@ -8661,7 +8697,7 @@ const __ad_modules = {
                         if (text) return text.trim();
                     } catch { /* noop */ }
                 }
-                if (!content.trim()) throw Object.assign(new Error('流式响应没有内容'), { name: 'BadResponse' });
+                if (!content.trim()) throw emptyContentError(reasoning);
                 return content.trim();
             }
             const data = await response.json();
@@ -8672,7 +8708,7 @@ const __ad_modules = {
                 throw err;
             }
             const text = contentFromMessageResponse(data);
-            if (!text.trim()) throw Object.assign(new Error('响应中没有正文内容'), { name: 'BadResponse' });
+            if (!text.trim()) throw emptyContentError(reasoningFromMessageResponse(data));
             return text.trim();
         } catch (e) {
             if (timedOut) throw timeoutError();
@@ -8891,7 +8927,7 @@ const __ad_modules = {
             baseUrl: String(apiRaw.baseUrl || '').trim(),
             apiKey: String(apiRaw.apiKey || '').trim(),
             model: String(apiRaw.model || '').trim(),
-            maxTokens: 16,
+            maxTokens: 512,
             disableThinking: apiRaw.disableThinking !== false,
             timeoutMs: Math.min(20000, Math.max(3000, Number(apiRaw.timeoutMs) || 30000)),
             streaming: false,
@@ -8900,13 +8936,22 @@ const __ad_modules = {
             return { ok: false, kind: 'config', message: '请先填写 Base URL 与 Model。' };
         }
         const started = Date.now();
+        const ask = (maxTokens) => requestChatCompletion({
+            api,
+            systemPrompt: '',
+            prompt: '只回复两个字母：OK',
+            maxTokens,
+        });
         try {
-            const text = await requestChatCompletion({
-                api,
-                systemPrompt: '',
-                prompt: '只回复两个字母：OK',
-                maxTokens: 16,
-            });
+            let text;
+            try {
+                // Reasoning models need room for reasoning + final content. A 16-token
+                // test cap made them return only reasoning_content and falsely fail.
+                text = await ask(512);
+            } catch (firstError) {
+                if (!firstError?.hasReasoning) throw firstError;
+                text = await ask(1024);
+            }
             return { ok: true, kind: 'ok', latencyMs: Date.now() - started, message: `连通成功（HTTP 200，${Date.now() - started}ms）。模型回复：${text.slice(0, 40)}` };
         } catch (e) {
             const result = classifyFetchFailure(e);
@@ -9049,7 +9094,6 @@ const __ad_modules = {
             this.view = controller.getView();
             this.root = null;
             this.orb = null;
-            this.updatePill = null;
             this.drawer = null;
             this.orbPos = null;
             this.drag = null;
@@ -9094,10 +9138,9 @@ const __ad_modules = {
             this.root = document.createElement('div');
             this.root.id = 'ad-root';
             this.root.className = 'ad-root';
-            this.root.innerHTML = `<button type="button" class="ad-orb" aria-expanded="false" aria-label="打开 AutoDirector"></button><button type="button" class="ad-update-pill" data-ad-action="check-update" title="从 GitHub 检查并更新">更新</button><section class="ad-drawer" hidden></section>`;
+            this.root.innerHTML = `<button type="button" class="ad-orb" aria-expanded="false" aria-label="打开 AutoDirector"></button><section class="ad-drawer" hidden></section>`;
             document.body.appendChild(this.root);
             this.orb = this.root.querySelector('.ad-orb');
-            this.updatePill = this.root.querySelector('.ad-update-pill');
             this.drawer = this.root.querySelector('.ad-drawer');
             this.root.addEventListener('click', this._onRootClick);
             this.root.addEventListener('input', this._onInput);
@@ -9156,7 +9199,6 @@ const __ad_modules = {
         applyView(view) {
             this.view = view;
             this._renderOrb();
-            this._renderUpdatePill();
             if (this.local.open) this._renderDrawer();
             this._renderDock();
             if (this.root) this.root.querySelector('.ad-drawer').hidden = !this.local.open;
@@ -9216,14 +9258,6 @@ const __ad_modules = {
             } catch { /* storage unavailable */ }
         }
 
-        _renderUpdatePill() {
-            if (!this.updatePill) return;
-            const busy = this.view.updateBusy === true;
-            this.updatePill.textContent = busy ? '更新中' : '更新';
-            this.updatePill.disabled = busy;
-            this.updatePill.title = this.view.updateNotice?.text || '从 GitHub 检查并更新';
-        }
-
         _positionWidgets() {
             if (!this.orb || typeof window === 'undefined') return;
             const vw = window.innerWidth || 1024;
@@ -9238,19 +9272,6 @@ const __ad_modules = {
                 this.orb.style.top = `${top}px`;
                 this.orb.style.right = 'auto';
                 this.orb.style.bottom = 'auto';
-            }
-            const rect = this.orb.getBoundingClientRect();
-            if (this.updatePill) {
-                const pw = this.updatePill.offsetWidth || 46;
-                const ph = this.updatePill.offsetHeight || 28;
-                let left = rect.left - pw - 8;
-                if (left < 4) left = rect.right + 8;
-                left = Math.max(4, Math.min(vw - pw - 4, left));
-                const top = Math.max(4, Math.min(vh - ph - 4, rect.top + (rect.height - ph) / 2));
-                this.updatePill.style.left = `${left}px`;
-                this.updatePill.style.top = `${top}px`;
-                this.updatePill.style.right = 'auto';
-                this.updatePill.style.bottom = 'auto';
             }
             if (this.orbPos) this._positionDrawer();
             else if (this.drawer) {
@@ -9468,6 +9489,7 @@ const __ad_modules = {
             const header = `<header class="ad-header">
                 <div class="ad-brand"><span class="ad-brand-mark" aria-hidden="true">AD</span><div class="ad-brand-text"><strong>AutoDirector</strong><span class="ad-status ${this.view.status?.kind === 'warn' ? 'ad-is-warn' : ''}">${esc(statusText)}</span></div></div>
                 <div class="ad-header-actions">
+                    <button type="button" class="ad-icon-btn ad-update-btn" data-ad-action="check-update" title="${esc(this.view.updateNotice?.text || '从 GitHub 检查并更新')}" ${this.view.updateBusy ? 'disabled' : ''}>${this.view.updateBusy ? '更新中' : '更新'}</button>
                     <button type="button" class="ad-icon-btn ${settings.enabled ? 'ad-is-on' : ''}" data-ad-action="toggle-enabled" title="${settings.enabled ? '暂停 AutoDirector' : '启用 AutoDirector'}" aria-pressed="${settings.enabled ? 'true' : 'false'}">${settings.enabled ? '开' : '停'}</button>
                     <button type="button" class="ad-icon-btn" data-ad-action="close-drawer" title="收起" aria-label="收起抽屉">×</button>
                 </div>

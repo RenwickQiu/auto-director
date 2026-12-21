@@ -85,37 +85,6 @@
     cursor: grabbing;
 }
 
-.ad-update-pill {
-    position: fixed;
-    right: 68px;
-    bottom: 120px;
-    z-index: 1;
-    min-width: 44px;
-    height: 28px;
-    padding: 0 9px;
-    border-radius: 999px;
-    border: 1px solid var(--ad-border-strong);
-    background: rgba(12, 19, 29, 0.94);
-    color: var(--ad-text);
-    font-size: 11px;
-    line-height: 26px;
-    cursor: pointer;
-    pointer-events: auto;
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
-    transition: border-color 0.16s ease, color 0.16s ease, transform 0.16s ease;
-}
-
-.ad-update-pill:hover {
-    border-color: rgba(111, 227, 200, 0.45);
-    color: #c9f3e9;
-    transform: translateY(-1px);
-}
-
-.ad-update-pill:disabled {
-    opacity: 0.55;
-    cursor: wait;
-}
-
 .ad-orb:hover {
     transform: translateY(-1px) scale(1.03);
     border-color: rgba(111, 227, 200, 0.45);

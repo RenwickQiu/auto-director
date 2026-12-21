@@ -856,6 +856,40 @@ function contentFromDelta(delta) {
     return typeof c === 'string' ? c : '';
 }
 
+function reasoningFromMessageResponse(data) {
+    const choice = data?.choices?.[0];
+    const message = choice?.message || data?.message || {};
+    const candidates = [
+        message.reasoning_content, message.reasoning, message.reasoning_text,
+        choice?.reasoning_content, data?.reasoning_content, data?.reasoning,
+    ];
+    for (const c of candidates) {
+        if (typeof c === 'string' && c.trim()) return c;
+        if (Array.isArray(c)) {
+            const joined = c.map((p) => (typeof p === 'string' ? p : (p?.text ?? ''))).join('');
+            if (joined.trim()) return joined;
+        }
+    }
+    return '';
+}
+
+function reasoningFromDelta(delta) {
+    if (!delta) return '';
+    const c = delta.reasoning_content ?? delta.reasoning ?? delta.reasoning_text ?? '';
+    if (Array.isArray(c)) return c.map((p) => (typeof p === 'string' ? p : (p?.text ?? ''))).join('');
+    return typeof c === 'string' ? c : '';
+}
+
+function emptyContentError(reasoning = '') {
+    const err = new Error(reasoning.trim()
+        ? '接口返回了推理内容，但没有最终正文（模型可能把最大输出都用于思考；请关闭思考或调大最大字数）'
+        : '响应中没有正文内容');
+    err.name = 'BadResponse';
+    err.hasReasoning = !!reasoning.trim();
+    err.reasoningPreview = reasoning.slice(0, 200);
+    return err;
+}
+
 function timeoutError() {
     const err = new Error('请求超时');
     err.name = 'TimeoutError';
@@ -933,6 +967,7 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
             const decoder = new TextDecoder();
             let buffer = '';
             let content = '';
+            let reasoning = '';
             let sawData = false;
             const consumeLine = (line) => {
                 const trimmed = line.trim();
@@ -950,6 +985,7 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
                     throw err;
                 }
                 content += contentFromDelta(chunk?.choices?.[0]?.delta) || contentFromDelta(chunk?.choices?.[0]?.message);
+                reasoning += reasoningFromDelta(chunk?.choices?.[0]?.delta) || reasoningFromDelta(chunk?.choices?.[0]?.message);
                 return false;
             };
             while (true) {
@@ -971,7 +1007,7 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
                     if (text) return text.trim();
                 } catch { /* noop */ }
             }
-            if (!content.trim()) throw Object.assign(new Error('流式响应没有内容'), { name: 'BadResponse' });
+            if (!content.trim()) throw emptyContentError(reasoning);
             return content.trim();
         }
         const data = await response.json();
@@ -982,7 +1018,7 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
             throw err;
         }
         const text = contentFromMessageResponse(data);
-        if (!text.trim()) throw Object.assign(new Error('响应中没有正文内容'), { name: 'BadResponse' });
+        if (!text.trim()) throw emptyContentError(reasoningFromMessageResponse(data));
         return text.trim();
     } catch (e) {
         if (timedOut) throw timeoutError();
@@ -1201,7 +1237,7 @@ export async function testSecondaryConnection(apiRaw = {}) {
         baseUrl: String(apiRaw.baseUrl || '').trim(),
         apiKey: String(apiRaw.apiKey || '').trim(),
         model: String(apiRaw.model || '').trim(),
-        maxTokens: 16,
+        maxTokens: 512,
         disableThinking: apiRaw.disableThinking !== false,
         timeoutMs: Math.min(20000, Math.max(3000, Number(apiRaw.timeoutMs) || 30000)),
         streaming: false,
@@ -1210,13 +1246,22 @@ export async function testSecondaryConnection(apiRaw = {}) {
         return { ok: false, kind: 'config', message: '请先填写 Base URL 与 Model。' };
     }
     const started = Date.now();
+    const ask = (maxTokens) => requestChatCompletion({
+        api,
+        systemPrompt: '',
+        prompt: '只回复两个字母：OK',
+        maxTokens,
+    });
     try {
-        const text = await requestChatCompletion({
-            api,
-            systemPrompt: '',
-            prompt: '只回复两个字母：OK',
-            maxTokens: 16,
-        });
+        let text;
+        try {
+            // Reasoning models need room for reasoning + final content. A 16-token
+            // test cap made them return only reasoning_content and falsely fail.
+            text = await ask(512);
+        } catch (firstError) {
+            if (!firstError?.hasReasoning) throw firstError;
+            text = await ask(1024);
+        }
         return { ok: true, kind: 'ok', latencyMs: Date.now() - started, message: `连通成功（HTTP 200，${Date.now() - started}ms）。模型回复：${text.slice(0, 40)}` };
     } catch (e) {
         const result = classifyFetchFailure(e);
