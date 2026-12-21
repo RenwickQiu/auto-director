@@ -785,7 +785,7 @@ class AutoDirectorUI {
                 <div><strong>运行日志</strong><span class="ad-card-sub">最近 ${logs.length} 条 · 每步输入/输出</span></div>
                 <button type="button" class="ad-btn ad-btn-quiet ad-btn-small" data-ad-action="clear-logs" ${logs.length ? '' : 'disabled'}>清空日志</button>
             </div>
-            <p class="ad-hint">记录演员临时提示词、精读/合编/重骰/补牌/导演私聊/连通性测试的请求与输出；可能包含世界书、路线图和隐藏剧情。日志随本聊天保存，单条过长会截断。</p>
+            <p class="ad-hint">记录演员临时提示词、精读/合编/重骰/补牌/导演私聊/连通性测试的请求与输出；可能包含世界书、路线图和隐藏剧情。日志随本聊天保存，单条输入/输出完整显示；超过总容量时丢弃最旧条目。</p>
             ${rows || '<div class="ad-empty"><p>暂无运行日志。准备回合、精读路线图、测试连通性或运行后台编排后会出现在这里。</p></div>'}
         </section>`;
     }

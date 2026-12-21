@@ -1765,6 +1765,8 @@ const __ad_modules = {
         coldArchive: 400,
         pastArchive: 40,
         runLog: 20,
+        runLogChars: 200000,
+        runLogTotal: 800000,
         switchGain: { slow: 4, balanced: 6, direct: 15 },
         affCaps: [35, 62, 82],
     });
@@ -2696,17 +2698,23 @@ const __ad_modules = {
     
     function normalizeRunLog(raw) {
         if (!Array.isArray(raw)) return [];
-        return raw.filter(isPlainObject).map((r, i) => ({
+        const rows = raw.filter(isPlainObject).map((r, i) => ({
             id: cleanString(r.id, 48, '') || `log${i}`,
             at: Number.isFinite(Number(r.at)) ? Number(r.at) : 0,
             kind: cleanString(r.kind, 48, 'llm'),
             channel: cleanString(r.channel, 24, ''),
             status: ['ok', 'error', 'stale', 'info'].includes(r.status) ? r.status : 'ok',
             durationMs: clampInt(r.durationMs, 0, 3600000, 0),
-            input: clipText(String(r.input ?? '').replace(/\r\n/g, '\n'), 8000),
-            output: clipText(String(r.output ?? '').replace(/\r\n/g, '\n'), 8000),
+            input: clipText(String(r.input ?? '').replace(/\r\n/g, '\n'), LIMITS.runLogChars),
+            output: clipText(String(r.output ?? '').replace(/\r\n/g, '\n'), LIMITS.runLogChars),
             error: clipText(String(r.error ?? '').replace(/\r\n/g, '\n'), 500),
         })).filter((r) => r.input || r.output || r.error).slice(-LIMITS.runLog);
+        let total = rows.reduce((n, r) => n + r.input.length + r.output.length + r.error.length, 0);
+        while (rows.length > 1 && total > LIMITS.runLogTotal) {
+            const removed = rows.shift();
+            total -= removed.input.length + removed.output.length + removed.error.length;
+        }
+        return rows;
     }
     
     function normalizeColdState(raw) {
@@ -9903,7 +9911,7 @@ const __ad_modules = {
                     <div><strong>运行日志</strong><span class="ad-card-sub">最近 ${logs.length} 条 · 每步输入/输出</span></div>
                     <button type="button" class="ad-btn ad-btn-quiet ad-btn-small" data-ad-action="clear-logs" ${logs.length ? '' : 'disabled'}>清空日志</button>
                 </div>
-                <p class="ad-hint">记录演员临时提示词、精读/合编/重骰/补牌/导演私聊/连通性测试的请求与输出；可能包含世界书、路线图和隐藏剧情。日志随本聊天保存，单条过长会截断。</p>
+                <p class="ad-hint">记录演员临时提示词、精读/合编/重骰/补牌/导演私聊/连通性测试的请求与输出；可能包含世界书、路线图和隐藏剧情。日志随本聊天保存，单条输入/输出完整显示；超过总容量时丢弃最旧条目。</p>
                 ${rows || '<div class="ad-empty"><p>暂无运行日志。准备回合、精读路线图、测试连通性或运行后台编排后会出现在这里。</p></div>'}
             </section>`;
         }
@@ -12056,13 +12064,17 @@ const __ad_modules = {
                 channel: String(channel || '').slice(0, 24),
                 status: ['ok', 'error', 'stale', 'info'].includes(status) ? status : 'ok',
                 durationMs: Math.max(0, Math.round(Number(durationMs) || 0)),
-                input: String(input ?? '').slice(0, 8000),
-                output: String(output ?? '').slice(0, 8000),
+                input: String(input ?? '').slice(0, LIMITS.runLogChars),
+                output: String(output ?? '').slice(0, LIMITS.runLogChars),
                 error: String(error ?? '').slice(0, 500),
             };
             if (!Array.isArray(this.cold.runLog)) this.cold.runLog = [];
             this.cold.runLog.push(row);
-            if (this.cold.runLog.length > LIMITS.runLog) this.cold.runLog = this.cold.runLog.slice(-LIMITS.runLog);
+            let total = this.cold.runLog.reduce((n, r) => n + String(r.input || '').length + String(r.output || '').length + String(r.error || '').length, 0);
+            while (this.cold.runLog.length > 1 && (this.cold.runLog.length > LIMITS.runLog || total > LIMITS.runLogTotal)) {
+                const removed = this.cold.runLog.shift();
+                total -= String(removed.input || '').length + String(removed.output || '').length + String(removed.error || '').length;
+            }
             adapter.writeChatCold(this.cold);
             void adapter.persistChat();
             this.emit();

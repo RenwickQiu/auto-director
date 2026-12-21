@@ -1765,13 +1765,17 @@ export class AutoDirectorApp {
             channel: String(channel || '').slice(0, 24),
             status: ['ok', 'error', 'stale', 'info'].includes(status) ? status : 'ok',
             durationMs: Math.max(0, Math.round(Number(durationMs) || 0)),
-            input: String(input ?? '').slice(0, 8000),
-            output: String(output ?? '').slice(0, 8000),
+            input: String(input ?? '').slice(0, LIMITS.runLogChars),
+            output: String(output ?? '').slice(0, LIMITS.runLogChars),
             error: String(error ?? '').slice(0, 500),
         };
         if (!Array.isArray(this.cold.runLog)) this.cold.runLog = [];
         this.cold.runLog.push(row);
-        if (this.cold.runLog.length > LIMITS.runLog) this.cold.runLog = this.cold.runLog.slice(-LIMITS.runLog);
+        let total = this.cold.runLog.reduce((n, r) => n + String(r.input || '').length + String(r.output || '').length + String(r.error || '').length, 0);
+        while (this.cold.runLog.length > 1 && (this.cold.runLog.length > LIMITS.runLog || total > LIMITS.runLogTotal)) {
+            const removed = this.cold.runLog.shift();
+            total -= String(removed.input || '').length + String(removed.output || '').length + String(removed.error || '').length;
+        }
         adapter.writeChatCold(this.cold);
         void adapter.persistChat();
         this.emit();

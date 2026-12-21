@@ -14,7 +14,7 @@
 - **轻量设置**：独立 API 表单（Base URL / API Key / Model / 最大字数 / 关思考 / 超时 / 流式 / 测试连通性）始终可见，**提供“保存 API 设置”按钮；点击“测试连通性”前也会先保存当前表单**；`AutoDirector` 不会默认复用酒馆主模型。默认不显示骰点条；只有 `diceNotify === "pop"` 时 450ms 滚骰提示条才出现。
 - **当前角色卡 / 群聊显示**：路线图页和设置页显示当前角色卡；群聊显示成员列表，随聊天切换刷新。
 - **自定义头/尾提示词**：可在设置页填写“头部提示词”“尾部提示词”，并选择应用到演员临时提示词、导演后台 LLM（精读/合编/重骰/补牌/私聊/偏好学习）或两者；提供独立保存按钮。
-- **运行日志**：新增“运行日志”标签，记录每一步演员提示词、精读/合编/重骰/补牌/私聊/连通性测试的输入与输出（含系统提示词）；每聊天保留最近 20 条，长内容截断，可清空。日志会包含世界书/隐藏剧情，注意剧透。
+- **运行日志**：新增“运行日志”标签，记录每一步演员提示词、精读/合编/重骰/补牌/私聊/连通性测试的输入与输出（含系统提示词）；每聊天保留最近 20 条，**单条输入/输出完整显示，不再在 8000 字处截断**；总容量超过约 800k 字符时丢弃最旧条目；可清空。日志会包含世界书/隐藏剧情，注意剧透。
 - **零污染**：不改酒馆本体源码，不往 `mes` 写任何系统文本或骰点；`secrets / truth / exclusions / dislikes / behaviorDigest / playProfile / future queue` 不进台前演员提示词与可见选项。仅安全的正向 `style` 短句（最多 2 条）可进临时槽位。
 
 ## 数据与上限
@@ -45,9 +45,9 @@ auto-director/
     ui.js            # 浮标 + 4 标签抽屉（路线图/导演对话/偏好学习/设置）
     index.js         # 入口、控制器、路线 DAG、路线重骰、tastePolicy 联动、低频学习、自动连播
   tests/core.test.js       # 65 个纯 JS 核心不变量
-  tests/controller.test.js # 13 个控制器级 mock 集成测试
+  tests/controller.test.js # 14 个控制器级 mock 集成测试
   scripts/build.js         # 零依赖 ESM 单文件打包
-  dist/index.js            # 最终产物（732,646 bytes，gzip 176,554 bytes）
+  dist/index.js            # 最终产物（733,531 bytes，gzip 176,805 bytes）
 ```
 
 ## 极简 4 标签页
@@ -151,9 +151,9 @@ node --test --experimental-test-isolation=none tests/core.test.js
 
 当前验证：
 
-- **78 个测试全部通过**（65 个纯 JS 核心 + 13 个控制器级 mock）：自定义头/尾提示词应用到导演/演员、运行日志捕获输入输出、API 设置显式保存/持久化、推理模型连通性重试、柏宝书完整数据替代原始聊天、覆盖缺口用公共 API 补齐、GitHub 更新检查/更新状态、拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
+- **79 个测试全部通过**（65 个纯 JS 核心 + 14 个控制器级 mock）：长输入/输出日志不被 8000 字截断、自定义头/尾提示词应用到导演/演员、运行日志捕获输入输出、API 设置显式保存/持久化、推理模型连通性重试、柏宝书完整数据替代原始聊天、覆盖缺口用公共 API 补齐、GitHub 更新检查/更新状态、拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
 - 独立 API：设置 `api.useSecondary` 固定为 true（不回退主 API），UI 表单默认可见；`callLLM` 在未填 Base URL/Model 时直接按配置错误静默降级。
-- `dist/index.js` **732,646 bytes**，gzip **176,554 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件、自定义提示词、运行日志与测试支撑使原始体积增加约 47.6KB。
+- `dist/index.js` **733,531 bytes**，gzip **176,805 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件、自定义提示词、运行日志与测试支撑使原始体积增加约 48.4KB。
 - CSS：非 `ad-` 类名 0，纯白颜色 0。
 - 用 Node ESM 宿主桩渲染了 4 标签页模板；本轮未操作 TauriTavern，真实宿主加载与点击需要用户在酒馆中确认。运行时无任何 npm 依赖。
 

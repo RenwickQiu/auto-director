@@ -475,3 +475,20 @@ test('controller mock: custom head/tail prompts apply to director and actor, and
     app.clearRunLog();
     assert.equal(app.cold.runLog.length, 0);
 });
+
+test('controller mock: run logs keep full long inputs/outputs past the old 8000-char cap', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        chat: baseChat(),
+    });
+    const app = new AutoDirectorApp();
+    app.start();
+    const longInput = 'I'.repeat(20000);
+    const longOutput = 'O'.repeat(16000);
+    app.appendRunLog({ kind: 'long', channel: 'test', input: longInput, output: longOutput });
+    const log = app.cold.runLog.at(-1);
+    assert.equal(log.input.length, 20000);
+    assert.equal(log.output.length, 16000);
+    assert.ok(mock.coldWrites > 0);
+});

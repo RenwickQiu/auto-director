@@ -53,6 +53,8 @@ export const LIMITS = Object.freeze({
     coldArchive: 400,
     pastArchive: 40,
     runLog: 20,
+    runLogChars: 200000,
+    runLogTotal: 800000,
     switchGain: { slow: 4, balanced: 6, direct: 15 },
     affCaps: [35, 62, 82],
 });
@@ -984,17 +986,23 @@ function normalizeRejectedDrafts(raw) {
 
 function normalizeRunLog(raw) {
     if (!Array.isArray(raw)) return [];
-    return raw.filter(isPlainObject).map((r, i) => ({
+    const rows = raw.filter(isPlainObject).map((r, i) => ({
         id: cleanString(r.id, 48, '') || `log${i}`,
         at: Number.isFinite(Number(r.at)) ? Number(r.at) : 0,
         kind: cleanString(r.kind, 48, 'llm'),
         channel: cleanString(r.channel, 24, ''),
         status: ['ok', 'error', 'stale', 'info'].includes(r.status) ? r.status : 'ok',
         durationMs: clampInt(r.durationMs, 0, 3600000, 0),
-        input: clipText(String(r.input ?? '').replace(/\r\n/g, '\n'), 8000),
-        output: clipText(String(r.output ?? '').replace(/\r\n/g, '\n'), 8000),
+        input: clipText(String(r.input ?? '').replace(/\r\n/g, '\n'), LIMITS.runLogChars),
+        output: clipText(String(r.output ?? '').replace(/\r\n/g, '\n'), LIMITS.runLogChars),
         error: clipText(String(r.error ?? '').replace(/\r\n/g, '\n'), 500),
     })).filter((r) => r.input || r.output || r.error).slice(-LIMITS.runLog);
+    let total = rows.reduce((n, r) => n + r.input.length + r.output.length + r.error.length, 0);
+    while (rows.length > 1 && total > LIMITS.runLogTotal) {
+        const removed = rows.shift();
+        total -= removed.input.length + removed.output.length + removed.error.length;
+    }
+    return rows;
 }
 
 export function normalizeColdState(raw) {
