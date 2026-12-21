@@ -527,7 +527,7 @@ export function buildFallbackBootstrap({ character = null, deepRead = null, focu
 /* Event refill                                                        */
 /* ------------------------------------------------------------------ */
 
-export function buildEventBatchMessages({ hot: hotRaw, cold: coldRaw, settings: settingsRaw = {}, count = 10, focus = null, taste = null } = {}) {
+export function buildEventBatchMessages({ hot: hotRaw, cold: coldRaw, settings: settingsRaw = {}, count = 10, focus = null, taste = null, baiBaiContext = '' } = {}) {
     const hot = normalizeHotState(hotRaw);
     const cold = normalizeColdState(coldRaw);
     const settings = normalizeSettings(settingsRaw || {});
@@ -538,6 +538,7 @@ export function buildEventBatchMessages({ hot: hotRaw, cold: coldRaw, settings: 
     const prompt = [
         `【当前幕】第 ${hot.arc.act} 幕；focus=${f}；diceMode=${settings.diceMode}`,
         tastePromptBlock(taste || {}),
+        baiBaiContext ? `【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}` : '',
         cold.deckTilt && (cold.deckTilt.cats?.length || cold.deckTilt.tags?.length || cold.deckTilt.note)
             ? `【近期牌堆偏好 deckTilt（多配这些类别/标签，仍以 solo 规则与非重复为先）】${JSON.stringify(cold.deckTilt)}`
             : '',
@@ -1076,7 +1077,7 @@ export function applyL1RerollResult({ hot, targetId, text } = {}) {
 /* Private director chat                                               */
 /* ------------------------------------------------------------------ */
 
-export function buildDirectorChatMessages({ hot: hotRaw, cold: coldRaw, settings: settingsRaw = {}, history = null, userMessage = '', taste = null } = {}) {
+export function buildDirectorChatMessages({ hot: hotRaw, cold: coldRaw, settings: settingsRaw = {}, history = null, userMessage = '', taste = null, baiBaiContext = '' } = {}) {
     const hot = normalizeHotState(hotRaw);
     const cold = normalizeColdState(coldRaw);
     const settings = normalizeSettings(settingsRaw || {});
@@ -1084,6 +1085,7 @@ export function buildDirectorChatMessages({ hot: hotRaw, cold: coldRaw, settings
     const lines = [];
     const tasteBlock = tastePromptBlock(taste || {});
     if (tasteBlock) lines.push(tasteBlock);
+    if (baiBaiContext) lines.push(`【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}`);
     lines.push(`【当前热快照（含底牌；仅导演私聊可见）】\n${JSON.stringify(hot)}`);
     const sb = cold.storyBible;
     if (sb) lines.push(`【storyBible（只读）】\n${JSON.stringify({ authorIntent: sb.authorIntent, summary: clipText(sb.summary, 900), coreRules: sb.coreRules, worldFacts: sb.worldFacts, hooks: sb.hooks, relationMap: sb.relationMap, authorNotes: sb.authorNotes }).slice(0, 5000)}`);

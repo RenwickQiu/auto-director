@@ -1973,6 +1973,7 @@ export class AutoDirectorApp {
             hot: hotBase, cold: coldBase, settings: this.settings, count,
             focus: hotBase.castFocus || resolveCastFocus({ hot: hotBase, settings: this.settings, coreCastCount: this.coreCastCount }),
             taste: this.getTasteContext(),
+            baiBaiContext: this.baiBaiContextText({ withHistory: false, maxChars: 2500 }),
         });
         const out = await this.runDailyRequest({
             kind: 'events', chatId: ctx.chatId, floorId: ctx.floorId, owner,
@@ -2896,6 +2897,7 @@ export class AutoDirectorApp {
         const built = buildDirectorChatMessages({
             hot: this.hot, cold: this.cold, settings: this.settings, history, userMessage: message,
             taste: this.getTasteContext(),
+            baiBaiContext: this.baiBaiContextText({ withHistory: false, maxChars: 2500 }),
         });
         const out = await this.runPrivateRequest({
             chatId: ctx.chatId, floorId: ctx.floorId,
