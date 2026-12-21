@@ -128,7 +128,7 @@ TauriTavern 2.5.0 的用户扩展目录：
 3. 自动偏好学习受证据门槛限制，新偏好可能滞后 2~8 个实质轮次，不会单轮贴标签。
 4. 热快照目标 4KB；超长世界书/路线图/角色记忆会被压缩，冷存储不受此限。
 5. 路线图只由精读提取产生（角色卡 + 世界书 + 已有聊天记录 → spine 输出 route DAG）；未精读前为空。`arc.l1/l2` 作为旧版兼容字段保留读取/阶段文案，但不再作为路线图的未来来源；路线未来由 `roadmap`/`roadmapForecast` 驱动。`autoExtendRoadmap` 打开时，合体编剧/重算仅在 `forecast < 2`、`flatStreak >= 2`、判定 `fail`/`crit`、LLM 返回 `driftDetected: true` 或偏好复盘到期时回写未锁定 forecast；普通 `success` 不触发路线重写。单站/整段重骰改走轻量 LLM 规划，不再只本地换标题。
-6. 持久化：单卡 `cardTaste/cardProfile` 写角色卡扩展字段（防抖），群聊回退 `chat_metadata`；旧聊天打开只展示按钮，不自动调用多批 API；本轮仅在本地运行 Node 单元/mock 集成测试，未启动 TauriTavern、未推送 GitHub。
+6. 持久化：单卡 `cardTaste/cardProfile` 写角色卡扩展字段（防抖），群聊回退 `chat_metadata`；旧聊天打开只展示按钮，不自动调用多批 API。仓库已推送到 GitHub 并设为公开；TauriTavern 已通过 GitHub 安装 2.1.0，实测扩展加载、拦截器注册、四标签 UI、柏宝书公共 API 可用、自动更新检查（当前 f6a4372 最新）。未配置独立 API，未发送真实 LLM 对话测试。
 
 ## 开发与验收
 
@@ -147,7 +147,7 @@ node --test --experimental-test-isolation=none tests/core.test.js
 
 当前验证：
 
-- **76 个测试全部通过**（65 个纯 JS 核心 + 11 个控制器级 mock）：拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
+- **76 个测试全部通过**（65 个纯 JS 核心 + 11 个控制器级 mock）：柏宝书完整数据替代原始聊天、覆盖缺口用公共 API 补齐、GitHub 更新检查/更新状态、拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
 - 独立 API：设置 `api.useSecondary` 固定为 true（不回退主 API），UI 表单默认可见；`callLLM` 在未填 Base URL/Model 时直接按配置错误静默降级。
 - `dist/index.js` **705,655 bytes**，gzip **170,538 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接与测试支撑使原始体积增加约 21.7KB。
 - CSS：非 `ad-` 类名 0，纯白颜色 0。
