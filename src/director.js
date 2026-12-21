@@ -161,11 +161,11 @@ const DEEP_EXTRACT_SYSTEM = `你是 AutoDirector 的叙事精读师。你拿到�
 ${JSON_ONLY}
 输出格式：{"notes":["..."],"tailHooks":["..."],"rules":["..."],"voices":{"角色名":{"speech":"","coreDrive":"","taboo":"","contrast":""}}}`;
 
-const SPINE_SYSTEM = `你是 AutoDirector 的作者意图侦探 + 冷血场务。你要先认真读原卡（尤其是 creator_notes 与 first_mes）和叙事类世界书，再建立可游玩的大纲与人物档案。
-必须先在内部回答三个问题（答案体现在 storyBible 与 cast.voice 中，不要输出问题本身）：
-1. 作者这张卡最想让玩家体验什么主线与核心情绪？
-2. 原卡里已经埋了哪些未爆钩子与矛盾？
-3. 角色有哪些不可混淆的鲜明底色（speech / coreDrive / taboo / contrast）？
+const SPINE_SYSTEM = `你是 AutoDirector 的剧情分析员与路线规划员。你要先认真读原卡（尤其是 creator_notes 与 first_mes）和叙事类世界书，再建立可游玩的大纲与人物档案。
+分析时请覆盖以下三点（结论写入 storyBible 与 cast.voice，不要输出问题本身）：
+1. 原卡最想让玩家体验的主线与核心情绪。
+2. 原卡已经埋下的未解钩子与矛盾。
+3. 各角色不可混淆的底色（speech / coreDrive / taboo / contrast）。
 
 硬性要求：
 - authorIntent.premise 要贴合原卡，<=80字；tone 用原卡基调关键词；hookSeeds 从开场白/creator_notes/世界书直接挖，不得凭空编。
@@ -182,7 +182,7 @@ ${JSON_ONLY}
 输出格式：
 {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":"","voices":{}},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":""}]}}`;
 
-const COMBINED_SYSTEM = `你是 AutoDirector 的冷血场务兼唯一合体编剧。主 API 负责演正文，你只负责在幕后把下一拍安排得更有戏。${JSON_ONLY}
+const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责正文演出，你负责根据已发生事实规划下一步剧情并更新状态。${JSON_ONLY}
 
 一、事实与作者意图
 - “最近正文”是唯一已经发生的事实。玩家掀桌时认账，不要硬拗；必要时 replanArc=true，让系统重排后续大纲。玩家明显讨厌的支线要体面软下线，不生硬抹除。
@@ -315,7 +315,7 @@ export function buildSpineMessages({
         `【本次设定】${formatSettingsForDirector(settings)}；castFocus=${f}`,
         tastePromptBlock(taste || {}),
         profileContext ? profileReviewContextBlock(profileContext) : '',
-        `【作者意图三问（先在心里答，再写进 JSON）① ${AUTHOR_INTENT_QUESTIONS[0]} ② ${AUTHOR_INTENT_QUESTIONS[1]} ③ ${AUTHOR_INTENT_QUESTIONS[2]}】`,
+        `【作者意图分析（先在心里答，再写进 JSON）① ${AUTHOR_INTENT_QUESTIONS[0]} ② ${AUTHOR_INTENT_QUESTIONS[1]} ③ ${AUTHOR_INTENT_QUESTIONS[2]}】`,
         settings.redlines.length ? `【红线（仅你可见，永远不得进入 choices/queue/offscreen）】\n${settings.redlines.map((r) => `- ${r}`).join('\n')}` : '【红线】无',
         chunks.length > 1 ? `【阅读方式】原文超过单次精读上限，已分 ${chunks.length} 批完整读取；以下是每批的事实提取（原文没有截断，尾部钩子已保留），请合并成一个 storyBible，不要编造。` : '【阅读方式】以下是原卡与世界书的完整原文，没有截断；请特别留意每条末尾与最后几条。',
         '',
@@ -552,7 +552,7 @@ export function buildEventBatchMessages({ hot: hotRaw, cold: coldRaw, settings: 
         `【既有牌堆摘要】${cold.eventDeck.slice(-16).map((e) => `[${e.cat}][a${e.act.join(',')}] ${e.hook}`).join(' || ') || '空'}`,
         `【输出】只输出 {"newEvents":[{"id":"e_唯一","cat":"main|bond|world|daily|solo","act":[1,2],"tags":[""],"hook":"单行事件种子","used":false}]}。不得重复既有 hook；不要输出其他字段。`,
     ].join('\n\n');
-    return { systemPrompt: `你是 AutoDirector 的牌堆补牌员。输出严格 JSON，不写解释。每个 hook 必须是一行可被场务自然嵌入的事件种子，不写抽象情绪形容词。${JSON_ONLY}`, prompt };
+    return { systemPrompt: `你是 AutoDirector 的牌堆补牌员。输出严格 JSON，不写解释。每个 hook 必须是一行可被后续剧情自然使用的事件种子，不写抽象情绪形容词。${JSON_ONLY}`, prompt };
 }
 
 export function parseEventBatchResponse(raw) {

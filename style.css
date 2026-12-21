@@ -2648,3 +2648,121 @@ input.ad-input {
     border-color: rgba(255, 114, 114, 0.3);
     color: #ffb4b4;
 }
+
+/* ------------------------------------------------------------------ */
+/* Visual roadmap tree                                                 */
+/* ------------------------------------------------------------------ */
+
+.ad-tree-caption {
+    margin: 7px 0 4px;
+    color: var(--ad-muted);
+    font-size: 11px;
+}
+
+.ad-tree-wrap {
+    margin-bottom: 8px;
+    padding: 4px;
+    overflow-x: auto;
+    border: 1px solid var(--ad-border);
+    border-radius: 12px;
+    background:
+        radial-gradient(90% 110% at 50% 0%, rgba(74, 116, 160, 0.12), transparent 65%),
+        rgba(8, 14, 23, 0.45);
+}
+
+.ad-tree {
+    position: relative;
+    margin: 0 auto;
+}
+
+.ad-tree-edges {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: visible;
+}
+
+.ad-tree-edge {
+    fill: none;
+    stroke: rgba(122, 168, 232, 0.42);
+    stroke-width: 1.6;
+}
+
+.ad-tree-node {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    padding: 7px 8px;
+    overflow: hidden;
+    border: 1px solid var(--ad-border);
+    border-radius: 10px;
+    background: linear-gradient(155deg, rgba(25, 36, 54, 0.96), rgba(12, 19, 30, 0.96));
+    color: var(--ad-text);
+    text-align: left;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
+    transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ad-tree-node:hover {
+    transform: translateY(-1px);
+    border-color: var(--ad-border-strong);
+}
+
+.ad-tree-node.ad-tree-current {
+    border-color: rgba(111, 227, 200, 0.5);
+    box-shadow: 0 0 0 2px rgba(111, 227, 200, 0.08), 0 5px 14px rgba(0, 0, 0, 0.28);
+}
+
+.ad-tree-node.ad-tree-past {
+    opacity: 0.78;
+    background: linear-gradient(155deg, rgba(22, 31, 46, 0.94), rgba(11, 17, 27, 0.94));
+}
+
+.ad-tree-node.ad-tree-forecast {
+    border-style: dashed;
+}
+
+.ad-tree-node.ad-is-open {
+    border-color: rgba(226, 168, 86, 0.7);
+}
+
+.ad-tree-node.ad-is-stale {
+    border-color: rgba(240, 194, 122, 0.45);
+}
+
+.ad-tree-top {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+}
+
+.ad-tree-dot {
+    flex: 0 0 auto;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ad-line-color, #7aa8e8);
+    box-shadow: 0 0 6px rgba(122, 168, 232, 0.45);
+}
+
+.ad-tree-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ad-text);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.ad-tree-meta {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ad-muted);
+    font-size: 10px;
+}

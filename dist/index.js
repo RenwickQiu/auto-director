@@ -6074,11 +6074,11 @@ const __ad_modules = {
     ${JSON_ONLY}
     输出格式：{"notes":["..."],"tailHooks":["..."],"rules":["..."],"voices":{"角色名":{"speech":"","coreDrive":"","taboo":"","contrast":""}}}`;
     
-    const SPINE_SYSTEM = `你是 AutoDirector 的作者意图侦探 + 冷血场务。你要先认真读原卡（尤其是 creator_notes 与 first_mes）和叙事类世界书，再建立可游玩的大纲与人物档案。
-    必须先在内部回答三个问题（答案体现在 storyBible 与 cast.voice 中，不要输出问题本身）：
-    1. 作者这张卡最想让玩家体验什么主线与核心情绪？
-    2. 原卡里已经埋了哪些未爆钩子与矛盾？
-    3. 角色有哪些不可混淆的鲜明底色（speech / coreDrive / taboo / contrast）？
+    const SPINE_SYSTEM = `你是 AutoDirector 的剧情分析员与路线规划员。你要先认真读原卡（尤其是 creator_notes 与 first_mes）和叙事类世界书，再建立可游玩的大纲与人物档案。
+    分析时请覆盖以下三点（结论写入 storyBible 与 cast.voice，不要输出问题本身）：
+    1. 原卡最想让玩家体验的主线与核心情绪。
+    2. 原卡已经埋下的未解钩子与矛盾。
+    3. 各角色不可混淆的底色（speech / coreDrive / taboo / contrast）。
     
     硬性要求：
     - authorIntent.premise 要贴合原卡，<=80字；tone 用原卡基调关键词；hookSeeds 从开场白/creator_notes/世界书直接挖，不得凭空编。
@@ -6095,7 +6095,7 @@ const __ad_modules = {
     输出格式：
     {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":"","voices":{}},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":""}]}}`;
     
-    const COMBINED_SYSTEM = `你是 AutoDirector 的冷血场务兼唯一合体编剧。主 API 负责演正文，你只负责在幕后把下一拍安排得更有戏。${JSON_ONLY}
+    const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责正文演出，你负责根据已发生事实规划下一步剧情并更新状态。${JSON_ONLY}
     
     一、事实与作者意图
     - “最近正文”是唯一已经发生的事实。玩家掀桌时认账，不要硬拗；必要时 replanArc=true，让系统重排后续大纲。玩家明显讨厌的支线要体面软下线，不生硬抹除。
@@ -6228,7 +6228,7 @@ const __ad_modules = {
             `【本次设定】${formatSettingsForDirector(settings)}；castFocus=${f}`,
             tastePromptBlock(taste || {}),
             profileContext ? profileReviewContextBlock(profileContext) : '',
-            `【作者意图三问（先在心里答，再写进 JSON）① ${AUTHOR_INTENT_QUESTIONS[0]} ② ${AUTHOR_INTENT_QUESTIONS[1]} ③ ${AUTHOR_INTENT_QUESTIONS[2]}】`,
+            `【作者意图分析（先在心里答，再写进 JSON）① ${AUTHOR_INTENT_QUESTIONS[0]} ② ${AUTHOR_INTENT_QUESTIONS[1]} ③ ${AUTHOR_INTENT_QUESTIONS[2]}】`,
             settings.redlines.length ? `【红线（仅你可见，永远不得进入 choices/queue/offscreen）】\n${settings.redlines.map((r) => `- ${r}`).join('\n')}` : '【红线】无',
             chunks.length > 1 ? `【阅读方式】原文超过单次精读上限，已分 ${chunks.length} 批完整读取；以下是每批的事实提取（原文没有截断，尾部钩子已保留），请合并成一个 storyBible，不要编造。` : '【阅读方式】以下是原卡与世界书的完整原文，没有截断；请特别留意每条末尾与最后几条。',
             '',
@@ -6465,7 +6465,7 @@ const __ad_modules = {
             `【既有牌堆摘要】${cold.eventDeck.slice(-16).map((e) => `[${e.cat}][a${e.act.join(',')}] ${e.hook}`).join(' || ') || '空'}`,
             `【输出】只输出 {"newEvents":[{"id":"e_唯一","cat":"main|bond|world|daily|solo","act":[1,2],"tags":[""],"hook":"单行事件种子","used":false}]}。不得重复既有 hook；不要输出其他字段。`,
         ].join('\n\n');
-        return { systemPrompt: `你是 AutoDirector 的牌堆补牌员。输出严格 JSON，不写解释。每个 hook 必须是一行可被场务自然嵌入的事件种子，不写抽象情绪形容词。${JSON_ONLY}`, prompt };
+        return { systemPrompt: `你是 AutoDirector 的牌堆补牌员。输出严格 JSON，不写解释。每个 hook 必须是一行可被后续剧情自然使用的事件种子，不写抽象情绪形容词。${JSON_ONLY}`, prompt };
     }
     
     function parseEventBatchResponse(raw) {
@@ -9605,6 +9605,55 @@ const __ad_modules = {
             return `${header}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
         }
 
+        _roadmapTreeHtml(nodes, { statusLabel, lineById, blurFuture }) {
+            if (!Array.isArray(nodes) || !nodes.length) return '';
+            const nodeW = 150, nodeH = 58, gapX = 16, gapY = 62, padX = 14, padY = 12;
+            const orderValues = [...new Set(nodes.map((n) => Number(n.order) || 0))].sort((a, b) => a - b);
+            const rows = orderValues.map((order) => nodes
+                .filter((n) => (Number(n.order) || 0) === order)
+                .sort((a, b) => String(a.id).localeCompare(String(b.id))));
+            const innerW = Math.max(nodeW, ...rows.map((row) => row.length * nodeW + Math.max(0, row.length - 1) * gapX)) + padX * 2;
+            const innerH = rows.length * nodeH + Math.max(0, rows.length - 1) * gapY + padY * 2;
+            const pos = new Map();
+            rows.forEach((row, rowIndex) => {
+                const rowW = row.length * nodeW + Math.max(0, row.length - 1) * gapX;
+                const start = (innerW - rowW) / 2;
+                row.forEach((n, i) => pos.set(n.id, {
+                    x: start + i * (nodeW + gapX),
+                    y: padY + rowIndex * (nodeH + gapY),
+                }));
+            });
+            const edges = [];
+            for (const n of nodes) {
+                const child = pos.get(n.id);
+                if (!child) continue;
+                for (const fromId of (n.fromNodeIds || [])) {
+                    const parent = pos.get(fromId);
+                    if (!parent) continue;
+                    const x1 = parent.x + nodeW / 2, y1 = parent.y + nodeH;
+                    const x2 = child.x + nodeW / 2, y2 = child.y;
+                    edges.push(`<path class="ad-tree-edge" d="M ${x1} ${y1} C ${x1} ${y1 + gapY / 2}, ${x2} ${y2 - gapY / 2}, ${x2} ${y2}"/>`);
+                }
+            }
+            const cards = nodes.map((n) => {
+                const at = pos.get(n.id);
+                if (!at) return '';
+                const dots = (n.lineIds || []).map((id) => `<span class="ad-tree-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
+                const status = statusLabel[n.status] || n.status || 'forecast';
+                const open = this.local.roadmapOpenId === n.id;
+                const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : ''].filter(Boolean).join(' · ');
+                return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
+                    <span class="ad-tree-top">${dots}<span class="ad-tree-title">${esc(n.title)}</span></span>
+                    <span class="ad-tree-meta">${esc(meta)}</span>
+                </button>`;
+            }).join('');
+            return `<div class="ad-tree-caption">路线图概览 · 点击节点展开详情${blurFuture ? '（未来节点标题仍可见，摘要已遮罩）' : ''}</div>
+                <div class="ad-tree-wrap"><div class="ad-tree" style="width:${innerW}px;height:${innerH}px">
+                    <svg class="ad-tree-edges" width="${innerW}" height="${innerH}" viewBox="0 0 ${innerW} ${innerH}" aria-hidden="true">${edges.join('')}</svg>
+                    ${cards}
+                </div></div>`;
+        }
+
         _roadmapHtml() {
             const { hot, cold, settings } = this.view;
             const rm = hot.roadmap || { lines: [], nodes: [] };
@@ -9662,6 +9711,8 @@ const __ad_modules = {
                 ${allNodes.length ? '' : `<button type="button" class="ad-btn" data-ad-action="bootstrap-roadmap" ${this.view.busyKind === 'deep' ? 'disabled' : ''}>${this.view.busyKind === 'deep' ? '正在精读并生成路线图…' : '开始精读并生成路线图'}</button>`}
             </div>`;
 
+            const treeHtml = this._roadmapTreeHtml(visibleNodes, { statusLabel, lineById, blurFuture });
+
             const ai = hot.arc.authorIntent || {};
             const fit = hot.arc.customFit || {};
             const aiLocked = ai.locked === true;
@@ -9698,6 +9749,7 @@ const __ad_modules = {
                         ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
                     </span>
                 </div>
+                ${treeHtml}
                 <div class="ad-metro">${nodeHtml}</div>
                 ${theme}
             </section>`;

@@ -479,6 +479,55 @@ class AutoDirectorUI {
         return `${header}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
     }
 
+    _roadmapTreeHtml(nodes, { statusLabel, lineById, blurFuture }) {
+        if (!Array.isArray(nodes) || !nodes.length) return '';
+        const nodeW = 150, nodeH = 58, gapX = 16, gapY = 62, padX = 14, padY = 12;
+        const orderValues = [...new Set(nodes.map((n) => Number(n.order) || 0))].sort((a, b) => a - b);
+        const rows = orderValues.map((order) => nodes
+            .filter((n) => (Number(n.order) || 0) === order)
+            .sort((a, b) => String(a.id).localeCompare(String(b.id))));
+        const innerW = Math.max(nodeW, ...rows.map((row) => row.length * nodeW + Math.max(0, row.length - 1) * gapX)) + padX * 2;
+        const innerH = rows.length * nodeH + Math.max(0, rows.length - 1) * gapY + padY * 2;
+        const pos = new Map();
+        rows.forEach((row, rowIndex) => {
+            const rowW = row.length * nodeW + Math.max(0, row.length - 1) * gapX;
+            const start = (innerW - rowW) / 2;
+            row.forEach((n, i) => pos.set(n.id, {
+                x: start + i * (nodeW + gapX),
+                y: padY + rowIndex * (nodeH + gapY),
+            }));
+        });
+        const edges = [];
+        for (const n of nodes) {
+            const child = pos.get(n.id);
+            if (!child) continue;
+            for (const fromId of (n.fromNodeIds || [])) {
+                const parent = pos.get(fromId);
+                if (!parent) continue;
+                const x1 = parent.x + nodeW / 2, y1 = parent.y + nodeH;
+                const x2 = child.x + nodeW / 2, y2 = child.y;
+                edges.push(`<path class="ad-tree-edge" d="M ${x1} ${y1} C ${x1} ${y1 + gapY / 2}, ${x2} ${y2 - gapY / 2}, ${x2} ${y2}"/>`);
+            }
+        }
+        const cards = nodes.map((n) => {
+            const at = pos.get(n.id);
+            if (!at) return '';
+            const dots = (n.lineIds || []).map((id) => `<span class="ad-tree-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
+            const status = statusLabel[n.status] || n.status || 'forecast';
+            const open = this.local.roadmapOpenId === n.id;
+            const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : ''].filter(Boolean).join(' · ');
+            return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
+                <span class="ad-tree-top">${dots}<span class="ad-tree-title">${esc(n.title)}</span></span>
+                <span class="ad-tree-meta">${esc(meta)}</span>
+            </button>`;
+        }).join('');
+        return `<div class="ad-tree-caption">路线图概览 · 点击节点展开详情${blurFuture ? '（未来节点标题仍可见，摘要已遮罩）' : ''}</div>
+            <div class="ad-tree-wrap"><div class="ad-tree" style="width:${innerW}px;height:${innerH}px">
+                <svg class="ad-tree-edges" width="${innerW}" height="${innerH}" viewBox="0 0 ${innerW} ${innerH}" aria-hidden="true">${edges.join('')}</svg>
+                ${cards}
+            </div></div>`;
+    }
+
     _roadmapHtml() {
         const { hot, cold, settings } = this.view;
         const rm = hot.roadmap || { lines: [], nodes: [] };
@@ -536,6 +585,8 @@ class AutoDirectorUI {
             ${allNodes.length ? '' : `<button type="button" class="ad-btn" data-ad-action="bootstrap-roadmap" ${this.view.busyKind === 'deep' ? 'disabled' : ''}>${this.view.busyKind === 'deep' ? '正在精读并生成路线图…' : '开始精读并生成路线图'}</button>`}
         </div>`;
 
+        const treeHtml = this._roadmapTreeHtml(visibleNodes, { statusLabel, lineById, blurFuture });
+
         const ai = hot.arc.authorIntent || {};
         const fit = hot.arc.customFit || {};
         const aiLocked = ai.locked === true;
@@ -572,6 +623,7 @@ class AutoDirectorUI {
                     ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
                 </span>
             </div>
+            ${treeHtml}
             <div class="ad-metro">${nodeHtml}</div>
             ${theme}
         </section>`;

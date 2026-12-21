@@ -1109,7 +1109,8 @@ test('author-intent prompt includes full creator_notes/first_mes tails and the t
     assert.match(msg.prompt, /作者这张卡最想让玩家体验什么主线与核心情绪/);
     assert.match(msg.prompt, /原卡里已经埋了哪些未爆钩子与矛盾/);
     assert.match(msg.prompt, /不可混淆的鲜明底色/);
-    assert.match(msg.systemPrompt, /回答三个问题/);
+    assert.match(msg.systemPrompt, /剧情分析员与路线规划员/);
+    assert.match(msg.systemPrompt, /分析时请覆盖以下三点/);
     const chunkMsg = buildChunkExtractMessages({ chunk: deep.chunks[0], index: 0, count: 2, settings: autoMode() });
     assert.match(chunkMsg.prompt, /必须读到本批最后一条/);
     assert.match(chunkMsg.systemPrompt, /尾部信息/);
@@ -1138,7 +1139,7 @@ test('combined prompt stays minimal, follows author intent/voice/avoidScenes, an
     assert.match(prompt, /castFocus=solo/);
     assert.match(prompt, /禁止新增情敌/);
     assert.match(prompt, /她把杯子推过来/);
-    assert.match(systemPrompt, /唯一合体编剧/);
+    assert.match(systemPrompt, /剧情规划员/);
     assert.equal(prompt.includes('公爵'), true); // director may see secrets in the hot snapshot
     assert.equal(prompt.includes('完整世界书'), false);
     assert.ok(inputs.intimateVariation);
