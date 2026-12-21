@@ -422,3 +422,23 @@ test('controller mock: BaiBaiBook complete public data replaces raw chat history
     assert.match(combinedCall.prompt, /旧钟楼/);
     assert.match(combinedCall.prompt, /林晚/);
 });
+
+test('controller mock: explicit API save persists base/model/key and clears config error', () => {
+    const mock = __resetMock({
+        settings: fixtureSettings({ baseUrl: '', model: '', apiKey: '' }),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' }, chat: baseChat(),
+    });
+    const app = new AutoDirectorApp();
+    app.start();
+    app.startDeepRead();
+    assert.equal(app.apiError?.kind, 'config');
+    app.saveApiSettings({ baseUrl: 'https://api.example.test/v1', apiKey: 'test-key', model: 'test-model', maxTokens: 1200, timeoutMs: 45000, disableThinking: true, streaming: false });
+    assert.equal(app.settings.api.baseUrl, 'https://api.example.test/v1');
+    assert.equal(app.settings.api.model, 'test-model');
+    assert.equal(app.settings.api.apiKey, 'test-key');
+    assert.equal(app.settings.api.maxTokens, 1200);
+    assert.equal(mock.settings.api.baseUrl, 'https://api.example.test/v1');
+    assert.equal(mock.settings.api.apiKey, 'test-key');
+    assert.equal(app.apiError, null);
+    assert.match(app.status.text, /已保存/);
+});

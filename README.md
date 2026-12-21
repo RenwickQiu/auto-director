@@ -11,7 +11,7 @@
 - **柏宝书联动（可选）**：检测到 `globalThis.STBaiBaiBook`（公共 API v1）且 `useBaiBaiBook` 开启时，只读复用柏宝书的 `getSnapshot()` / `getHistory()` / `getFloor()`：spine 精读用其压缩历史+状态替代重读整段聊天，`coverage` 缺口用同一 API 的楼层正文补齐；合体编剧/重算/路线重骰会加入其当前状态、NPC 好感、计划、场景、物品与变量。柏宝书未安装/未就绪/缺口无法补齐时自动回退原始聊天读取。只使用公开 DTO，不读取其内部响应式对象或 chatMetadata。
 - **GitHub 自动更新**：仓库已公开；`manifest.json` 设 `"auto_update": true`，并通过 GitHub 仓库 URL 安装（保留 `.git`）。启动后 2.5s 调用宿主 `/api/extensions/version` 检查；发现新提交时调用 `/api/extensions/update` 更新并在空闲时自动刷新；**抽屉标题栏中有独立的“更新”按钮**，设置页也提供“检查 GitHub 更新”。本地手动复制的目录不会自动更新，会提示重新用 Git 安装。详见下文“自动更新”。
 - **可拖动挂件**：角落浮标支持鼠标/触摸拖动，位置保存在本地 `localStorage`；抽屉在浮标位置变化后自动贴近浮标显示，窗口 resize 会自动夹回可视区域。
-- **轻量设置**：独立 API 表单（Base URL / API Key / Model / 最大字数 / 关思考 / 超时 / 流式 / 测试连通性）始终可见，不再藏在“备用 API”开关后面；`AutoDirector` 不会默认复用酒馆主模型。默认不显示骰点条；只有 `diceNotify === "pop"` 时 450ms 滚骰提示条才出现。
+- **轻量设置**：独立 API 表单（Base URL / API Key / Model / 最大字数 / 关思考 / 超时 / 流式 / 测试连通性）始终可见，**提供“保存 API 设置”按钮；点击“测试连通性”前也会先保存当前表单**；`AutoDirector` 不会默认复用酒馆主模型。默认不显示骰点条；只有 `diceNotify === "pop"` 时 450ms 滚骰提示条才出现。
 - **零污染**：不改酒馆本体源码，不往 `mes` 写任何系统文本或骰点；`secrets / truth / exclusions / dislikes / behaviorDigest / playProfile / future queue` 不进台前演员提示词与可见选项。仅安全的正向 `style` 短句（最多 2 条）可进临时槽位。
 
 ## 数据与上限
@@ -42,9 +42,9 @@ auto-director/
     ui.js            # 浮标 + 4 标签抽屉（路线图/导演对话/偏好学习/设置）
     index.js         # 入口、控制器、路线 DAG、路线重骰、tastePolicy 联动、低频学习、自动连播
   tests/core.test.js       # 65 个纯 JS 核心不变量
-  tests/controller.test.js # 11 个控制器级 mock 集成测试
+  tests/controller.test.js # 12 个控制器级 mock 集成测试
   scripts/build.js         # 零依赖 ESM 单文件打包
-  dist/index.js            # 最终产物（714,410 bytes，gzip 172,330 bytes）
+  dist/index.js            # 最终产物（715,837 bytes，gzip 172,587 bytes）
 ```
 
 ## 极简 4 标签页
@@ -148,9 +148,9 @@ node --test --experimental-test-isolation=none tests/core.test.js
 
 当前验证：
 
-- **76 个测试全部通过**（65 个纯 JS 核心 + 11 个控制器级 mock）：柏宝书完整数据替代原始聊天、覆盖缺口用公共 API 补齐、GitHub 更新检查/更新状态、拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
+- **77 个测试全部通过**（65 个纯 JS 核心 + 12 个控制器级 mock）：API 设置显式保存/持久化、推理模型连通性重试、柏宝书完整数据替代原始聊天、覆盖缺口用公共 API 补齐、GitHub 更新检查/更新状态、拦截器同步/类型过滤/幂等与两种宿主调用顺序、success 不触发路线重写、fail/crit 与 LLM drift 触发、存量旧聊天不自动精读、swipe 淘汰不串档、卡级防抖捕获旧 characterId 与 beforeunload flush、路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、四类 API 错误状态、卡级唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
 - 独立 API：设置 `api.useSecondary` 固定为 true（不回退主 API），UI 表单默认可见；`callLLM` 在未填 Base URL/Model 时直接按配置错误静默降级。
-- `dist/index.js` **714,410 bytes**，gzip **172,330 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件与测试支撑使原始体积增加约 29.7KB。
+- `dist/index.js` **715,837 bytes**，gzip **172,587 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件与测试支撑使原始体积增加约 31.1KB。
 - CSS：非 `ad-` 类名 0，纯白颜色 0。
 - 用 Node ESM 宿主桩渲染了 4 标签页模板；本轮未操作 TauriTavern，真实宿主加载与点击需要用户在酒馆中确认。运行时无任何 npm 依赖。
 

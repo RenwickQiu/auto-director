@@ -651,7 +651,10 @@ class AutoDirectorUI {
                     <label class="ad-check"><input type="checkbox" data-ad-toggle="api.streaming" ${api.streaming ? 'checked' : ''}><span>流式输出</span></label>
                 </div>
             </div>
-            <div class="ad-inline-actions"><button type="button" class="ad-btn" data-ad-action="test-api" ${testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试连通性'}</button></div>
+            <div class="ad-inline-actions">
+                <button type="button" class="ad-btn" data-ad-action="save-api">保存 API 设置</button>
+                <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="test-api" ${testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试连通性'}</button>
+            </div>
             ${testResult}
             <p class="ad-hint">AutoDirector 只使用这里配置的独立 API，<strong>不会默认复用酒馆主模型</strong>。如果你不填 Base URL 与 Model，后台编排会静默停用，只保留本地搜索；聊天表面不会受影响。该 API 由浏览器直接请求，必须允许 CORS。</p>
         </div>`;
@@ -804,6 +807,7 @@ class AutoDirectorUI {
             case 'undo-patch': c.undoPatch(); break;
             case 'clear-director-chat': c.clearDirectorChat(); break;
             case 'test-api': this._testApi(); break;
+            case 'save-api': this._saveApi(); break;
             case 'check-update': this._run(c.checkExtensionUpdate({ auto: false })); break;
             case 'set-taste-scope':
                 this.local.tasteScope = btn.getAttribute('data-scope') === 'global' ? 'global' : 'card';
@@ -900,7 +904,7 @@ class AutoDirectorUI {
         this._renderDrawer();
     }
 
-    _testApi() {
+    _readApiForm() {
         const base = this.view.settings.api || {};
         const read = (key) => {
             const draftKey = `api.${key}`;
@@ -913,8 +917,8 @@ class AutoDirectorUI {
             const el = this.drawer?.querySelector(`[data-ad-toggle="api.${key}"]`);
             return el ? el.checked : !!base[key];
         };
-        const api = {
-            useSecondary: this.view.settings.api.useSecondary,
+        return {
+            useSecondary: true,
             baseUrl: read('baseUrl'),
             apiKey: read('apiKey'),
             model: read('model'),
@@ -923,6 +927,21 @@ class AutoDirectorUI {
             disableThinking: toggle('disableThinking'),
             streaming: toggle('streaming'),
         };
+    }
+
+    _saveApi() {
+        const api = this._readApiForm();
+        this.controller.saveApiSettings(api);
+        for (const key of Object.keys(this.drafts)) if (key.startsWith('api.')) delete this.drafts[key];
+        this.applyView(this.controller.getView());
+    }
+
+    _testApi() {
+        const api = this._readApiForm();
+        // Clicking 测试连通性 also commits the form, so a successful test is not
+        // lost when the drawer re-renders or the page reloads.
+        this.controller.saveApiSettings(api);
+        for (const key of Object.keys(this.drafts)) if (key.startsWith('api.')) delete this.drafts[key];
         this._run(this.controller.testSecondary(api));
     }
 

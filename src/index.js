@@ -2844,6 +2844,20 @@ export class AutoDirectorApp {
         return this.runEventBatch({ count: 5 }).catch((e) => { logUnexpected('refillEvents', e); return false; });
     }
 
+    saveApiSettings(apiPatch = {}) {
+        const next = normalizeSettings({
+            ...this.settings,
+            api: { ...(this.settings.api || {}), ...(apiPatch || {}) },
+        });
+        this.settings = next;
+        adapter.writeGlobalSettings(next);
+        void adapter.persistSettings();
+        if (next.api.baseUrl && next.api.model) this.apiError = null;
+        this.apiTest = null;
+        this.setStatus('API 设置已保存', 'ok');
+        return true;
+    }
+
     async testSecondary(api) {
         this.apiTest = { kind: 'testing', message: '正在检测连通性…' };
         this.emit();
