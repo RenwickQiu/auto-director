@@ -1033,6 +1033,115 @@ function raceWithAbort(promise, signal) {
     });
 }
 
+/* ------------------------------------------------------------------ */
+/* Optional ST-BaiBai-Book public API v1 (read-only integration)       */
+/* ------------------------------------------------------------------ */
+
+export function getBaiBaiBookContext({ before = null, withHistory = true } = {}) {
+    try {
+        const api = globalThis.STBaiBaiBook;
+        if (!api || api.apiVersion !== 1 || typeof api.getSnapshot !== 'function') return null;
+        const snapshot = api.getSnapshot();
+        let history = null;
+        if (withHistory && typeof api.getHistory === 'function') {
+            history = Number.isInteger(before) ? api.getHistory({ before }) : api.getHistory();
+        }
+        // Public API may report gaps for the newest not-yet-summarised AI floors.
+        // Fill only those gaps from the same public API's getFloor(), never from
+        // BaiBaiBook internals, so callers can still avoid rereading whole chat.
+        const missingSet = new Set([
+            ...(snapshot?.coverage?.missingAiFloors || []),
+            ...(history?.coverage?.missingAiFloors || []),
+        ]);
+        const missingFloors = [];
+        const maxGap = 20;
+        if (withHistory && missingSet.size && typeof api.getFloor === 'function') {
+            for (const rawFloor of [...missingSet].slice(0, maxGap)) {
+                const floor = Number(rawFloor);
+                if (!Number.isInteger(floor) || floor < 0) continue;
+                try {
+                    const data = api.getFloor(floor);
+                    if (!data || data.omitted) continue;
+                    const body = String(data.body || '').trim();
+                    if (body) missingFloors.push({ floor, role: data.role || 'assistant', body: body.slice(0, 4000) });
+                } catch { /* individually missing floor stays missing */ }
+            }
+        }
+        return {
+            apiVersion: api.apiVersion,
+            pluginVersion: api.pluginVersion || '',
+            capabilities: api.capabilities || null,
+            snapshot,
+            history,
+            missingRequested: missingSet.size,
+            missingFloors,
+        };
+    } catch (e) {
+        console.debug('[AutoDirector] BaiBaiBook public API unavailable', e?.message || e);
+        return null;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Host-managed Git update (TauriTavern / SillyTavern extension APIs)  */
+/* ------------------------------------------------------------------ */
+
+async function resolveExtensionScope(name = 'auto-director') {
+    if (typeof fetch !== 'function') return null;
+    try {
+        const res = await fetch('/api/extensions/discover', { cache: 'no-store' });
+        if (!res.ok) return null;
+        const list = await res.json();
+        const entry = Array.isArray(list) ? list.find((x) => x && x.name === `third-party/${name}`) : null;
+        if (!entry) return { supported: false, reason: 'not-discovered' };
+        return { supported: true, global: entry.type === 'global', type: entry.type };
+    } catch {
+        return null;
+    }
+}
+
+function extensionHeaders() {
+    try {
+        const ctx = getContext();
+        const headers = typeof ctx?.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
+        return { 'Content-Type': 'application/json', ...(headers || {}) };
+    } catch {
+        return { 'Content-Type': 'application/json' };
+    }
+}
+
+export async function getExtensionGitState(name = 'auto-director') {
+    const scope = await resolveExtensionScope(name);
+    if (!scope?.supported) return scope;
+    try {
+        const res = await fetch('/api/extensions/version', {
+            method: 'POST', headers: extensionHeaders(),
+            body: JSON.stringify({ extensionName: name, global: scope.global }),
+        });
+        if (!res.ok) return { supported: false, reason: `http-${res.status}` };
+        const data = await res.json();
+        return { supported: true, global: scope.global, ...(data || {}) };
+    } catch {
+        return { supported: false, reason: 'network' };
+    }
+}
+
+export async function updateExtensionViaHost(name = 'auto-director') {
+    const scope = await resolveExtensionScope(name);
+    if (!scope?.supported) throw Object.assign(new Error('当前安装不是可更新的 Git 扩展'), { code: 'NO_GIT' });
+    const res = await fetch('/api/extensions/update', {
+        method: 'POST', headers: extensionHeaders(),
+        body: JSON.stringify({ extensionName: name, global: scope.global }),
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { /* noop */ }
+    if (!res.ok) {
+        throw Object.assign(new Error(data?.error || data?.message || text || `HTTP ${res.status}`), { status: res.status });
+    }
+    return data || {};
+}
+
 function minTokensFor(api, purpose, minTokens) {
     const base = Math.max(100, Number(api.maxTokens) || 800);
     const floor = Math.max(Number(PURPOSE_MIN_TOKENS[purpose] || 0), Number(minTokens) || 0);

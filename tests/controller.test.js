@@ -12,7 +12,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function fixtureSettings(api = { baseUrl: 'https://mock.local/v1', model: 'mock-model', apiKey: 'k' }) {
     return {
-        enabled: true, autoLearnTaste: false, autoExtendRoadmap: true, showChoicesBar: false,
+        enabled: true, autoLearnTaste: false, autoExtendRoadmap: true, autoUpdateExtension: false, showChoicesBar: false,
         memorySources: { deepReadMaxChars: 24000, recentFloorsForReplan: 20 },
         api,
     };
@@ -357,4 +357,68 @@ test('controller mock: cardTaste debounce captures the old character and flushes
     } finally {
         globalThis.window = oldWindow;
     }
+});
+
+test('controller mock: GitHub extension update check/apply updates and reports state', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' }, chat: baseChat(),
+        gitState: { supported: true, isUpToDate: false, currentCommitHash: 'old1234', remoteUrl: 'https://github.com/RenwickQiu/auto-director' },
+        updateResult: { isUpToDate: false, shortCommitHash: 'new5678' },
+    });
+    const app = new AutoDirectorApp();
+    app.start();
+    assert.equal(await app.checkExtensionUpdate({ auto: false }), true);
+    assert.equal(mock.updateCalls, 1);
+    assert.match(app.updateNotice.text, /new5678/);
+    assert.equal(app.updateBusy, false);
+
+    mock.gitState = { supported: true, isUpToDate: true, currentCommitHash: 'new5678' };
+    assert.equal(await app.checkExtensionUpdate({ auto: false }), false);
+    assert.match(app.updateNotice.text, /已是最新版本/);
+});
+
+test('controller mock: BaiBaiBook complete public data replaces raw chat history and feeds combined/replan prompts', async () => {
+    const bbs = {
+        apiVersion: 1, pluginVersion: '1.3.7',
+        snapshot: {
+            apiVersion: 1, revision: 7, coverage: { complete: false, missingAiFloors: [4] },
+            state: { time: '午夜', location: '旧钟楼' }, protagonist: { identity: '调查员' }, vars: { favor: 2 },
+            items: [], plans: [], scenes: [], npcs: [{ name: '林晚', affinityInner: 1, affinityOuter: 0, affinityNote: '嘴硬' }], lifeDetails: [],
+        },
+        history: { apiVersion: 1, revision: 7, before: 2, coverage: { complete: false, missingAiFloors: [4] }, text: 'BBS压缩历史：玩家已经接近旧钟楼，林晚隐瞒钥匙。' },
+        missingRequested: 1, missingFloors: [{ floor: 4, role: 'assistant', body: 'BBS补缺口：林晚把备用钥匙藏进袖口。' }],
+    };
+    const rawChat = [
+        { is_user: true, is_system: false, mes: 'RAW_USER_MARKER_UNIQUE', send_date: '1', extra: {}, swipe_id: 0, swipe_info: [{}] },
+        { is_user: false, is_system: false, mes: 'RAW_AI_MARKER_UNIQUE', send_date: '2', extra: {}, swipe_id: 0, swipe_info: [{}] },
+    ];
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        worldEntries: [{ uid: 'w1', world: '旧钟楼', key: ['钟楼'], content: '旧钟楼在午夜停摆。', comment: '', constant: false, disable: false, order: 1, position: 0 }],
+        chat: rawChat, baiBai: bbs,
+    });
+    mock.llmHandler = (req) => {
+        if (req.purpose === 'spine') return JSON.stringify(spineFixture());
+        if (req.purpose === 'events') return JSON.stringify({ newEvents: [] });
+        if (req.purpose === 'combined') return JSON.stringify(combinedFixture());
+        throw new Error('unexpected ' + req.purpose);
+    };
+    const app = new AutoDirectorApp();
+    app.start();
+    assert.equal(await app.runDeepRead({ reread: false }), true);
+    const spineCall = mock.calls.find((c) => c.purpose === 'spine');
+    assert.match(spineCall.prompt, /BBS压缩历史/);
+    assert.match(spineCall.prompt, /覆盖缺口补齐/);
+    assert.match(spineCall.prompt, /BBS补缺口/);
+    assert.match(spineCall.prompt, /旧钟楼/);
+    assert.equal(spineCall.prompt.includes('RAW_AI_MARKER_UNIQUE'), false, 'raw chat must not be re-read when BaiBaiBook history is complete');
+    bbs.snapshot.coverage = { complete: true, missingAiFloors: [] };
+    bbs.history.coverage = { complete: true, missingAiFloors: [] };
+    assert.equal(await app.runCombined({ reason: 'bai-bai-test' }), true);
+    const combinedCall = mock.calls.find((c) => c.purpose === 'combined');
+    assert.match(combinedCall.prompt, /柏宝书 BaiBaiBook/);
+    assert.match(combinedCall.prompt, /旧钟楼/);
+    assert.match(combinedCall.prompt, /林晚/);
 });

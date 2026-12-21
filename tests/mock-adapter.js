@@ -7,6 +7,7 @@ function defaultState() {
         calls: [], actorPrompt: '', snapshots: [], llmHandler: null, testResult: { ok: true, message: 'ok' },
         generating: false, inputText: '', strategy: null, capabilities: { generateRaw: true, generateQuietPrompt: true },
         coldWrites: 0, chatPersists: 0, settingsPersists: 0, feedbackHook: null,
+        gitState: { supported: false, reason: 'not-discovered' }, updateResult: { isUpToDate: false, shortCommitHash: 'mock1234' }, updateCalls: 0, baiBai: null,
     };
 }
 export function __resetMock(init = {}) {
@@ -72,6 +73,9 @@ export function setInputText(text) { state.inputText = String(text || ''); retur
 export function hasInputDraft() { return false; }
 export function triggerNextRound() { state.triggered = (state.triggered || 0) + 1; return true; }
 export function testSecondaryConnection() { return Promise.resolve(state.testResult); }
+export function getExtensionGitState() { return Promise.resolve(state.gitState); }
+export function updateExtensionViaHost() { state.updateCalls++; return Promise.resolve(state.updateResult); }
+export function getBaiBaiBookContext() { return state.baiBai || null; }
 export async function callLLM(req = {}) {
     state.calls.push({ purpose: req.purpose || '', prompt: req.prompt || '', systemPrompt: req.systemPrompt || '' });
     if (typeof state.llmHandler === 'function') return state.llmHandler(req);

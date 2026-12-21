@@ -514,6 +514,8 @@ class AutoDirectorUI {
         const api = settings.api || {};
         const memory = settings.memorySources || {};
         const testing = this.view.apiTest?.kind === 'testing';
+        const updateNotice = this.view.updateNotice
+            ? `<div class="ad-update-notice ad-update-${esc(this.view.updateNotice.kind || 'info')}">${esc(this.view.updateNotice.text || '')}</div>` : '';
         const testResult = this.view.apiTest && !testing
             ? `<div class="ad-test-result ad-test-${esc(this.view.apiTest.kind || 'unknown')}">${esc(this.view.apiTest.message || '')}</div>` : '';
         const apiForm = `<div class="ad-api-form">
@@ -542,12 +544,23 @@ class AutoDirectorUI {
                 <label class="ad-check"><input type="checkbox" data-ad-toggle="enabled" ${settings.enabled ? 'checked' : ''}><span>启用 AutoDirector</span></label>
                 <label class="ad-check"><input type="checkbox" data-ad-toggle="autoLearnTaste" ${settings.autoLearnTaste ? 'checked' : ''}><span>自动学习偏好（仅本地存储）</span></label>
                 <label class="ad-check"><input type="checkbox" data-ad-toggle="autoExtendRoadmap" ${settings.autoExtendRoadmap ? 'checked' : ''}><span>自动延伸路线图</span></label>
+                <label class="ad-check"><input type="checkbox" data-ad-toggle="autoUpdateExtension" ${settings.autoUpdateExtension ? 'checked' : ''}><span>启动时从 GitHub 自动更新（需 Git 安装）</span></label>
+                <label class="ad-check"><input type="checkbox" data-ad-toggle="useBaiBaiBook" ${settings.useBaiBaiBook ? 'checked' : ''}><span>复用柏宝书数据（只读 API；避免重复读取历史/状态）</span></label>
+                <p class="ad-hint">柏宝书检测：${this.view.baiBaiAvailable ? '已就绪，可复用 getSnapshot / getHistory 公共 API' : '未检测到或尚未就绪；将回退到原始聊天读取'}。</p>
                 <label class="ad-field-row"><span>判定骰子</span><select class="ad-select" data-ad-select="diceNotify"><option value="silent" ${settings.diceNotify === 'silent' ? 'selected' : ''}>后台静默</option><option value="pop" ${settings.diceNotify === 'pop' ? 'selected' : ''}>关键提示</option><option value="off" ${settings.diceNotify === 'off' ? 'selected' : ''}>关闭提示</option></select></label>
             </section>
             <section class="ad-card">
                 <div class="ad-card-head"><span class="ad-card-title">插件 API（OpenAI 兼容）</span><span class="ad-card-sub">必须自己设置 · 不使用酒馆主 API</span></div>
                 ${apiForm}
                 ${this._apiErrorHtml()}
+            </section>
+            <section class="ad-card">
+                <div class="ad-card-head"><span class="ad-card-title">扩展更新</span><span class="ad-card-sub">GitHub 公开仓库</span></div>
+                ${updateNotice || '<p class="ad-hint">通过 GitHub 仓库 URL 安装后可自动检查更新；本地手动复制目录无法更新。</p>'}
+                <div class="ad-inline-actions">
+                    <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="check-update" ${this.view.updateBusy ? 'disabled' : ''}>${this.view.updateBusy ? '检查中…' : '检查 GitHub 更新'}</button>
+                </div>
+                <p class="ad-hint">仓库：<code>https://github.com/RenwickQiu/auto-director</code>。更新使用宿主 Git 接口，完成后按提示刷新页面。</p>
             </section>
             <details class="ad-details"><summary>高级设置</summary>
                 <div class="ad-settings-grid">
@@ -673,6 +686,7 @@ class AutoDirectorUI {
             case 'undo-patch': c.undoPatch(); break;
             case 'clear-director-chat': c.clearDirectorChat(); break;
             case 'test-api': this._testApi(); break;
+            case 'check-update': this._run(c.checkExtensionUpdate({ auto: false })); break;
             case 'set-taste-scope':
                 this.local.tasteScope = btn.getAttribute('data-scope') === 'global' ? 'global' : 'card';
                 this._renderDrawer();
@@ -861,6 +875,8 @@ class AutoDirectorUI {
             case 'spoilerBlur': c.patchSettings({ spoilerBlur: t.checked }); break;
             case 'autoLearnTaste': c.patchSettings({ autoLearnTaste: t.checked }); break;
             case 'autoExtendRoadmap': c.patchSettings({ autoExtendRoadmap: t.checked }); break;
+            case 'autoUpdateExtension': c.patchSettings({ autoUpdateExtension: t.checked }); break;
+            case 'useBaiBaiBook': c.patchSettings({ useBaiBaiBook: t.checked }); break;
             case 'enabled': c.patchSettings({ enabled: t.checked }); break;
             case 'autoPlay': c.patchSettings({ autoPlay: t.checked }); break;
             case 'showQuickReplies': c.patchSettings({ showQuickReplies: t.checked }); break;

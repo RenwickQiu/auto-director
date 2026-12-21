@@ -21,6 +21,7 @@ import {
     buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
 } from './lore.js';
 import { diagnoseBagu } from './bagu.js';
+import { formatBaiBaiContext, baiBaiComplete } from './baibai.js';
 import { drawFallbackChoices, drawTemplate } from './templates.js';
 import {
     buildSpineMessages, parseSpineResponse, buildFallbackBootstrap, buildChunkExtractMessages, parseChunkExtractResponse,
@@ -108,6 +109,9 @@ export class AutoDirectorApp {
         this.bootstrapTimer = null;
         this.cardPersistTimer = null;
         this.pendingCardWrite = null;
+        this.updateBusy = false;
+        this.updateNotice = null;
+        this.updateCheckTimer = null;
         this.lastTurn = null;
         this.lastFinalizedKey = '';
         this.lastSnapshotFloor = null;
@@ -171,6 +175,11 @@ export class AutoDirectorApp {
             privateError: this.privateError,
             apiTest: this.apiTest,
             apiError: this.apiError,
+            updateNotice: this.updateNotice,
+            updateBusy: this.updateBusy,
+            baiBaiAvailable: (() => {
+                try { return !!(globalThis.STBaiBaiBook && globalThis.STBaiBaiBook.apiVersion === 1); } catch { return false; }
+            })(),
             pendingChoiceId: this.pendingChoiceId,
             skipNextRoll: this.skipNextRoll,
             autoTurns: this.autoTurns,
@@ -214,7 +223,80 @@ export class AutoDirectorApp {
         this.registerInterceptor();
         this.bindUnloadFlush();
         this.emit();
+        this.scheduleUpdateCheck();
         return this;
+    }
+
+    scheduleUpdateCheck() {
+        if (!this.settings.autoUpdateExtension || this.updateCheckTimer) return;
+        if (typeof adapter.getExtensionGitState !== 'function' || typeof adapter.updateExtensionViaHost !== 'function') return;
+        this.updateCheckTimer = setTimeout(() => {
+            this.updateCheckTimer = null;
+            if (!this.settings.autoUpdateExtension) return;
+            void this.checkExtensionUpdate({ auto: true }).catch((e) => logUnexpected('checkExtensionUpdate', e));
+        }, 2500);
+        this.updateCheckTimer?.unref?.();
+    }
+
+    async checkExtensionUpdate({ auto = false } = {}) {
+        if (auto && !this.settings.autoUpdateExtension) return false;
+        if (this.updateBusy) return false;
+        if (typeof adapter.getExtensionGitState !== 'function' || typeof adapter.updateExtensionViaHost !== 'function') {
+            if (!auto) {
+                this.updateNotice = { kind: 'warn', text: '当前宿主不支持扩展 Git 更新接口。' };
+                this.emit();
+            }
+            return false;
+        }
+        this.updateBusy = true;
+        this.updateNotice = { kind: 'info', text: '正在检查 GitHub 更新…' };
+        this.emit();
+        try {
+            const state = await adapter.getExtensionGitState('auto-director');
+            if (!state?.supported) {
+                this.updateNotice = { kind: 'warn', text: '当前扩展不是通过 Git 安装的，无法自动更新；请用 GitHub 仓库 URL 安装。' };
+                this.emit();
+                return false;
+            }
+            if (state.isUpToDate) {
+                this.updateNotice = { kind: 'ok', text: `已是最新版本${state.currentCommitHash ? `（${String(state.currentCommitHash).slice(0, 7)}）` : ''}。` };
+                this.emit();
+                return false;
+            }
+            this.updateNotice = { kind: 'info', text: '发现 GitHub 新提交，正在更新…' };
+            this.emit();
+            const res = await adapter.updateExtensionViaHost('auto-director');
+            if (res?.isUpToDate) {
+                this.updateNotice = { kind: 'ok', text: '已是最新版本。' };
+                this.emit();
+                return false;
+            }
+            const hash = String(res?.shortCommitHash || '').slice(0, 7);
+            this.updateNotice = { kind: 'ok', text: `已从 GitHub 更新${hash ? `到 ${hash}` : ''}，刷新页面后生效。` };
+            this.setStatus('扩展已从 GitHub 更新，刷新后生效', 'ok');
+            if (auto && !adapter.isGenerating() && !adapter.hasInputDraft()
+                && typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+                const reloadKey = 'autoDirector.updateReloaded';
+                let lastReload = '';
+                try { lastReload = sessionStorage.getItem(reloadKey) || ''; } catch { /* storage unavailable */ }
+                if (lastReload !== (hash || 'updated')) {
+                    try { sessionStorage.setItem(reloadKey, hash || 'updated'); } catch { /* storage unavailable */ }
+                    this.flushCardPersist();
+                    this.updateCheckTimer = setTimeout(() => {
+                        this.updateCheckTimer = null;
+                        try { window.location.reload(); } catch { /* noop */ }
+                    }, 1500);
+                    this.updateCheckTimer?.unref?.();
+                }
+            }
+            return true;
+        } catch (e) {
+            this.updateNotice = { kind: 'warn', text: `更新失败：${e?.message || '未知错误'}` };
+            this.setStatus('扩展自动更新失败', 'warn');
+            return false;
+        } finally {
+            this.updateBusy = false;
+        }
     }
 
     bindUnloadFlush() {
@@ -816,6 +898,14 @@ export class AutoDirectorApp {
     /* ------------------------------------------------------------ */
     /* Taste / profile / customFit learning                         */
     /* ------------------------------------------------------------ */
+
+    baiBaiContextText({ before = null, withHistory = true, maxChars = 12000 } = {}) {
+        if (this.settings.useBaiBaiBook === false) return '';
+        if (typeof adapter.getBaiBaiBookContext !== 'function') return '';
+        const ctx = adapter.getBaiBaiBookContext({ before, withHistory });
+        if (!baiBaiComplete(ctx, { requireHistory: withHistory })) return '';
+        return formatBaiBaiContext(ctx, { includeHistory: withHistory, maxChars });
+    }
 
     getTasteContext() {
         const cardTaste = normalizeTaste(this.cardTaste);
@@ -1813,7 +1903,11 @@ export class AutoDirectorApp {
             }
 
             const chunkNotes = formatChunkNotes(extracts);
-            const chatHistory = buildRecentDialogue(adapter.getChat(), {
+            // If BaiBaiBook has a complete compressed history, reuse it instead
+            // of re-reading/re-summarising the same chat again. Fall back to the
+            // raw recent dialogue when BaiBaiBook is absent/incomplete.
+            const baiBaiHistory = this.baiBaiContextText({ before: adapter.getChat().length, withHistory: true, maxChars: 12000 });
+            const chatHistory = baiBaiHistory || buildRecentDialogue(adapter.getChat(), {
                 floors: Math.min(80, Math.max(20, settings.memorySources.recentFloorsForReplan || 20)),
                 maxChars: 12000,
             });
@@ -1934,6 +2028,7 @@ export class AutoDirectorApp {
         const built = buildCombinedMessages({
             hot: hotBase, cold: coldBase, settings, recentText: recent, inputs, rng: Math.random,
             taste, profileContext, profileReviewDue, roadmapUpdateDue,
+            baiBaiContext: this.baiBaiContextText({ withHistory: false, maxChars: 3000 }),
         });
         const out = await this.runDailyRequest({
             kind: 'combined', chatId: ctx.chatId, floorId: ctx.floorId,
@@ -2098,6 +2193,7 @@ export class AutoDirectorApp {
             externalMemory: external.text, userInstruction: instruction,
             focus: hotBase.castFocus, rng: Math.random, taste, profileContext,
             roadmapUpdateDue: this.settings.autoExtendRoadmap && !!hotBase.roadmap?.nodes?.length,
+            baiBaiContext: this.baiBaiContextText({ withHistory: false, maxChars: 3000 }),
         });
         const out = await this.runDailyRequest({
             kind: 'replan', chatId: ctx.chatId, floorId: ctx.floorId,
@@ -2320,6 +2416,7 @@ export class AutoDirectorApp {
             roadmap: this.hot.roadmap, mode, targetId, rejectedDrafts: this.cold.rejectedDrafts || [],
             recentText: buildRecentDialogue(adapter.getChat(), { floors: 5, maxChars: 2400 }),
             settings: this.settings, taste: this.getTasteContext(),
+            baiBaiContext: this.baiBaiContextText({ withHistory: false, maxChars: 2500 }),
         });
         const out = await this.runDailyRequest({
             kind: 'roadmap', chatId: ctx.chatId, floorId: ctx.floorId,
@@ -2508,6 +2605,11 @@ export class AutoDirectorApp {
             this.scheduleAutoTurn({ delay: 900 });
         } else if (!next.autoPlay && before.autoPlay) {
             this.cancelAutoTimer();
+        }
+        if (next.autoUpdateExtension && !before.autoUpdateExtension) this.scheduleUpdateCheck();
+        if (!next.autoUpdateExtension && this.updateCheckTimer) {
+            clearTimeout(this.updateCheckTimer);
+            this.updateCheckTimer = null;
         }
         if (hotChanged) {
             this.preemptDailyForEdit();
