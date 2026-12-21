@@ -308,7 +308,10 @@ class AutoDirectorUI {
     }
 
     _apiErrorHtml() {
-        const e = this.view.apiError;
+        const api = this.view.settings?.api || {};
+        const e = this.view.apiError || ((!api.baseUrl || !api.model)
+            ? { kind: 'config', label: '未配置独立 API', message: '请先到“设置 → 插件 API”填写 Base URL 与 Model；不会回退酒馆主 API。' }
+            : null);
         if (!e) return '';
         return `<div class="ad-api-error ad-api-${esc(e.kind || 'response')}"><strong>${esc(e.label || 'API 错误')}</strong><span>${esc(e.message || '')}</span></div>`;
     }

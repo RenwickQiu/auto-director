@@ -116,6 +116,10 @@ test('controller mock: deep read → route DAG → prepare/finalize → combined
     await app.finalizeMessage(mock.chat.length - 1, 'normal');
     assert.equal(app.lastSnapshotFloor, mock.chat.length - 1);
     assert.ok(mock.snapshots.length > 0);
+    await sleep(120);
+    const combinedCalls = mock.calls.filter((c) => c.purpose === 'combined');
+    assert.ok(combinedCalls.length >= 2, 'autoExtendRoadmap triggers another combined update when forecast < 2');
+    assert.ok(combinedCalls.some((c) => /roadmapUpdateDue=true/.test(c.prompt)), 'follow-up combined carries the roadmap update request');
 });
 
 test('controller mock: deleted/shifted behavior records re-bind by signature; swipe snapshot read prefers current swipe', async () => {

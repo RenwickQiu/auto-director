@@ -757,6 +757,14 @@ export class AutoDirectorApp {
             if (trigger.run) {
                 mode = trigger.reason === 'bootstrap' ? 'deep' : 'combined';
                 triggerReason = trigger.reason;
+            } else if (this.settings.autoExtendRoadmap && this.hot.roadmap?.nodes?.length) {
+                const profileDue = this.settings.autoLearnTaste !== false
+                    && ((this.cold.turnsSinceProfile || 0) >= 8 || (this.cold.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
+                const drift = this.lastTurn?.rolled === true || (this.hot.pace?.flatStreak || 0) >= 2;
+                if (this.roadmapUpdateDue({ profileReviewDue: profileDue, driftDetected: drift })) {
+                    mode = 'combined';
+                    triggerReason = 'roadmap-auto';
+                }
             }
         }
 

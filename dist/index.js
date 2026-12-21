@@ -4792,7 +4792,7 @@ const __ad_modules = {
      * Hidden director data plus banned terms. `hard` entries may be as short as one
      * character (redlines / banned words); `hidden` entries are at least 2 chars.
      */
-    function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], extraHidden = [], extraHard = [] } = {}) {
+    function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], extraHidden = [], extraHard = [], includeVoice = false } = {}) {
         const hot = normalizeHotState(hotRaw);
         const settings = normalizeSettings(settingsRaw || {});
         const hidden = new Set();
@@ -4802,6 +4802,11 @@ const __ad_modules = {
         for (const cast of Object.values(hot.cast)) {
             for (const value of [cast.truth, cast.gate, cast.flaw]) {
                 if (Array.from(String(value ?? '')).length >= 2) hidden.add(String(value));
+            }
+            if (includeVoice && cast.voice) {
+                for (const value of Object.values(cast.voice)) {
+                    if (Array.from(String(value ?? '')).length >= 2) hidden.add(String(value));
+                }
             }
         }
         for (const cue of futureQueue || []) {
@@ -4848,9 +4853,9 @@ const __ad_modules = {
         return out.replace(/…{2,}/g, '…').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
     }
 
-    function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [] } = {}) {
+    function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [], includeVoice = true } = {}) {
         if (!text) return '';
-        const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden });
+        const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden, includeVoice });
         return scrubWithTerms(text, terms).trim();
     }
 
@@ -9117,7 +9122,10 @@ const __ad_modules = {
         }
 
         _apiErrorHtml() {
-            const e = this.view.apiError;
+            const api = this.view.settings?.api || {};
+            const e = this.view.apiError || ((!api.baseUrl || !api.model)
+                ? { kind: 'config', label: '未配置独立 API', message: '请先到“设置 → 插件 API”填写 Base URL 与 Model；不会回退酒馆主 API。' }
+                : null);
             if (!e) return '';
             return `<div class="ad-api-error ad-api-${esc(e.kind || 'response')}"><strong>${esc(e.label || 'API 错误')}</strong><span>${esc(e.message || '')}</span></div>`;
         }
@@ -10481,6 +10489,14 @@ const __ad_modules = {
                 if (trigger.run) {
                     mode = trigger.reason === 'bootstrap' ? 'deep' : 'combined';
                     triggerReason = trigger.reason;
+                } else if (this.settings.autoExtendRoadmap && this.hot.roadmap?.nodes?.length) {
+                    const profileDue = this.settings.autoLearnTaste !== false
+                        && ((this.cold.turnsSinceProfile || 0) >= 8 || (this.cold.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
+                    const drift = this.lastTurn?.rolled === true || (this.hot.pace?.flatStreak || 0) >= 2;
+                    if (this.roadmapUpdateDue({ profileReviewDue: profileDue, driftDetected: drift })) {
+                        mode = 'combined';
+                        triggerReason = 'roadmap-auto';
+                    }
                 }
             }
     

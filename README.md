@@ -40,7 +40,7 @@ auto-director/
   tests/core.test.js       # 64 个纯 JS 核心不变量
   tests/controller.test.js # 5 个控制器级 mock 集成测试
   scripts/build.js         # 零依赖 ESM 单文件打包
-  dist/index.js            # 最终产物（682,765 bytes，gzip 164,627 bytes）
+  dist/index.js            # 最终产物（683,994 bytes，gzip 164,927 bytes）
 ```
 
 ## 极简 4 标签页
@@ -131,7 +131,7 @@ node --test --experimental-test-isolation=none tests/core.test.js
 
 - **69 个测试全部通过**（64 个纯 JS 核心 + 5 个控制器级 mock）：路线图未精读前为空、DAG `fromNodeIds` 多亲交汇、spine 读取聊天记录、每角色节点与线路、8 角色路线在快照预算内保留、past 先归档再裁剪、单站/整段 LLM 重骰、tastePolicy 驱动模板/事件/亲密轮换与 actor 站位、active 截胡 + victim 排除并存、偏好词条编辑、bagu 让位显式 style、offscreen/triggerHint 泄露守卫、behaviorDigest 删除移位重绑、swipe 当前副本优先、四类 API 错误状态、卡级防抖唯一主存、控制器建档→路线→prepare/finalize→合体更新链路。
 - 独立 API：设置 `api.useSecondary` 固定为 true（不回退主 API），UI 表单默认可见；`callLLM` 在未填 Base URL/Model 时直接按配置错误静默降级。
-- `dist/index.js` **682,765 bytes**，gzip **164,627 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 40KB，新增关闭性逻辑使净字节略降、gzip 略升。
+- `dist/index.js` **683,994 bytes**，gzip **164,927 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；UI 旧页面删除约 38.8KB，关闭性逻辑与新增测试支撑使净字节基本持平、gzip 略升。
 - CSS：非 `ad-` 类名 0，纯白颜色 0。
 - 用 Node ESM 宿主桩渲染了 4 标签页模板；本轮未操作 TauriTavern，真实宿主加载与点击需要用户在酒馆中确认。运行时无任何 npm 依赖。
 

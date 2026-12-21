@@ -1864,6 +1864,10 @@ test('v8 preference editing supports tag/note edits and rejects duplicates; acto
     const scrubbed = sanitizeActorCue('明天会爆炸，钥匙在井里。', { hot });
     assert.equal(scrubbed.includes('明天会爆炸'), false);
     assert.equal(scrubbed.includes('钥匙在井里'), false);
+    const voiceLine = hot.cast['林晚'].voice.speech;
+    const actorPrompt = buildActorPrompt({ hot, cue: voiceLine, actorName: '林晚' });
+    assert.ok(actorPrompt.includes(voiceLine), 'voice remains an intentional actor anchor');
+    assert.equal(sanitizeActorCue(voiceLine, { hot }).includes(voiceLine), false, 'sanitizeActorCue covers voice leakage');
 });
 
 test('v8 bagu scan yields to explicit style preference instead of overriding it', () => {

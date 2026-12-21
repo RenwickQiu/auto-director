@@ -143,7 +143,7 @@ function escapeRegex(s) {
  * Hidden director data plus banned terms. `hard` entries may be as short as one
  * character (redlines / banned words); `hidden` entries are at least 2 chars.
  */
-export function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], extraHidden = [], extraHard = [] } = {}) {
+export function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], extraHidden = [], extraHard = [], includeVoice = false } = {}) {
     const hot = normalizeHotState(hotRaw);
     const settings = normalizeSettings(settingsRaw || {});
     const hidden = new Set();
@@ -153,6 +153,11 @@ export function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], e
     for (const cast of Object.values(hot.cast)) {
         for (const value of [cast.truth, cast.gate, cast.flaw]) {
             if (Array.from(String(value ?? '')).length >= 2) hidden.add(String(value));
+        }
+        if (includeVoice && cast.voice) {
+            for (const value of Object.values(cast.voice)) {
+                if (Array.from(String(value ?? '')).length >= 2) hidden.add(String(value));
+            }
         }
     }
     for (const cue of futureQueue || []) {
@@ -199,9 +204,9 @@ function scrubWithTerms(text, { hidden = [], hard = [] } = {}) {
     return out.replace(/…{2,}/g, '…').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-export function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [] } = {}) {
+export function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [], includeVoice = true } = {}) {
     if (!text) return '';
-    const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden });
+    const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden, includeVoice });
     return scrubWithTerms(text, terms).trim();
 }
 
