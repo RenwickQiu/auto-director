@@ -8433,6 +8433,10 @@ const __ad_modules = {
     function readCharacterCards() {
         const ctx = getContext();
         const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+        const activeChatId = (() => {
+            try { return ctx?.chatId || ctx?.getCurrentChatId?.() || ''; } catch { return ''; }
+        })();
+        const hasActiveChat = !!(activeChatId || ctx?.groupId || ctx?.characterId !== undefined);
         const picked = [];
         if (ctx?.groupId) {
             const group = (ctx.groups || []).find((g) => g.id == ctx.groupId);
@@ -8443,6 +8447,32 @@ const __ad_modules = {
             }
         } else if (ctx?.characterId !== undefined && characters[ctx.characterId]) {
             picked.push(normalizeOwnerCharacter(characters[ctx.characterId]));
+        }
+        if (!picked.length && hasActiveChat) {
+            // TauriTavern's context can omit characterId while a chat is active.
+            // Prefer the documented TavernHelper accessor when present, then match
+            // the current card fields against the loaded character list.
+            try {
+                const th = globalThis.TavernHelper;
+                const helperId = typeof th?.getCurrentCharacterId === 'function' ? th.getCurrentCharacterId() : '';
+                const helperName = typeof th?.getCurrentCharacterName === 'function' ? th.getCurrentCharacterName() : '';
+                const found = characters.find((c) => (helperId && (c.avatar === helperId || `${c.name}.png` === helperId))
+                    || (helperName && c.name === helperName));
+                if (found) picked.push(normalizeOwnerCharacter(found));
+            } catch { /* optional helper */ }
+            if (!picked.length && typeof ctx?.getCharacterCardFields === 'function') {
+                try {
+                    const fields = ctx.getCharacterCardFields() || {};
+                    const matches = characters.filter((c) => {
+                        const eq = (a, b) => String(a ?? '') === String(b ?? '');
+                        return eq(c.description, fields.description) && eq(c.personality, fields.personality)
+                            && eq(c.scenario, fields.scenario) && eq(c.first_mes, fields.firstMessage)
+                            && eq(c.creator_notes, fields.creatorNotes) && eq(c.system_prompt, fields.system)
+                            && eq(c.mes_example, fields.mesExamples);
+                    });
+                    if (matches.length === 1) picked.push(normalizeOwnerCharacter(matches[0]));
+                } catch { /* optional context fallback */ }
+            }
         }
         if (!picked.length && characters.length === 1) picked.push(normalizeOwnerCharacter(characters[0]));
         let personaDescription = '';
@@ -8455,6 +8485,7 @@ const __ad_modules = {
             playerName: getPlayerName(),
             personaDescription,
             isGroup: !!ctx?.groupId,
+            hasActiveChat,
             coreCastCount: picked.length || 1,
         };
     }
@@ -9513,6 +9544,7 @@ const __ad_modules = {
         _currentCardLabel() {
             const info = this.view.characters;
             if (!info) return '未读取（切换聊天后自动刷新）';
+            if (info.hasActiveChat === false) return '未打开聊天（进入聊天后显示）';
             const names = (Array.isArray(info.characters) ? info.characters : [])
                 .map((c) => c?.name).filter(Boolean);
             if (info.isGroup) return names.length ? `群聊 · ${names.join('、')}` : '群聊';

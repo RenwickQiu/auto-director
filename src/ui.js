@@ -426,6 +426,7 @@ class AutoDirectorUI {
     _currentCardLabel() {
         const info = this.view.characters;
         if (!info) return '未读取（切换聊天后自动刷新）';
+        if (info.hasActiveChat === false) return '未打开聊天（进入聊天后显示）';
         const names = (Array.isArray(info.characters) ? info.characters : [])
             .map((c) => c?.name).filter(Boolean);
         if (info.isGroup) return names.length ? `群聊 · ${names.join('、')}` : '群聊';

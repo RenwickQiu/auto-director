@@ -720,6 +720,10 @@ function normalizeOwnerCharacter(ch) {
 export function readCharacterCards() {
     const ctx = getContext();
     const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
+    const activeChatId = (() => {
+        try { return ctx?.chatId || ctx?.getCurrentChatId?.() || ''; } catch { return ''; }
+    })();
+    const hasActiveChat = !!(activeChatId || ctx?.groupId || ctx?.characterId !== undefined);
     const picked = [];
     if (ctx?.groupId) {
         const group = (ctx.groups || []).find((g) => g.id == ctx.groupId);
@@ -730,6 +734,32 @@ export function readCharacterCards() {
         }
     } else if (ctx?.characterId !== undefined && characters[ctx.characterId]) {
         picked.push(normalizeOwnerCharacter(characters[ctx.characterId]));
+    }
+    if (!picked.length && hasActiveChat) {
+        // TauriTavern's context can omit characterId while a chat is active.
+        // Prefer the documented TavernHelper accessor when present, then match
+        // the current card fields against the loaded character list.
+        try {
+            const th = globalThis.TavernHelper;
+            const helperId = typeof th?.getCurrentCharacterId === 'function' ? th.getCurrentCharacterId() : '';
+            const helperName = typeof th?.getCurrentCharacterName === 'function' ? th.getCurrentCharacterName() : '';
+            const found = characters.find((c) => (helperId && (c.avatar === helperId || `${c.name}.png` === helperId))
+                || (helperName && c.name === helperName));
+            if (found) picked.push(normalizeOwnerCharacter(found));
+        } catch { /* optional helper */ }
+        if (!picked.length && typeof ctx?.getCharacterCardFields === 'function') {
+            try {
+                const fields = ctx.getCharacterCardFields() || {};
+                const matches = characters.filter((c) => {
+                    const eq = (a, b) => String(a ?? '') === String(b ?? '');
+                    return eq(c.description, fields.description) && eq(c.personality, fields.personality)
+                        && eq(c.scenario, fields.scenario) && eq(c.first_mes, fields.firstMessage)
+                        && eq(c.creator_notes, fields.creatorNotes) && eq(c.system_prompt, fields.system)
+                        && eq(c.mes_example, fields.mesExamples);
+                });
+                if (matches.length === 1) picked.push(normalizeOwnerCharacter(matches[0]));
+            } catch { /* optional context fallback */ }
+        }
     }
     if (!picked.length && characters.length === 1) picked.push(normalizeOwnerCharacter(characters[0]));
     let personaDescription = '';
@@ -742,6 +772,7 @@ export function readCharacterCards() {
         playerName: getPlayerName(),
         personaDescription,
         isGroup: !!ctx?.groupId,
+        hasActiveChat,
         coreCastCount: picked.length || 1,
     };
 }
