@@ -1,6 +1,6 @@
 {
   "name": "auto-director",
-  "version": "1.1.1",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "AutoDirector — a zero-dependency SillyTavern narrative director extension.",

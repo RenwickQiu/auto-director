@@ -179,7 +179,7 @@ const SPINE_SYSTEM = `你是 AutoDirector 的作者意图侦探 + 冷血场务�
 - 画像、喜好、feedback 与 dislikes 只供后台，绝不可写进 choices 或 offscreen。
 ${JSON_ONLY}
 输出格式：
-{"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":"","voices":{}},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"coreTwist":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[]}`;
+{"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":"","voices":{}},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[]}`;
 
 const COMBINED_SYSTEM = `你是 AutoDirector 的冷血场务兼唯一合体编剧。主 API 负责演正文，你只负责在幕后把下一拍安排得更有戏。${JSON_ONLY}
 
@@ -215,7 +215,7 @@ const COMBINED_SYSTEM = `你是 AutoDirector 的冷血场务兼唯一合体编�
 - 若最近正文是一个完整亲密场景，intimate=true，并在 intimateTag 中据实写出 trigger/loc/dynamic/pace/emotionShift/afterglow；六项都要有，否则不要回报 intimate=true。没有则 intimateTag=null。
 
 七、可选定制字段
-- 若 prompt 出现“当前 arc.customFit”，按它写作，但原卡 authorIntent 仍是最高优先级。只有当 prompt 明确要求更新 customFit（换幕、L2 为空、或画像复盘发现新偏好）且 customFit 未 locked 时，才输出 customFitUpdate（coreTwist/pacingStyle/castAngle/surpriseSlot，必须保留 surpriseSlot）；否则 customFitUpdate 为 null。绝不跨卡照搬上一张卡的人名、地名或桥段专名。
+- 若 prompt 出现“当前 arc.customFit”，按它写作，但原卡 authorIntent 仍是最高优先级。只有当 prompt 明确要求更新 customFit（换幕、L2 为空、或画像复盘发现新偏好）且 customFit 未 locked 时，才输出 customFitUpdate（tropeBlend/pacingStyle/castAngle/surpriseSlot，必须保留 surpriseSlot）；否则 customFitUpdate 为 null。绝不跨卡照搬上一张卡的人名、地名或桥段专名。
 - 若 prompt 附有“低频画像复盘”材料，必须在同一 JSON 中输出 profileReview 对象（prompt 会给出 schema）；此时不另发请求。若没有该材料，profileReview 必须为 null。
 - 玩家画像、behaviorDigest、dislikes 都只供后台参考，绝不可把其原文写进正文 cue 或可见 choices。
 

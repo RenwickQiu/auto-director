@@ -242,6 +242,39 @@ export const BASE_WEIGHTS = Object.freeze({
     twist_reveal: 5,
 });
 
+// Route-reroll seeds: every seed is a different structural turn, not a random mood word.
+export const BRANCH_SEEDS = Object.freeze([
+    { key: 'stance_flip', title: '立场反转', hint: '原本站在同一边的人临时倒戈，旧承诺被迫重新解释' },
+    { key: 'secret_alliance', title: '隐秘结盟', hint: '两个互不信任的人在暗处达成交易，交换一个不能公开的把柄' },
+    { key: 'old_debt', title: '旧账提前曝光', hint: '埋在过去的旧事被提前摊到台面，迫使相关的人当场表态' },
+    { key: 'rival_arrives', title: '原配突发逼近', hint: '关系盲区外的人突然靠近，独处与秘密面临被撞破的代价' },
+    { key: 'external_crisis', title: '突发外部危机', hint: '原卡世界里的势力或规则突然收紧，私人关系被卷入公共代价' },
+    { key: 'active_probe', title: '主动破局试探', hint: '主角不再等对方给答案，主动设局试出对方真正的底线' },
+    { key: 'price_bargain', title: '代价妥协', hint: '想保住在意的东西就必须交出另一样，交易带来新的暗线' },
+    { key: 'witness_hook', title: '意外目击', hint: '一个不该在场的人看见了关键一幕，秘密多出一条泄漏路径' },
+]);
+
+export function drawBranchSeed({ rng = Math.random, avoidKeys = [] } = {}) {
+    const avoid = new Set(Array.isArray(avoidKeys) ? avoidKeys : []);
+    const pool = BRANCH_SEEDS.filter((s) => !avoid.has(s.key));
+    const list = pool.length ? pool : [...BRANCH_SEEDS];
+    const i = Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * list.length);
+    return list[i] || list[0];
+}
+
+export function drawBranchSeeds(count = 4, { rng = Math.random, avoidKeys = [] } = {}) {
+    const out = [];
+    const used = new Set(Array.isArray(avoidKeys) ? avoidKeys : []);
+    const n = Math.max(1, Math.min(BRANCH_SEEDS.length, Number(count) || 4));
+    while (out.length < n) {
+        const seed = drawBranchSeed({ rng, avoidKeys: [...used] });
+        if (!seed || used.has(seed.key)) break;
+        used.add(seed.key);
+        out.push(seed);
+    }
+    return out;
+}
+
 // Small keyword lexicon for "likes" tilt. Pure string matching, no embeddings.
 const LIKE_KEYWORDS = Object.freeze({
     tease: ['拉扯', '推拉', '暧昧', '撩', '试探', '距离', '靠近', '嘴上', '半寸', '领口', '袖口', '接触', '调情', '张力', '克制'],

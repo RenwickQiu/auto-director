@@ -9,13 +9,21 @@
 
 export const TASTE_CATEGORIES = Object.freeze(['likes', 'dislikes', 'stylePref']);
 export const TASTE_LIMITS = Object.freeze({ likes: 10, dislikes: 10, stylePref: 6 });
+export const PREFERENCE_CATEGORIES = Object.freeze(['tropes', 'kinks', 'style', 'exclusions']);
+export const PREFERENCE_LIMITS = Object.freeze({ tropes: 8, kinks: 10, style: 6, exclusions: 10 });
+export const PERSPECTIVES = Object.freeze(['protagonist_active', 'protagonist_passive', 'mutual', 'neutral']);
+export const POLARITIES = Object.freeze(['prefer', 'avoid']);
+export const PREFERENCE_STATUSES = Object.freeze(['inferred', 'confirmed']);
+export const PREFERENCE_TAG_MAX = 16;
+export const PREFERENCE_NOTE_MAX = 40;
+export const PREFERENCE_ID_PREFIX = Object.freeze({ tropes: 'tr', kinks: 'kk', style: 'sy', exclusions: 'ex' });
 export const TASTE_RULE_MAX = 28;
 export const FEEDBACK_QUEUE_MAX = 12;
-export const DISTILL_THRESHOLD = 5;
+export const DISTILL_THRESHOLD = 4;
 export const FEEDBACK_NOTE_MAX = 160;
 export const FEEDBACK_BEFORE_AFTER_MAX = 120;
 export const FEEDBACK_SLICE_MAX = 80;
-export const TASTE_ID_PREFIX = Object.freeze({ likes: 'tk', dislikes: 'td', stylePref: 'ts' });
+export const TASTE_ID_PREFIX = Object.freeze({ likes: 'tk', dislikes: 'td', stylePref: 'ts', tropes: 'tr', kinks: 'kk', style: 'sy', exclusions: 'ex' });
 export const TASTE_CATEGORY_LABELS = Object.freeze({ likes: '喜欢', dislikes: '不喜欢', stylePref: '文风偏好' });
 
 export const TASTE_BUNDLE_FORMAT = 'auto-director-taste';
@@ -91,7 +99,7 @@ function collectIds(...tastes) {
     const used = new Set();
     for (const t of tastes) {
         if (!t || typeof t !== 'object') continue;
-        for (const cat of TASTE_CATEGORIES) {
+        for (const cat of [...TASTE_CATEGORIES, ...PREFERENCE_CATEGORIES]) {
             for (const item of Array.isArray(t[cat]) ? t[cat] : []) {
                 if (item && validId(item.id)) used.add(item.id);
             }
@@ -114,7 +122,10 @@ function nextRuleId(category, used) {
 /* ------------------------------------------------------------------ */
 
 export function emptyTaste() {
-    return { likes: [], dislikes: [], stylePref: [] };
+    return {
+        likes: [], dislikes: [], stylePref: [],
+        tropes: [], kinks: [], style: [], exclusions: [],
+    };
 }
 
 /**
@@ -147,6 +158,40 @@ export function normalizeTaste(raw, { limits = TASTE_LIMITS } = {}) {
             items.push({ id, rule, pinned, isNew, origin });
         }
         // Hard cap: pinned rules are kept first, then the earliest remaining rules.
+        const pinnedItems = items.filter((i) => i.pinned);
+        const otherItems = items.filter((i) => !i.pinned);
+        out[cat] = [...pinnedItems, ...otherItems].slice(0, limit);
+    }
+
+    // v8 learned preferences: perspective+polarity are part of identity, so
+    // "protagonist_active/prefer" and "protagonist_passive/avoid" never merge.
+    for (const cat of PREFERENCE_CATEGORIES) {
+        const limit = PREFERENCE_LIMITS[cat];
+        const items = [];
+        const seen = new Set();
+        for (const rawItem of Array.isArray(r[cat]) ? r[cat] : []) {
+            const item = typeof rawItem === 'string' ? { tag: rawItem } : rawItem;
+            if (!isPlainObject(item)) continue;
+            const tag = cleanLine(item.tag, PREFERENCE_TAG_MAX);
+            if (!tag) continue;
+            const perspective = PERSPECTIVES.includes(item.perspective) ? item.perspective : 'neutral';
+            const polarity = POLARITIES.includes(item.polarity) ? item.polarity : (cat === 'exclusions' ? 'avoid' : 'prefer');
+            const key = `${ruleKey(tag)}|${perspective}|${polarity}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            let id = validId(item.id) && !usedIds.has(item.id) ? item.id : '';
+            if (!id) id = nextRuleId(cat, usedIds);
+            else usedIds.add(id);
+            items.push({
+                id, tag, perspective, polarity,
+                note: cleanLine(item.note, PREFERENCE_NOTE_MAX),
+                status: item.status === 'confirmed' ? 'confirmed' : 'inferred',
+                evidenceCount: Math.max(0, Math.min(99, Math.round(Number(item.evidenceCount) || 0))),
+                evidence: cleanLine(item.evidence, 120),
+                pinned: item.pinned === true,
+                isNew: item.isNew === true,
+            });
+        }
         const pinnedItems = items.filter((i) => i.pinned);
         const otherItems = items.filter((i) => !i.pinned);
         out[cat] = [...pinnedItems, ...otherItems].slice(0, limit);
@@ -369,6 +414,219 @@ export function promoteToGlobal({ cardTaste: cardRaw, globalTaste: globalRaw, ca
     gList.push({ id: newId, rule: rule.rule, pinned: rule.pinned, isNew: rule.isNew, origin: rule.origin });
     list.splice(idx, 1);
     return { ok: true, alreadyGlobal: false, cardTaste: normalizeTaste(card), globalTaste: normalizeTaste(global), promotedId: newId };
+}
+
+/* ------------------------------------------------------------------ */
+/* v8 perspective-aware preference model                               */
+/* ------------------------------------------------------------------ */
+
+export const PREFERENCE_LABELS = Object.freeze({ tropes: '题材与关系', kinks: '情趣与玩法', style: '叙事风格', exclusions: '排除项' });
+export const PERSPECTIVE_LABELS = Object.freeze({
+    protagonist_active: '主角主动方', protagonist_passive: '主角承受方', mutual: '双向平等', neutral: '视角无关',
+});
+
+export function preferenceKey(item) {
+    const i = isPlainObject(item) ? item : {};
+    return `${ruleKey(i.tag || '')}|${i.perspective || 'neutral'}|${i.polarity || 'prefer'}`;
+}
+
+function preferenceDismissKey(category, item) {
+    return `pref:${category}:${preferenceKey(item)}`;
+}
+
+function isDismissedPreference(dismissedRaw, category, item) {
+    const key = preferenceDismissKey(category, item);
+    const bare = preferenceKey(item);
+    for (const entry of normalizeDismissedGuesses(dismissedRaw)) {
+        if (entry === key || entry === bare) return true;
+        if (entry.startsWith(`pref:${category}:`)) {
+            const body = entry.slice(`pref:${category}:`.length);
+            if (body === bare) return true;
+        }
+    }
+    return false;
+}
+
+function acceptedPreferenceEvidence(raw, digest, source) {
+    if (source === 'manual') return { ok: true, turns: [], count: Math.max(0, Number(raw.evidenceCount) || 0) };
+    const validTurns = new Set(normalizeBehaviorDigest(digest).map((r) => r.turn));
+    const turns = [...new Set((Array.isArray(raw.evidenceTurns) ? raw.evidenceTurns : [])
+        .map(Number).filter((n) => Number.isInteger(n) && validTurns.has(n)))];
+    return { ok: turns.length >= 2, turns, count: turns.length };
+}
+
+/**
+ * Apply LLM/user-driven preference updates to one taste layer. Identity is
+ * (tag, perspective, polarity); active "cuckold others" and passive "be
+ * cuckolded" can therefore coexist and never overwrite each other.
+ */
+export function applyPreferenceUpdates(tasteRaw, updatesRaw, { digest = [], dismissedGuesses = [], source = 'inferred' } = {}) {
+    const taste = normalizeTaste(tasteRaw);
+    const update = isPlainObject(updatesRaw) ? updatesRaw : {};
+    const accepted = [];
+    const rejected = [];
+    const dismissed = normalizeDismissedGuesses(dismissedGuesses);
+    const usedIds = collectIds(taste);
+    for (const cat of PREFERENCE_CATEGORIES) {
+        if (!Array.isArray(update[cat])) continue;
+        const list = taste[cat];
+        const limit = PREFERENCE_LIMITS[cat];
+        for (const rawItem of update[cat]) {
+            const raw = typeof rawItem === 'string' ? { tag: rawItem } : rawItem;
+            if (!isPlainObject(raw)) { rejected.push({ category: cat, reason: 'bad-shape' }); continue; }
+            const tag = cleanLine(raw.tag, PREFERENCE_TAG_MAX);
+            if (!tag) { rejected.push({ category: cat, reason: 'empty-tag' }); continue; }
+            const perspective = PERSPECTIVES.includes(raw.perspective) ? raw.perspective : 'neutral';
+            const polarity = POLARITIES.includes(raw.polarity) ? raw.polarity : (cat === 'exclusions' ? 'avoid' : 'prefer');
+            const itemIdentity = { tag, perspective, polarity };
+            if (isDismissedPreference(dismissed, cat, itemIdentity)) { rejected.push({ category: cat, tag, reason: 'dismissed' }); continue; }
+            const evidence = acceptedPreferenceEvidence(raw, digest, source);
+            const note = cleanLine(raw.note, PREFERENCE_NOTE_MAX);
+            const evidenceText = cleanLine(raw.evidence, 120);
+            const idx = list.findIndex((r) => preferenceKey(r) === preferenceKey(itemIdentity));
+            const existing = idx >= 0 ? list[idx] : null;
+            if (!evidence.ok) { rejected.push({ category: cat, tag, reason: 'insufficient-evidence', count: evidence.turns.length }); continue; }
+            if (existing?.pinned) { rejected.push({ category: cat, tag, reason: 'pinned' }); continue; }
+            if (existing?.status === 'confirmed' && source !== 'manual') {
+                // Confirmed preferences are user-owned; inference may only add evidence, not relabel.
+                list[idx] = {
+                    ...existing,
+                    evidenceCount: Math.max(existing.evidenceCount, evidence.count),
+                    evidence: evidenceText || existing.evidence,
+                };
+                accepted.push({ category: cat, id: existing.id, tag, op: 'evidence' });
+                continue;
+            }
+            if (existing) {
+                list[idx] = {
+                    ...existing, note: note || existing.note, status: source === 'manual' ? 'confirmed' : 'inferred',
+                    evidenceCount: Math.max(existing.evidenceCount, evidence.count),
+                    evidence: evidenceText || existing.evidence, isNew: true,
+                };
+                accepted.push({ category: cat, id: existing.id, tag, op: 'update' });
+                continue;
+            }
+            if (list.length >= limit && list.every((r) => r.pinned)) {
+                rejected.push({ category: cat, tag, reason: 'cap-pinned' });
+                continue;
+            }
+            let id = validId(raw.id) && !usedIds.has(raw.id) ? raw.id : '';
+            if (!id) id = nextRuleId(cat, usedIds);
+            else usedIds.add(id);
+            list.push({
+                id, tag, perspective, polarity, note,
+                status: source === 'manual' ? 'confirmed' : 'inferred',
+                evidenceCount: evidence.count, evidence: evidenceText,
+                pinned: source === 'manual' ? raw.pinned === true : false,
+                isNew: source !== 'manual',
+            });
+            accepted.push({ category: cat, id, tag, op: 'add' });
+        }
+        // Hard cap: pinned survive first; auto-inferred unpinned are evicted oldest-first.
+        while (list.length > limit) {
+            const idx = list.findIndex((r) => !r.pinned && r.status === 'inferred');
+            if (idx < 0) break;
+            list.splice(idx, 1);
+        }
+        while (list.length > limit) {
+            const idx = list.findIndex((r) => !r.pinned);
+            if (idx < 0) break;
+            list.splice(idx, 1);
+        }
+        if (list.length > limit) list.length = limit;
+    }
+    return { taste: normalizeTaste(taste), accepted, rejected };
+}
+
+export function manualAddPreference(tasteRaw, category, rawItem) {
+    if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, reason: 'bad-category', taste: normalizeTaste(tasteRaw) };
+    const raw = isPlainObject(rawItem) ? rawItem : { tag: rawItem };
+    const tag = cleanLine(raw.tag, PREFERENCE_TAG_MAX);
+    if (!tag) return { ok: false, reason: 'empty-tag', taste: normalizeTaste(tasteRaw) };
+    const perspective = PERSPECTIVES.includes(raw.perspective) ? raw.perspective : 'neutral';
+    const polarity = POLARITIES.includes(raw.polarity) ? raw.polarity : (category === 'exclusions' ? 'avoid' : 'prefer');
+    const base = normalizeTaste(tasteRaw);
+    const existing = base[category].find((r) => preferenceKey(r) === preferenceKey({ tag, perspective, polarity }));
+    if (existing) return { ok: true, existing: true, taste: base, id: existing.id };
+    if (base[category].length >= PREFERENCE_LIMITS[category] && base[category].every((r) => r.pinned)) return { ok: false, reason: 'cap-pinned', taste: base };
+    const result = applyPreferenceUpdates(base, { [category]: [{ ...raw, tag, perspective, polarity }] }, { source: 'manual' });
+    return { ok: result.accepted.length > 0, taste: result.taste, id: result.accepted[0]?.id };
+}
+
+export function confirmPreference(tasteRaw, category, id) {
+    const taste = normalizeTaste(tasteRaw);
+    if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, taste };
+    const item = taste[category].find((r) => r.id === id);
+    if (!item) return { ok: false, taste };
+    item.status = 'confirmed';
+    item.isNew = false;
+    return { ok: true, taste: normalizeTaste(taste) };
+}
+
+export function deletePreference(tasteRaw, category, id) {
+    const taste = normalizeTaste(tasteRaw);
+    if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, taste };
+    const idx = taste[category].findIndex((r) => r.id === id);
+    if (idx < 0) return { ok: false, taste };
+    taste[category].splice(idx, 1);
+    return { ok: true, taste: normalizeTaste(taste) };
+}
+
+export function togglePreferencePinned(tasteRaw, category, id, pinned = null) {
+    const taste = normalizeTaste(tasteRaw);
+    if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, taste };
+    const item = taste[category].find((r) => r.id === id);
+    if (!item) return { ok: false, taste };
+    item.pinned = pinned === null ? !item.pinned : pinned === true;
+    if (item.pinned) item.isNew = false;
+    return { ok: true, taste: normalizeTaste(taste), pinned: item.pinned };
+}
+
+export function dismissPreference(tasteRaw, category, id, dismissedRaw = []) {
+    const taste = normalizeTaste(tasteRaw);
+    if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, taste, dismissedGuesses: normalizeDismissedGuesses(dismissedRaw) };
+    const item = taste[category].find((r) => r.id === id);
+    if (!item) return { ok: false, taste, dismissedGuesses: normalizeDismissedGuesses(dismissedRaw) };
+    taste[category] = taste[category].filter((r) => r.id !== id);
+    const dismissed = normalizeDismissedGuesses([...normalizeDismissedGuesses(dismissedRaw), preferenceDismissKey(category, item)]);
+    return { ok: true, taste: normalizeTaste(taste), dismissedGuesses: dismissed };
+}
+
+export function promotePreferenceToGlobal({ cardTaste: cardRaw, globalTaste: globalRaw, category, id } = {}) {
+    const card = normalizeTaste(cardRaw);
+    const global = normalizeTaste(globalRaw);
+    if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, reason: 'bad-category', cardTaste: card, globalTaste: global };
+    const idx = card[category].findIndex((r) => r.id === id);
+    if (idx < 0) return { ok: false, reason: 'not-found', cardTaste: card, globalTaste: global };
+    const item = card[category][idx];
+    const existing = global[category].find((r) => preferenceKey(r) === preferenceKey(item));
+    if (!existing && global[category].length >= PREFERENCE_LIMITS[category]) {
+        return { ok: false, reason: 'global-full', cardTaste: card, globalTaste: global };
+    }
+    if (existing) {
+        card[category].splice(idx, 1);
+        return { ok: true, alreadyGlobal: true, cardTaste: normalizeTaste(card), globalTaste: normalizeTaste(global) };
+    }
+    const used = collectIds(global);
+    let newId = validId(item.id) && !used.has(item.id) ? item.id : '';
+    if (!newId) newId = nextRuleId(category, used);
+    global[category].push({ ...item, id: newId, isNew: false });
+    card[category].splice(idx, 1);
+    return { ok: true, alreadyGlobal: false, cardTaste: normalizeTaste(card), globalTaste: normalizeTaste(global), promotedId: newId };
+}
+
+export function preferenceStyleRules(tasteRaw) {
+    const t = normalizeTaste(tasteRaw);
+    return t.style.filter((r) => r.polarity === 'prefer').map((r) => (r.note ? `${r.tag}：${r.note}` : r.tag));
+}
+
+export function preferenceExclusionTerms(tasteRaw) {
+    const t = normalizeTaste(tasteRaw);
+    const terms = [];
+    for (const cat of ['tropes', 'kinks', 'exclusions']) {
+        for (const r of t[cat]) if (r.polarity === 'avoid' || cat === 'exclusions') terms.push(r.tag);
+    }
+    return [...new Set(terms.filter(Boolean))];
 }
 
 /* ------------------------------------------------------------------ */
@@ -833,7 +1091,7 @@ export function applyProfileUpdate({ profile, update, digest, dismissedGuesses =
     return { profile: normalizePlayProfile(base), accepted, rejected, evidenceCount: base.evidenceCount };
 }
 
-export function applyProfileReview({ cardProfile, behaviorDigest, dismissedGuesses, review, feedbackQueue } = {}) {
+export function applyProfileReview({ cardProfile, behaviorDigest, dismissedGuesses, review, feedbackQueue, cardTaste = null } = {}) {
     const profileResult = applyProfileUpdate({
         profile: cardProfile, update: isPlainObject(review?.profileUpdate) ? review.profileUpdate : {}, digest: behaviorDigest, dismissedGuesses,
     });
@@ -849,7 +1107,21 @@ export function applyProfileReview({ cardProfile, behaviorDigest, dismissedGuess
             candidates.push(res.entry);
         }
     }
-    return { profile: profileResult.profile, accepted: profileResult.accepted, rejected: profileResult.rejected, feedbackQueue: queue, candidates };
+    let taste = normalizeTaste(cardTaste);
+    let acceptedPreferences = [];
+    let rejectedPreferences = [];
+    if (isPlainObject(review?.preferenceUpdates)) {
+        const pref = applyPreferenceUpdates(taste, review.preferenceUpdates, {
+            digest: behaviorDigest, dismissedGuesses, source: 'inferred',
+        });
+        taste = pref.taste;
+        acceptedPreferences = pref.accepted;
+        rejectedPreferences = pref.rejected;
+    }
+    return {
+        profile: profileResult.profile, accepted: profileResult.accepted, rejected: profileResult.rejected,
+        feedbackQueue: queue, candidates, taste, acceptedPreferences, rejectedPreferences,
+    };
 }
 
 /**
@@ -857,7 +1129,7 @@ export function applyProfileReview({ cardProfile, behaviorDigest, dismissedGuess
  * and preserves the digest, counter and queue. Only a completed review consumes
  * the evidence window.
  */
-export function commitProfileReview({ cardProfile, behaviorDigest, turnsSinceProfile = 0, dismissedGuesses, review, feedbackQueue } = {}) {
+export function commitProfileReview({ cardProfile, behaviorDigest, turnsSinceProfile = 0, dismissedGuesses, review, feedbackQueue, cardTaste = null } = {}) {
     if (!isPlainObject(review)) {
         return {
             ok: false,
@@ -865,13 +1137,16 @@ export function commitProfileReview({ cardProfile, behaviorDigest, turnsSincePro
             behaviorDigest: normalizeBehaviorDigest(behaviorDigest),
             turnsSinceProfile: Math.max(0, Number(turnsSinceProfile) || 0),
             feedbackQueue: normalizeFeedbackQueue(feedbackQueue),
-            accepted: [], rejected: [], candidates: [],
+            taste: normalizeTaste(cardTaste),
+            accepted: [], rejected: [], candidates: [], acceptedPreferences: [], rejectedPreferences: [],
         };
     }
-    const applied = applyProfileReview({ cardProfile, behaviorDigest, dismissedGuesses, review, feedbackQueue });
+    const applied = applyProfileReview({ cardProfile, behaviorDigest, dismissedGuesses, review, feedbackQueue, cardTaste });
     return {
         ok: true, cardProfile: applied.profile, behaviorDigest: [], turnsSinceProfile: 0,
-        feedbackQueue: applied.feedbackQueue, accepted: applied.accepted, rejected: applied.rejected, candidates: applied.candidates,
+        feedbackQueue: applied.feedbackQueue, taste: applied.taste,
+        accepted: applied.accepted, rejected: applied.rejected, candidates: applied.candidates,
+        acceptedPreferences: applied.acceptedPreferences, rejectedPreferences: applied.rejectedPreferences,
     };
 }
 
@@ -880,21 +1155,26 @@ export function commitProfileReview({ cardProfile, behaviorDigest, turnsSincePro
 /* ------------------------------------------------------------------ */
 
 export function emptyCustomFit() {
-    return { coreTwist: '', pacingStyle: '', castAngle: '', surpriseSlot: '', locked: false };
+    return { tropeBlend: '', coreTwist: '', pacingStyle: '', castAngle: '', surpriseSlot: '', locked: false };
 }
 
 export function normalizeCustomFit(raw) {
     const r = isPlainObject(raw) ? raw : {};
     const out = emptyCustomFit();
     out.locked = r.locked === true;
-    const otherFields = ['coreTwist', 'pacingStyle', 'castAngle'];
-    const hasOther = otherFields.some((f) => cleanLine(r[f], 1));
+    const otherFields = ['tropeBlend', 'pacingStyle', 'castAngle'];
+    const blend = cleanLine(r.tropeBlend ?? r.coreTwist, 60);
+    const hasOther = !!blend || otherFields.some((f) => cleanLine(r[f], 1)) || cleanLine(r.coreTwist, 1);
     // Reserve the surprise slot first so it can never be squeezed out by the
     // other three fields; it is mandatory whenever a customFit exists.
     let surprise = cleanLine(r.surpriseSlot, 60);
     if (hasOther && !surprise) surprise = DEFAULT_SURPRISE_SLOT;
     let remaining = CUSTOM_FIT_MAX - Array.from(surprise).length;
-    for (const field of otherFields) {
+    const blendText = cleanLine(blend, Math.min(60, Math.max(0, remaining)));
+    out.tropeBlend = blendText;
+    out.coreTwist = blendText; // legacy alias used by older hosts/snapshots
+    remaining -= Array.from(blendText).length;
+    for (const field of ['pacingStyle', 'castAngle']) {
         const text = cleanLine(r[field], Math.min(60, Math.max(0, remaining)));
         out[field] = text;
         remaining -= Array.from(text).length;
@@ -910,7 +1190,12 @@ export function mergeCustomFit(currentRaw, updateRaw) {
     if (current.locked) return { ok: false, reason: 'locked', customFit: current };
     const next = { ...current };
     let changed = false;
-    for (const field of ['coreTwist', 'pacingStyle', 'castAngle', 'surpriseSlot']) {
+    const blend = update.tropeBlend ?? update.coreTwist;
+    if (typeof blend === 'string') {
+        const text = cleanLine(blend, 60);
+        if (text) { next.tropeBlend = text; next.coreTwist = text; changed = true; }
+    }
+    for (const field of ['pacingStyle', 'castAngle', 'surpriseSlot']) {
         if (typeof update[field] === 'string') {
             const text = cleanLine(update[field], 60);
             if (text) { next[field] = text; changed = true; }
@@ -979,15 +1264,17 @@ export const PROFILE_REVIEW_INSTRUCTIONS = `你同时是 AutoDirector 的「语�
 硬规则：
 1. 证据门槛：画像的每个维度至少要被 behaviorDigest 中 ${PROFILE_EVIDENCE_MIN} 个不同实质轮次支持；证据不足就不要写该字段。单轮行为严禁贴标签。每个字段必须给 evidenceTurns（digest 的 turn 编号数组）与 evidenceNote（简短依据）。
 2. 画像只写可迁移的互动/节奏偏好（行动风格、冲突口味、恋爱口味、爽点回报），禁止写上一张卡的人名、地名、专有桥段名词。globalProfile/globalTaste 是抽象的跨卡上下文。
-3. dismissedGuesses 是玩家划掉过的错误推测：绝不要再次提出相同字段/相同结论。
-4. 优先级：原卡底盘 / authorIntent > 红线与 dislikes > 显式 likes / wish / 已锁定的 customFit > 自动推测画像。绝不因玩家偏好强改原卡题材底色；把偏好翻译成当前卡允许的互动方式。
+2b. preferenceUpdates 必须覆盖四栏（tropes/kinks/style/exclusions），只写客观精炼的虚构题材词条。每个词条必须有 tag/perspective/polarity/evidenceTurns/evidence/note。perspective 只能是 protagonist_active / protagonist_passive / mutual / neutral；polarity 只能是 prefer / avoid。主动截胡/给别人戴绿帽（主角主动方 prefer）与主角被绿/苦主视角（主角承受方 avoid）是两条不同词条，严禁合并；否定/拒绝语境不能学成 prefer。透视/极性锁定是硬要求。
+3. dismissedGuesses 是玩家划掉过的错误推测：绝不要再次提出相同字段/相同结论；pref:<类别>:<tag|perspective|polarity> 同样不得重提。
+4. 优先级：原卡底盘 / authorIntent > 红线与 exclusions/dislikes > 已确认 confirmed 偏好 / 显式 wish / 已锁定的 customFit > 自动推测 inferred 偏好。绝不因玩家偏好强改原卡题材底色；把偏好本土化翻译成当前卡允许的互动方式（纯爱卡里的征服感落成温柔主导，而不是硬塞出轨）。
 5. customFit 必须落到当前卡的势力/规则/道具/人物反差上，并保留 surpriseSlot（约 20%~30% 意外留白）。locked=true 的 customFit 不可改写。
 6. tasteCandidates 只给 0~2 条高置信候选规则，rule <= ${TASTE_RULE_MAX} 字，origin 固定 inferred，并附 evidenceTurns/evidenceNote；它们只会进入后台 feedbackQueue，由蒸馏决定是否入库。
-7. 只输出严格 JSON，不要解释，不要 Markdown。`;
+7. preferenceUpdates 是 v8 四栏学习的主体；每个自动推测词条需要 >=2 个与之同向、来自 behaviorDigest 的 evidenceTurns，evidenceCount 给有效轮次数，evidence 写极短依据；evidence 不足就不写。可输出空数组，但四栏键要保留。
+8. 只输出严格 JSON，不要解释，不要 Markdown。`;
 
-export const PROFILE_REVIEW_SCHEMA_TEXT = `{"profileUpdate":{"agency":{"text":"","evidenceTurns":[1,2],"evidenceNote":""},"conflictPref":null,"romancePref":null,"rewardHook":null},"tasteCandidates":[{"category":"likes|dislikes|stylePref","rule":"","origin":"inferred","evidenceTurns":[1,2],"evidenceNote":""}],"customFitUpdate":{"coreTwist":"","pacingStyle":"","castAngle":"","surpriseSlot":""},"deckTilt":{"cats":["main|bond|world|daily|solo"],"tags":[""],"note":""},"l2":[{"id":"n1","text":""}]}`;
+export const PROFILE_REVIEW_SCHEMA_TEXT = `{"profileUpdate":{"agency":{"text":"","evidenceTurns":[1,2],"evidenceNote":""},"conflictPref":null,"romancePref":null,"rewardHook":null},"preferenceUpdates":{"tropes":[{"tag":"","perspective":"protagonist_active","polarity":"prefer","note":"","evidenceTurns":[1,2],"evidence":"","evidenceCount":2}],"kinks":[],"style":[],"exclusions":[]},"tasteCandidates":[{"category":"likes|dislikes|stylePref","rule":"","origin":"inferred","evidenceTurns":[1,2],"evidenceNote":""}],"customFitUpdate":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":""},"deckTilt":{"cats":["main|bond|world|daily|solo"],"tags":[""],"note":""},"l2":[{"id":"n1","text":""}]}`;
 
-export function profileReviewContextBlock({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent = null, storyBible = null, customFit = null } = {}) {
+export function profileReviewContextBlock({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent = null, storyBible = null, customFit = null, cardTaste = null, globalTaste = null } = {}) {
     const digest = normalizeBehaviorDigest(behaviorDigest);
     const card = normalizePlayProfile(cardProfile);
     const global = normalizePlayProfile(globalProfile);
@@ -997,14 +1284,16 @@ export function profileReviewContextBlock({ behaviorDigest, cardProfile, globalP
     lines.push(`【cardProfile（当前卡推测画像）】\n${JSON.stringify(card)}`);
     lines.push(`【globalProfile（跨卡抽象画像，禁止照搬专名/桥段原文）】\n${JSON.stringify(global)}`);
     lines.push(`【dismissedGuesses（已划掉的错误推测，不得再次写入）】\n${JSON.stringify(dismissed)}`);
+    const tastes = tastePromptBlock({ cardTaste: cardTaste || {}, globalTaste: globalTaste || {} });
+    if (tastes) lines.push(`【当前偏好本（含带 perspective/polarity 的四栏学习；禁止自动覆盖已确认或钉死项）】\n${tastes}`);
     if (authorIntent) lines.push(`【原卡 authorIntent（最高优先级底盘）】\n${JSON.stringify(authorIntent)}`);
     if (storyBible) lines.push(`【storyBible 摘要（优先于玩家偏好；只做翻译，不改题材底色）】\n${JSON.stringify(storyBible).slice(0, 1600)}`);
     if (customFit) lines.push(`【当前 arc.customFit】\n${JSON.stringify(customFit)}`);
     return lines.join('\n\n');
 }
 
-export function buildProfileReviewMessages({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent = null, storyBible = null, customFit = null, manual = false, includeL2 = false } = {}) {
-    const context = profileReviewContextBlock({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent, storyBible, customFit });
+export function buildProfileReviewMessages({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent = null, storyBible = null, customFit = null, manual = false, includeL2 = false, cardTaste = null, globalTaste = null } = {}) {
+    const context = profileReviewContextBlock({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent, storyBible, customFit, cardTaste, globalTaste });
     const systemPrompt = `${PROFILE_REVIEW_INSTRUCTIONS}\n输出 schema：${PROFILE_REVIEW_SCHEMA_TEXT}\n${includeL2 ? '本次是手动“立即分析并调优”，可在 l2 中输出 2~3 个当前幕未锁定节点；否则 l2 可省略或为空数组。' : '只需输出 profileUpdate / tasteCandidates / customFitUpdate（可选）/ deckTilt（可选）；除非 prompt 要求，不输出 l2。'}`;
     const prompt = `${context}\n\n【任务】${manual ? '玩家手动要求立即分析喜好并调优后续剧情。' : '在阅读间隙做一次低频走势复盘，只在有足够证据时更新画像。'}只输出 JSON。`;
     return { systemPrompt, prompt };
@@ -1038,6 +1327,19 @@ export function positiveStyleRules(cardTaste, globalTaste, max = 2) {
             if (out.length >= max) return out;
         }
     }
+    // v8 learner: positive narrative-style preferences are also safe anchors.
+    for (const layer of [card, global]) {
+        const items = [...layer.style].filter((r) => r.polarity === 'prefer').sort((a, b) => Number(b.pinned) - Number(a.pinned));
+        for (const item of items) {
+            const rule = isPositiveStyleRule(item.tag) ? (item.note ? `${item.tag}：${item.note}` : item.tag) : '';
+            if (!rule) continue;
+            const key = ruleKey(rule);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push(rule);
+            if (out.length >= max) return out;
+        }
+    }
     return out;
 }
 
@@ -1050,14 +1352,18 @@ export function tastePromptBlock({ cardTaste, globalTaste } = {}, { includeGloba
         .filter((cat) => layer[cat].length)
         .map((cat) => `  ${TASTE_CATEGORY_LABELS[cat]}：${layer[cat].map((r) => `${r.rule}${r.origin === 'inferred' ? '[推测]' : ''}${r.pinned ? '（已钉死）' : ''}`).join('；')}`)
         .join('\n');
-    const cardText = describe(card);
+    const describePrefs = (layer) => PREFERENCE_CATEGORIES
+        .filter((cat) => layer[cat].length)
+        .map((cat) => `  ${PREFERENCE_LABELS[cat]}：${layer[cat].map((r) => `${r.tag}（${PERSPECTIVE_LABELS[r.perspective] || r.perspective}${r.polarity === 'avoid' ? '·排除' : ''}${r.status === 'inferred' ? '·推测' : ''}${r.pinned ? '·已钉死' : ''}）`).join('；')}`)
+        .join('\n');
+    const cardText = [describe(card), describePrefs(card)].filter(Boolean).join('\n');
     if (cardText) lines.push(`【个人口味本 · 当前卡】\n${cardText}`);
     if (includeGlobal) {
-        const globalText = describe(global);
+        const globalText = [describe(global), describePrefs(global)].filter(Boolean).join('\n');
         if (globalText) lines.push(`【个人口味本 · 全局】\n${globalText}`);
     }
     if (!lines.length) return '';
-    return `${lines.join('\n')}\n（口味本仅用于后台挑选模具、事件牌与选项；dislikes 与 redlines 同级，绝不可把 dislikes 原文写进 cue、choices 或 offscreen。stylePref 只可影响文风，不得替代用户决策。）`;
+    return `${lines.join('\n')}\n（口味本仅用于后台挑选模具、事件牌与选项；现为当前版本。exclusions/dislikes 与 redlines 同级，绝不可把其原文写进 cue、choices 或 offscreen。style/stylePref 只可影响文风，不得替代用户决策。推测词条与视角必须保持：protagonist_active/prefer（例如主动截胡/给别人戴绿帽）与 protagonist_passive/avoid（例如主角被绿）不是同一件事，严禁合并或改写。）`;
 }
 
 export function buildTasteDistillMessages({ cardTaste, globalTaste, feedbackQueue } = {}) {
@@ -1145,6 +1451,27 @@ function validateImportedLayer(raw, categoryLabel) {
             const key = ruleKey(rule);
             if (key && seen.has(key)) errors.push(`${categoryLabel}.${cat}[${i}] 规则重复`);
             if (key) seen.add(key);
+        });
+    }
+    for (const cat of PREFERENCE_CATEGORIES) {
+        if (raw[cat] === undefined) continue; // older backups are still accepted
+        if (!Array.isArray(raw[cat])) { errors.push(`${categoryLabel}.${cat} 必须是数组`); continue; }
+        if (raw[cat].length > PREFERENCE_LIMITS[cat]) errors.push(`${categoryLabel}.${cat} 超过上限 ${PREFERENCE_LIMITS[cat]}`);
+        const seen = new Set();
+        raw[cat].forEach((item, i) => {
+            if (!isPlainObject(item)) { errors.push(`${categoryLabel}.${cat}[${i}] 必须是对象`); return; }
+            if (typeof item.tag !== 'string' || !item.tag.trim()) { errors.push(`${categoryLabel}.${cat}[${i}].tag 不能为空`); return; }
+            if (Array.from(item.tag.trim()).length > PREFERENCE_TAG_MAX) errors.push(`${categoryLabel}.${cat}[${i}].tag 超过 ${PREFERENCE_TAG_MAX} 字`);
+            if (item.note !== undefined && (typeof item.note !== 'string' || Array.from(item.note).length > PREFERENCE_NOTE_MAX)) errors.push(`${categoryLabel}.${cat}[${i}].note 不合法`);
+            if (item.perspective !== undefined && !PERSPECTIVES.includes(item.perspective)) errors.push(`${categoryLabel}.${cat}[${i}].perspective 不合法`);
+            if (item.polarity !== undefined && !POLARITIES.includes(item.polarity)) errors.push(`${categoryLabel}.${cat}[${i}].polarity 不合法`);
+            if (item.status !== undefined && !PREFERENCE_STATUSES.includes(item.status)) errors.push(`${categoryLabel}.${cat}[${i}].status 不合法`);
+            if (item.pinned !== undefined && typeof item.pinned !== 'boolean') errors.push(`${categoryLabel}.${cat}[${i}].pinned 必须是 boolean`);
+            if (item.isNew !== undefined && typeof item.isNew !== 'boolean') errors.push(`${categoryLabel}.${cat}[${i}].isNew 必须是 boolean`);
+            if (item.id !== undefined && !validId(item.id)) errors.push(`${categoryLabel}.${cat}[${i}].id 不合法`);
+            const key = preferenceKey(item);
+            if (seen.has(key)) errors.push(`${categoryLabel}.${cat}[${i}] 词条重复`);
+            seen.add(key);
         });
     }
     if (errors.length) return { ok: false, errors, layer: null };

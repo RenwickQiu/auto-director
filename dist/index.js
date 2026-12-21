@@ -18,13 +18,21 @@ const __ad_modules = {
 
     const TASTE_CATEGORIES = Object.freeze(['likes', 'dislikes', 'stylePref']);
     const TASTE_LIMITS = Object.freeze({ likes: 10, dislikes: 10, stylePref: 6 });
+    const PREFERENCE_CATEGORIES = Object.freeze(['tropes', 'kinks', 'style', 'exclusions']);
+    const PREFERENCE_LIMITS = Object.freeze({ tropes: 8, kinks: 10, style: 6, exclusions: 10 });
+    const PERSPECTIVES = Object.freeze(['protagonist_active', 'protagonist_passive', 'mutual', 'neutral']);
+    const POLARITIES = Object.freeze(['prefer', 'avoid']);
+    const PREFERENCE_STATUSES = Object.freeze(['inferred', 'confirmed']);
+    const PREFERENCE_TAG_MAX = 16;
+    const PREFERENCE_NOTE_MAX = 40;
+    const PREFERENCE_ID_PREFIX = Object.freeze({ tropes: 'tr', kinks: 'kk', style: 'sy', exclusions: 'ex' });
     const TASTE_RULE_MAX = 28;
     const FEEDBACK_QUEUE_MAX = 12;
-    const DISTILL_THRESHOLD = 5;
+    const DISTILL_THRESHOLD = 4;
     const FEEDBACK_NOTE_MAX = 160;
     const FEEDBACK_BEFORE_AFTER_MAX = 120;
     const FEEDBACK_SLICE_MAX = 80;
-    const TASTE_ID_PREFIX = Object.freeze({ likes: 'tk', dislikes: 'td', stylePref: 'ts' });
+    const TASTE_ID_PREFIX = Object.freeze({ likes: 'tk', dislikes: 'td', stylePref: 'ts', tropes: 'tr', kinks: 'kk', style: 'sy', exclusions: 'ex' });
     const TASTE_CATEGORY_LABELS = Object.freeze({ likes: '喜欢', dislikes: '不喜欢', stylePref: '文风偏好' });
 
     const TASTE_BUNDLE_FORMAT = 'auto-director-taste';
@@ -100,7 +108,7 @@ const __ad_modules = {
         const used = new Set();
         for (const t of tastes) {
             if (!t || typeof t !== 'object') continue;
-            for (const cat of TASTE_CATEGORIES) {
+            for (const cat of [...TASTE_CATEGORIES, ...PREFERENCE_CATEGORIES]) {
                 for (const item of Array.isArray(t[cat]) ? t[cat] : []) {
                     if (item && validId(item.id)) used.add(item.id);
                 }
@@ -123,7 +131,10 @@ const __ad_modules = {
     /* ------------------------------------------------------------------ */
 
     function emptyTaste() {
-        return { likes: [], dislikes: [], stylePref: [] };
+        return {
+            likes: [], dislikes: [], stylePref: [],
+            tropes: [], kinks: [], style: [], exclusions: [],
+        };
     }
 
     /**
@@ -156,6 +167,40 @@ const __ad_modules = {
                 items.push({ id, rule, pinned, isNew, origin });
             }
             // Hard cap: pinned rules are kept first, then the earliest remaining rules.
+            const pinnedItems = items.filter((i) => i.pinned);
+            const otherItems = items.filter((i) => !i.pinned);
+            out[cat] = [...pinnedItems, ...otherItems].slice(0, limit);
+        }
+
+        // v8 learned preferences: perspective+polarity are part of identity, so
+        // "protagonist_active/prefer" and "protagonist_passive/avoid" never merge.
+        for (const cat of PREFERENCE_CATEGORIES) {
+            const limit = PREFERENCE_LIMITS[cat];
+            const items = [];
+            const seen = new Set();
+            for (const rawItem of Array.isArray(r[cat]) ? r[cat] : []) {
+                const item = typeof rawItem === 'string' ? { tag: rawItem } : rawItem;
+                if (!isPlainObject(item)) continue;
+                const tag = cleanLine(item.tag, PREFERENCE_TAG_MAX);
+                if (!tag) continue;
+                const perspective = PERSPECTIVES.includes(item.perspective) ? item.perspective : 'neutral';
+                const polarity = POLARITIES.includes(item.polarity) ? item.polarity : (cat === 'exclusions' ? 'avoid' : 'prefer');
+                const key = `${ruleKey(tag)}|${perspective}|${polarity}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                let id = validId(item.id) && !usedIds.has(item.id) ? item.id : '';
+                if (!id) id = nextRuleId(cat, usedIds);
+                else usedIds.add(id);
+                items.push({
+                    id, tag, perspective, polarity,
+                    note: cleanLine(item.note, PREFERENCE_NOTE_MAX),
+                    status: item.status === 'confirmed' ? 'confirmed' : 'inferred',
+                    evidenceCount: Math.max(0, Math.min(99, Math.round(Number(item.evidenceCount) || 0))),
+                    evidence: cleanLine(item.evidence, 120),
+                    pinned: item.pinned === true,
+                    isNew: item.isNew === true,
+                });
+            }
             const pinnedItems = items.filter((i) => i.pinned);
             const otherItems = items.filter((i) => !i.pinned);
             out[cat] = [...pinnedItems, ...otherItems].slice(0, limit);
@@ -378,6 +423,219 @@ const __ad_modules = {
         gList.push({ id: newId, rule: rule.rule, pinned: rule.pinned, isNew: rule.isNew, origin: rule.origin });
         list.splice(idx, 1);
         return { ok: true, alreadyGlobal: false, cardTaste: normalizeTaste(card), globalTaste: normalizeTaste(global), promotedId: newId };
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* v8 perspective-aware preference model                               */
+    /* ------------------------------------------------------------------ */
+
+    const PREFERENCE_LABELS = Object.freeze({ tropes: '题材与关系', kinks: '情趣与玩法', style: '叙事风格', exclusions: '排除项' });
+    const PERSPECTIVE_LABELS = Object.freeze({
+        protagonist_active: '主角主动方', protagonist_passive: '主角承受方', mutual: '双向平等', neutral: '视角无关',
+    });
+
+    function preferenceKey(item) {
+        const i = isPlainObject(item) ? item : {};
+        return `${ruleKey(i.tag || '')}|${i.perspective || 'neutral'}|${i.polarity || 'prefer'}`;
+    }
+
+    function preferenceDismissKey(category, item) {
+        return `pref:${category}:${preferenceKey(item)}`;
+    }
+
+    function isDismissedPreference(dismissedRaw, category, item) {
+        const key = preferenceDismissKey(category, item);
+        const bare = preferenceKey(item);
+        for (const entry of normalizeDismissedGuesses(dismissedRaw)) {
+            if (entry === key || entry === bare) return true;
+            if (entry.startsWith(`pref:${category}:`)) {
+                const body = entry.slice(`pref:${category}:`.length);
+                if (body === bare) return true;
+            }
+        }
+        return false;
+    }
+
+    function acceptedPreferenceEvidence(raw, digest, source) {
+        if (source === 'manual') return { ok: true, turns: [], count: Math.max(0, Number(raw.evidenceCount) || 0) };
+        const validTurns = new Set(normalizeBehaviorDigest(digest).map((r) => r.turn));
+        const turns = [...new Set((Array.isArray(raw.evidenceTurns) ? raw.evidenceTurns : [])
+            .map(Number).filter((n) => Number.isInteger(n) && validTurns.has(n)))];
+        return { ok: turns.length >= 2, turns, count: turns.length };
+    }
+
+    /**
+     * Apply LLM/user-driven preference updates to one taste layer. Identity is
+     * (tag, perspective, polarity); active "cuckold others" and passive "be
+     * cuckolded" can therefore coexist and never overwrite each other.
+     */
+    function applyPreferenceUpdates(tasteRaw, updatesRaw, { digest = [], dismissedGuesses = [], source = 'inferred' } = {}) {
+        const taste = normalizeTaste(tasteRaw);
+        const update = isPlainObject(updatesRaw) ? updatesRaw : {};
+        const accepted = [];
+        const rejected = [];
+        const dismissed = normalizeDismissedGuesses(dismissedGuesses);
+        const usedIds = collectIds(taste);
+        for (const cat of PREFERENCE_CATEGORIES) {
+            if (!Array.isArray(update[cat])) continue;
+            const list = taste[cat];
+            const limit = PREFERENCE_LIMITS[cat];
+            for (const rawItem of update[cat]) {
+                const raw = typeof rawItem === 'string' ? { tag: rawItem } : rawItem;
+                if (!isPlainObject(raw)) { rejected.push({ category: cat, reason: 'bad-shape' }); continue; }
+                const tag = cleanLine(raw.tag, PREFERENCE_TAG_MAX);
+                if (!tag) { rejected.push({ category: cat, reason: 'empty-tag' }); continue; }
+                const perspective = PERSPECTIVES.includes(raw.perspective) ? raw.perspective : 'neutral';
+                const polarity = POLARITIES.includes(raw.polarity) ? raw.polarity : (cat === 'exclusions' ? 'avoid' : 'prefer');
+                const itemIdentity = { tag, perspective, polarity };
+                if (isDismissedPreference(dismissed, cat, itemIdentity)) { rejected.push({ category: cat, tag, reason: 'dismissed' }); continue; }
+                const evidence = acceptedPreferenceEvidence(raw, digest, source);
+                const note = cleanLine(raw.note, PREFERENCE_NOTE_MAX);
+                const evidenceText = cleanLine(raw.evidence, 120);
+                const idx = list.findIndex((r) => preferenceKey(r) === preferenceKey(itemIdentity));
+                const existing = idx >= 0 ? list[idx] : null;
+                if (!evidence.ok) { rejected.push({ category: cat, tag, reason: 'insufficient-evidence', count: evidence.turns.length }); continue; }
+                if (existing?.pinned) { rejected.push({ category: cat, tag, reason: 'pinned' }); continue; }
+                if (existing?.status === 'confirmed' && source !== 'manual') {
+                    // Confirmed preferences are user-owned; inference may only add evidence, not relabel.
+                    list[idx] = {
+                        ...existing,
+                        evidenceCount: Math.max(existing.evidenceCount, evidence.count),
+                        evidence: evidenceText || existing.evidence,
+                    };
+                    accepted.push({ category: cat, id: existing.id, tag, op: 'evidence' });
+                    continue;
+                }
+                if (existing) {
+                    list[idx] = {
+                        ...existing, note: note || existing.note, status: source === 'manual' ? 'confirmed' : 'inferred',
+                        evidenceCount: Math.max(existing.evidenceCount, evidence.count),
+                        evidence: evidenceText || existing.evidence, isNew: true,
+                    };
+                    accepted.push({ category: cat, id: existing.id, tag, op: 'update' });
+                    continue;
+                }
+                if (list.length >= limit && list.every((r) => r.pinned)) {
+                    rejected.push({ category: cat, tag, reason: 'cap-pinned' });
+                    continue;
+                }
+                let id = validId(raw.id) && !usedIds.has(raw.id) ? raw.id : '';
+                if (!id) id = nextRuleId(cat, usedIds);
+                else usedIds.add(id);
+                list.push({
+                    id, tag, perspective, polarity, note,
+                    status: source === 'manual' ? 'confirmed' : 'inferred',
+                    evidenceCount: evidence.count, evidence: evidenceText,
+                    pinned: source === 'manual' ? raw.pinned === true : false,
+                    isNew: source !== 'manual',
+                });
+                accepted.push({ category: cat, id, tag, op: 'add' });
+            }
+            // Hard cap: pinned survive first; auto-inferred unpinned are evicted oldest-first.
+            while (list.length > limit) {
+                const idx = list.findIndex((r) => !r.pinned && r.status === 'inferred');
+                if (idx < 0) break;
+                list.splice(idx, 1);
+            }
+            while (list.length > limit) {
+                const idx = list.findIndex((r) => !r.pinned);
+                if (idx < 0) break;
+                list.splice(idx, 1);
+            }
+            if (list.length > limit) list.length = limit;
+        }
+        return { taste: normalizeTaste(taste), accepted, rejected };
+    }
+
+    function manualAddPreference(tasteRaw, category, rawItem) {
+        if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, reason: 'bad-category', taste: normalizeTaste(tasteRaw) };
+        const raw = isPlainObject(rawItem) ? rawItem : { tag: rawItem };
+        const tag = cleanLine(raw.tag, PREFERENCE_TAG_MAX);
+        if (!tag) return { ok: false, reason: 'empty-tag', taste: normalizeTaste(tasteRaw) };
+        const perspective = PERSPECTIVES.includes(raw.perspective) ? raw.perspective : 'neutral';
+        const polarity = POLARITIES.includes(raw.polarity) ? raw.polarity : (category === 'exclusions' ? 'avoid' : 'prefer');
+        const base = normalizeTaste(tasteRaw);
+        const existing = base[category].find((r) => preferenceKey(r) === preferenceKey({ tag, perspective, polarity }));
+        if (existing) return { ok: true, existing: true, taste: base, id: existing.id };
+        if (base[category].length >= PREFERENCE_LIMITS[category] && base[category].every((r) => r.pinned)) return { ok: false, reason: 'cap-pinned', taste: base };
+        const result = applyPreferenceUpdates(base, { [category]: [{ ...raw, tag, perspective, polarity }] }, { source: 'manual' });
+        return { ok: result.accepted.length > 0, taste: result.taste, id: result.accepted[0]?.id };
+    }
+
+    function confirmPreference(tasteRaw, category, id) {
+        const taste = normalizeTaste(tasteRaw);
+        if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, taste };
+        const item = taste[category].find((r) => r.id === id);
+        if (!item) return { ok: false, taste };
+        item.status = 'confirmed';
+        item.isNew = false;
+        return { ok: true, taste: normalizeTaste(taste) };
+    }
+
+    function deletePreference(tasteRaw, category, id) {
+        const taste = normalizeTaste(tasteRaw);
+        if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, taste };
+        const idx = taste[category].findIndex((r) => r.id === id);
+        if (idx < 0) return { ok: false, taste };
+        taste[category].splice(idx, 1);
+        return { ok: true, taste: normalizeTaste(taste) };
+    }
+
+    function togglePreferencePinned(tasteRaw, category, id, pinned = null) {
+        const taste = normalizeTaste(tasteRaw);
+        if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, taste };
+        const item = taste[category].find((r) => r.id === id);
+        if (!item) return { ok: false, taste };
+        item.pinned = pinned === null ? !item.pinned : pinned === true;
+        if (item.pinned) item.isNew = false;
+        return { ok: true, taste: normalizeTaste(taste), pinned: item.pinned };
+    }
+
+    function dismissPreference(tasteRaw, category, id, dismissedRaw = []) {
+        const taste = normalizeTaste(tasteRaw);
+        if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, taste, dismissedGuesses: normalizeDismissedGuesses(dismissedRaw) };
+        const item = taste[category].find((r) => r.id === id);
+        if (!item) return { ok: false, taste, dismissedGuesses: normalizeDismissedGuesses(dismissedRaw) };
+        taste[category] = taste[category].filter((r) => r.id !== id);
+        const dismissed = normalizeDismissedGuesses([...normalizeDismissedGuesses(dismissedRaw), preferenceDismissKey(category, item)]);
+        return { ok: true, taste: normalizeTaste(taste), dismissedGuesses: dismissed };
+    }
+
+    function promotePreferenceToGlobal({ cardTaste: cardRaw, globalTaste: globalRaw, category, id } = {}) {
+        const card = normalizeTaste(cardRaw);
+        const global = normalizeTaste(globalRaw);
+        if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, reason: 'bad-category', cardTaste: card, globalTaste: global };
+        const idx = card[category].findIndex((r) => r.id === id);
+        if (idx < 0) return { ok: false, reason: 'not-found', cardTaste: card, globalTaste: global };
+        const item = card[category][idx];
+        const existing = global[category].find((r) => preferenceKey(r) === preferenceKey(item));
+        if (!existing && global[category].length >= PREFERENCE_LIMITS[category]) {
+            return { ok: false, reason: 'global-full', cardTaste: card, globalTaste: global };
+        }
+        if (existing) {
+            card[category].splice(idx, 1);
+            return { ok: true, alreadyGlobal: true, cardTaste: normalizeTaste(card), globalTaste: normalizeTaste(global) };
+        }
+        const used = collectIds(global);
+        let newId = validId(item.id) && !used.has(item.id) ? item.id : '';
+        if (!newId) newId = nextRuleId(category, used);
+        global[category].push({ ...item, id: newId, isNew: false });
+        card[category].splice(idx, 1);
+        return { ok: true, alreadyGlobal: false, cardTaste: normalizeTaste(card), globalTaste: normalizeTaste(global), promotedId: newId };
+    }
+
+    function preferenceStyleRules(tasteRaw) {
+        const t = normalizeTaste(tasteRaw);
+        return t.style.filter((r) => r.polarity === 'prefer').map((r) => (r.note ? `${r.tag}：${r.note}` : r.tag));
+    }
+
+    function preferenceExclusionTerms(tasteRaw) {
+        const t = normalizeTaste(tasteRaw);
+        const terms = [];
+        for (const cat of ['tropes', 'kinks', 'exclusions']) {
+            for (const r of t[cat]) if (r.polarity === 'avoid' || cat === 'exclusions') terms.push(r.tag);
+        }
+        return [...new Set(terms.filter(Boolean))];
     }
 
     /* ------------------------------------------------------------------ */
@@ -842,7 +1100,7 @@ const __ad_modules = {
         return { profile: normalizePlayProfile(base), accepted, rejected, evidenceCount: base.evidenceCount };
     }
 
-    function applyProfileReview({ cardProfile, behaviorDigest, dismissedGuesses, review, feedbackQueue } = {}) {
+    function applyProfileReview({ cardProfile, behaviorDigest, dismissedGuesses, review, feedbackQueue, cardTaste = null } = {}) {
         const profileResult = applyProfileUpdate({
             profile: cardProfile, update: isPlainObject(review?.profileUpdate) ? review.profileUpdate : {}, digest: behaviorDigest, dismissedGuesses,
         });
@@ -858,7 +1116,21 @@ const __ad_modules = {
                 candidates.push(res.entry);
             }
         }
-        return { profile: profileResult.profile, accepted: profileResult.accepted, rejected: profileResult.rejected, feedbackQueue: queue, candidates };
+        let taste = normalizeTaste(cardTaste);
+        let acceptedPreferences = [];
+        let rejectedPreferences = [];
+        if (isPlainObject(review?.preferenceUpdates)) {
+            const pref = applyPreferenceUpdates(taste, review.preferenceUpdates, {
+                digest: behaviorDigest, dismissedGuesses, source: 'inferred',
+            });
+            taste = pref.taste;
+            acceptedPreferences = pref.accepted;
+            rejectedPreferences = pref.rejected;
+        }
+        return {
+            profile: profileResult.profile, accepted: profileResult.accepted, rejected: profileResult.rejected,
+            feedbackQueue: queue, candidates, taste, acceptedPreferences, rejectedPreferences,
+        };
     }
 
     /**
@@ -866,7 +1138,7 @@ const __ad_modules = {
      * and preserves the digest, counter and queue. Only a completed review consumes
      * the evidence window.
      */
-    function commitProfileReview({ cardProfile, behaviorDigest, turnsSinceProfile = 0, dismissedGuesses, review, feedbackQueue } = {}) {
+    function commitProfileReview({ cardProfile, behaviorDigest, turnsSinceProfile = 0, dismissedGuesses, review, feedbackQueue, cardTaste = null } = {}) {
         if (!isPlainObject(review)) {
             return {
                 ok: false,
@@ -874,13 +1146,16 @@ const __ad_modules = {
                 behaviorDigest: normalizeBehaviorDigest(behaviorDigest),
                 turnsSinceProfile: Math.max(0, Number(turnsSinceProfile) || 0),
                 feedbackQueue: normalizeFeedbackQueue(feedbackQueue),
-                accepted: [], rejected: [], candidates: [],
+                taste: normalizeTaste(cardTaste),
+                accepted: [], rejected: [], candidates: [], acceptedPreferences: [], rejectedPreferences: [],
             };
         }
-        const applied = applyProfileReview({ cardProfile, behaviorDigest, dismissedGuesses, review, feedbackQueue });
+        const applied = applyProfileReview({ cardProfile, behaviorDigest, dismissedGuesses, review, feedbackQueue, cardTaste });
         return {
             ok: true, cardProfile: applied.profile, behaviorDigest: [], turnsSinceProfile: 0,
-            feedbackQueue: applied.feedbackQueue, accepted: applied.accepted, rejected: applied.rejected, candidates: applied.candidates,
+            feedbackQueue: applied.feedbackQueue, taste: applied.taste,
+            accepted: applied.accepted, rejected: applied.rejected, candidates: applied.candidates,
+            acceptedPreferences: applied.acceptedPreferences, rejectedPreferences: applied.rejectedPreferences,
         };
     }
 
@@ -889,21 +1164,26 @@ const __ad_modules = {
     /* ------------------------------------------------------------------ */
 
     function emptyCustomFit() {
-        return { coreTwist: '', pacingStyle: '', castAngle: '', surpriseSlot: '', locked: false };
+        return { tropeBlend: '', coreTwist: '', pacingStyle: '', castAngle: '', surpriseSlot: '', locked: false };
     }
 
     function normalizeCustomFit(raw) {
         const r = isPlainObject(raw) ? raw : {};
         const out = emptyCustomFit();
         out.locked = r.locked === true;
-        const otherFields = ['coreTwist', 'pacingStyle', 'castAngle'];
-        const hasOther = otherFields.some((f) => cleanLine(r[f], 1));
+        const otherFields = ['tropeBlend', 'pacingStyle', 'castAngle'];
+        const blend = cleanLine(r.tropeBlend ?? r.coreTwist, 60);
+        const hasOther = !!blend || otherFields.some((f) => cleanLine(r[f], 1)) || cleanLine(r.coreTwist, 1);
         // Reserve the surprise slot first so it can never be squeezed out by the
         // other three fields; it is mandatory whenever a customFit exists.
         let surprise = cleanLine(r.surpriseSlot, 60);
         if (hasOther && !surprise) surprise = DEFAULT_SURPRISE_SLOT;
         let remaining = CUSTOM_FIT_MAX - Array.from(surprise).length;
-        for (const field of otherFields) {
+        const blendText = cleanLine(blend, Math.min(60, Math.max(0, remaining)));
+        out.tropeBlend = blendText;
+        out.coreTwist = blendText; // legacy alias used by older hosts/snapshots
+        remaining -= Array.from(blendText).length;
+        for (const field of ['pacingStyle', 'castAngle']) {
             const text = cleanLine(r[field], Math.min(60, Math.max(0, remaining)));
             out[field] = text;
             remaining -= Array.from(text).length;
@@ -919,7 +1199,12 @@ const __ad_modules = {
         if (current.locked) return { ok: false, reason: 'locked', customFit: current };
         const next = { ...current };
         let changed = false;
-        for (const field of ['coreTwist', 'pacingStyle', 'castAngle', 'surpriseSlot']) {
+        const blend = update.tropeBlend ?? update.coreTwist;
+        if (typeof blend === 'string') {
+            const text = cleanLine(blend, 60);
+            if (text) { next.tropeBlend = text; next.coreTwist = text; changed = true; }
+        }
+        for (const field of ['pacingStyle', 'castAngle', 'surpriseSlot']) {
             if (typeof update[field] === 'string') {
                 const text = cleanLine(update[field], 60);
                 if (text) { next[field] = text; changed = true; }
@@ -988,15 +1273,17 @@ const __ad_modules = {
     硬规则：
     1. 证据门槛：画像的每个维度至少要被 behaviorDigest 中 ${PROFILE_EVIDENCE_MIN} 个不同实质轮次支持；证据不足就不要写该字段。单轮行为严禁贴标签。每个字段必须给 evidenceTurns（digest 的 turn 编号数组）与 evidenceNote（简短依据）。
     2. 画像只写可迁移的互动/节奏偏好（行动风格、冲突口味、恋爱口味、爽点回报），禁止写上一张卡的人名、地名、专有桥段名词。globalProfile/globalTaste 是抽象的跨卡上下文。
-    3. dismissedGuesses 是玩家划掉过的错误推测：绝不要再次提出相同字段/相同结论。
-    4. 优先级：原卡底盘 / authorIntent > 红线与 dislikes > 显式 likes / wish / 已锁定的 customFit > 自动推测画像。绝不因玩家偏好强改原卡题材底色；把偏好翻译成当前卡允许的互动方式。
+    2b. preferenceUpdates 必须覆盖四栏（tropes/kinks/style/exclusions），只写客观精炼的虚构题材词条。每个词条必须有 tag/perspective/polarity/evidenceTurns/evidence/note。perspective 只能是 protagonist_active / protagonist_passive / mutual / neutral；polarity 只能是 prefer / avoid。主动截胡/给别人戴绿帽（主角主动方 prefer）与主角被绿/苦主视角（主角承受方 avoid）是两条不同词条，严禁合并；否定/拒绝语境不能学成 prefer。透视/极性锁定是硬要求。
+    3. dismissedGuesses 是玩家划掉过的错误推测：绝不要再次提出相同字段/相同结论；pref:<类别>:<tag|perspective|polarity> 同样不得重提。
+    4. 优先级：原卡底盘 / authorIntent > 红线与 exclusions/dislikes > 已确认 confirmed 偏好 / 显式 wish / 已锁定的 customFit > 自动推测 inferred 偏好。绝不因玩家偏好强改原卡题材底色；把偏好本土化翻译成当前卡允许的互动方式（纯爱卡里的征服感落成温柔主导，而不是硬塞出轨）。
     5. customFit 必须落到当前卡的势力/规则/道具/人物反差上，并保留 surpriseSlot（约 20%~30% 意外留白）。locked=true 的 customFit 不可改写。
     6. tasteCandidates 只给 0~2 条高置信候选规则，rule <= ${TASTE_RULE_MAX} 字，origin 固定 inferred，并附 evidenceTurns/evidenceNote；它们只会进入后台 feedbackQueue，由蒸馏决定是否入库。
-    7. 只输出严格 JSON，不要解释，不要 Markdown。`;
+    7. preferenceUpdates 是 v8 四栏学习的主体；每个自动推测词条需要 >=2 个与之同向、来自 behaviorDigest 的 evidenceTurns，evidenceCount 给有效轮次数，evidence 写极短依据；evidence 不足就不写。可输出空数组，但四栏键要保留。
+    8. 只输出严格 JSON，不要解释，不要 Markdown。`;
 
-    const PROFILE_REVIEW_SCHEMA_TEXT = `{"profileUpdate":{"agency":{"text":"","evidenceTurns":[1,2],"evidenceNote":""},"conflictPref":null,"romancePref":null,"rewardHook":null},"tasteCandidates":[{"category":"likes|dislikes|stylePref","rule":"","origin":"inferred","evidenceTurns":[1,2],"evidenceNote":""}],"customFitUpdate":{"coreTwist":"","pacingStyle":"","castAngle":"","surpriseSlot":""},"deckTilt":{"cats":["main|bond|world|daily|solo"],"tags":[""],"note":""},"l2":[{"id":"n1","text":""}]}`;
+    const PROFILE_REVIEW_SCHEMA_TEXT = `{"profileUpdate":{"agency":{"text":"","evidenceTurns":[1,2],"evidenceNote":""},"conflictPref":null,"romancePref":null,"rewardHook":null},"preferenceUpdates":{"tropes":[{"tag":"","perspective":"protagonist_active","polarity":"prefer","note":"","evidenceTurns":[1,2],"evidence":"","evidenceCount":2}],"kinks":[],"style":[],"exclusions":[]},"tasteCandidates":[{"category":"likes|dislikes|stylePref","rule":"","origin":"inferred","evidenceTurns":[1,2],"evidenceNote":""}],"customFitUpdate":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":""},"deckTilt":{"cats":["main|bond|world|daily|solo"],"tags":[""],"note":""},"l2":[{"id":"n1","text":""}]}`;
 
-    function profileReviewContextBlock({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent = null, storyBible = null, customFit = null } = {}) {
+    function profileReviewContextBlock({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent = null, storyBible = null, customFit = null, cardTaste = null, globalTaste = null } = {}) {
         const digest = normalizeBehaviorDigest(behaviorDigest);
         const card = normalizePlayProfile(cardProfile);
         const global = normalizePlayProfile(globalProfile);
@@ -1006,14 +1293,16 @@ const __ad_modules = {
         lines.push(`【cardProfile（当前卡推测画像）】\n${JSON.stringify(card)}`);
         lines.push(`【globalProfile（跨卡抽象画像，禁止照搬专名/桥段原文）】\n${JSON.stringify(global)}`);
         lines.push(`【dismissedGuesses（已划掉的错误推测，不得再次写入）】\n${JSON.stringify(dismissed)}`);
+        const tastes = tastePromptBlock({ cardTaste: cardTaste || {}, globalTaste: globalTaste || {} });
+        if (tastes) lines.push(`【当前偏好本（含带 perspective/polarity 的四栏学习；禁止自动覆盖已确认或钉死项）】\n${tastes}`);
         if (authorIntent) lines.push(`【原卡 authorIntent（最高优先级底盘）】\n${JSON.stringify(authorIntent)}`);
         if (storyBible) lines.push(`【storyBible 摘要（优先于玩家偏好；只做翻译，不改题材底色）】\n${JSON.stringify(storyBible).slice(0, 1600)}`);
         if (customFit) lines.push(`【当前 arc.customFit】\n${JSON.stringify(customFit)}`);
         return lines.join('\n\n');
     }
 
-    function buildProfileReviewMessages({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent = null, storyBible = null, customFit = null, manual = false, includeL2 = false } = {}) {
-        const context = profileReviewContextBlock({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent, storyBible, customFit });
+    function buildProfileReviewMessages({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent = null, storyBible = null, customFit = null, manual = false, includeL2 = false, cardTaste = null, globalTaste = null } = {}) {
+        const context = profileReviewContextBlock({ behaviorDigest, cardProfile, globalProfile, dismissedGuesses, authorIntent, storyBible, customFit, cardTaste, globalTaste });
         const systemPrompt = `${PROFILE_REVIEW_INSTRUCTIONS}\n输出 schema：${PROFILE_REVIEW_SCHEMA_TEXT}\n${includeL2 ? '本次是手动“立即分析并调优”，可在 l2 中输出 2~3 个当前幕未锁定节点；否则 l2 可省略或为空数组。' : '只需输出 profileUpdate / tasteCandidates / customFitUpdate（可选）/ deckTilt（可选）；除非 prompt 要求，不输出 l2。'}`;
         const prompt = `${context}\n\n【任务】${manual ? '玩家手动要求立即分析喜好并调优后续剧情。' : '在阅读间隙做一次低频走势复盘，只在有足够证据时更新画像。'}只输出 JSON。`;
         return { systemPrompt, prompt };
@@ -1047,6 +1336,19 @@ const __ad_modules = {
                 if (out.length >= max) return out;
             }
         }
+        // v8 learner: positive narrative-style preferences are also safe anchors.
+        for (const layer of [card, global]) {
+            const items = [...layer.style].filter((r) => r.polarity === 'prefer').sort((a, b) => Number(b.pinned) - Number(a.pinned));
+            for (const item of items) {
+                const rule = isPositiveStyleRule(item.tag) ? (item.note ? `${item.tag}：${item.note}` : item.tag) : '';
+                if (!rule) continue;
+                const key = ruleKey(rule);
+                if (seen.has(key)) continue;
+                seen.add(key);
+                out.push(rule);
+                if (out.length >= max) return out;
+            }
+        }
         return out;
     }
 
@@ -1059,14 +1361,18 @@ const __ad_modules = {
             .filter((cat) => layer[cat].length)
             .map((cat) => `  ${TASTE_CATEGORY_LABELS[cat]}：${layer[cat].map((r) => `${r.rule}${r.origin === 'inferred' ? '[推测]' : ''}${r.pinned ? '（已钉死）' : ''}`).join('；')}`)
             .join('\n');
-        const cardText = describe(card);
+        const describePrefs = (layer) => PREFERENCE_CATEGORIES
+            .filter((cat) => layer[cat].length)
+            .map((cat) => `  ${PREFERENCE_LABELS[cat]}：${layer[cat].map((r) => `${r.tag}（${PERSPECTIVE_LABELS[r.perspective] || r.perspective}${r.polarity === 'avoid' ? '·排除' : ''}${r.status === 'inferred' ? '·推测' : ''}${r.pinned ? '·已钉死' : ''}）`).join('；')}`)
+            .join('\n');
+        const cardText = [describe(card), describePrefs(card)].filter(Boolean).join('\n');
         if (cardText) lines.push(`【个人口味本 · 当前卡】\n${cardText}`);
         if (includeGlobal) {
-            const globalText = describe(global);
+            const globalText = [describe(global), describePrefs(global)].filter(Boolean).join('\n');
             if (globalText) lines.push(`【个人口味本 · 全局】\n${globalText}`);
         }
         if (!lines.length) return '';
-        return `${lines.join('\n')}\n（口味本仅用于后台挑选模具、事件牌与选项；dislikes 与 redlines 同级，绝不可把 dislikes 原文写进 cue、choices 或 offscreen。stylePref 只可影响文风，不得替代用户决策。）`;
+        return `${lines.join('\n')}\n（口味本仅用于后台挑选模具、事件牌与选项；现为当前版本。exclusions/dislikes 与 redlines 同级，绝不可把其原文写进 cue、choices 或 offscreen。style/stylePref 只可影响文风，不得替代用户决策。推测词条与视角必须保持：protagonist_active/prefer（例如主动截胡/给别人戴绿帽）与 protagonist_passive/avoid（例如主角被绿）不是同一件事，严禁合并或改写。）`;
     }
 
     function buildTasteDistillMessages({ cardTaste, globalTaste, feedbackQueue } = {}) {
@@ -1156,6 +1462,27 @@ const __ad_modules = {
                 if (key) seen.add(key);
             });
         }
+        for (const cat of PREFERENCE_CATEGORIES) {
+            if (raw[cat] === undefined) continue; // older backups are still accepted
+            if (!Array.isArray(raw[cat])) { errors.push(`${categoryLabel}.${cat} 必须是数组`); continue; }
+            if (raw[cat].length > PREFERENCE_LIMITS[cat]) errors.push(`${categoryLabel}.${cat} 超过上限 ${PREFERENCE_LIMITS[cat]}`);
+            const seen = new Set();
+            raw[cat].forEach((item, i) => {
+                if (!isPlainObject(item)) { errors.push(`${categoryLabel}.${cat}[${i}] 必须是对象`); return; }
+                if (typeof item.tag !== 'string' || !item.tag.trim()) { errors.push(`${categoryLabel}.${cat}[${i}].tag 不能为空`); return; }
+                if (Array.from(item.tag.trim()).length > PREFERENCE_TAG_MAX) errors.push(`${categoryLabel}.${cat}[${i}].tag 超过 ${PREFERENCE_TAG_MAX} 字`);
+                if (item.note !== undefined && (typeof item.note !== 'string' || Array.from(item.note).length > PREFERENCE_NOTE_MAX)) errors.push(`${categoryLabel}.${cat}[${i}].note 不合法`);
+                if (item.perspective !== undefined && !PERSPECTIVES.includes(item.perspective)) errors.push(`${categoryLabel}.${cat}[${i}].perspective 不合法`);
+                if (item.polarity !== undefined && !POLARITIES.includes(item.polarity)) errors.push(`${categoryLabel}.${cat}[${i}].polarity 不合法`);
+                if (item.status !== undefined && !PREFERENCE_STATUSES.includes(item.status)) errors.push(`${categoryLabel}.${cat}[${i}].status 不合法`);
+                if (item.pinned !== undefined && typeof item.pinned !== 'boolean') errors.push(`${categoryLabel}.${cat}[${i}].pinned 必须是 boolean`);
+                if (item.isNew !== undefined && typeof item.isNew !== 'boolean') errors.push(`${categoryLabel}.${cat}[${i}].isNew 必须是 boolean`);
+                if (item.id !== undefined && !validId(item.id)) errors.push(`${categoryLabel}.${cat}[${i}].id 不合法`);
+                const key = preferenceKey(item);
+                if (seen.has(key)) errors.push(`${categoryLabel}.${cat}[${i}] 词条重复`);
+                seen.add(key);
+            });
+        }
         if (errors.length) return { ok: false, errors, layer: null };
         return { ok: true, errors: [], layer: normalizeTaste(raw) };
     }
@@ -1203,6 +1530,16 @@ const __ad_modules = {
     exports.deleteTasteRule = deleteTasteRule;
     exports.toggleTastePinned = toggleTastePinned;
     exports.promoteToGlobal = promoteToGlobal;
+    exports.preferenceKey = preferenceKey;
+    exports.applyPreferenceUpdates = applyPreferenceUpdates;
+    exports.manualAddPreference = manualAddPreference;
+    exports.confirmPreference = confirmPreference;
+    exports.deletePreference = deletePreference;
+    exports.togglePreferencePinned = togglePreferencePinned;
+    exports.dismissPreference = dismissPreference;
+    exports.promotePreferenceToGlobal = promotePreferenceToGlobal;
+    exports.preferenceStyleRules = preferenceStyleRules;
+    exports.preferenceExclusionTerms = preferenceExclusionTerms;
     exports.normalizeFeedbackEntry = normalizeFeedbackEntry;
     exports.normalizeFeedbackQueue = normalizeFeedbackQueue;
     exports.appendFeedback = appendFeedback;
@@ -1249,6 +1586,14 @@ const __ad_modules = {
     exports.importTasteBundle = importTasteBundle;
     exports.TASTE_CATEGORIES = TASTE_CATEGORIES;
     exports.TASTE_LIMITS = TASTE_LIMITS;
+    exports.PREFERENCE_CATEGORIES = PREFERENCE_CATEGORIES;
+    exports.PREFERENCE_LIMITS = PREFERENCE_LIMITS;
+    exports.PERSPECTIVES = PERSPECTIVES;
+    exports.POLARITIES = POLARITIES;
+    exports.PREFERENCE_STATUSES = PREFERENCE_STATUSES;
+    exports.PREFERENCE_TAG_MAX = PREFERENCE_TAG_MAX;
+    exports.PREFERENCE_NOTE_MAX = PREFERENCE_NOTE_MAX;
+    exports.PREFERENCE_ID_PREFIX = PREFERENCE_ID_PREFIX;
     exports.TASTE_RULE_MAX = TASTE_RULE_MAX;
     exports.FEEDBACK_QUEUE_MAX = FEEDBACK_QUEUE_MAX;
     exports.DISTILL_THRESHOLD = DISTILL_THRESHOLD;
@@ -1274,6 +1619,8 @@ const __ad_modules = {
     exports.DECK_TILT_CATS = DECK_TILT_CATS;
     exports.CHOICE_TONES = CHOICE_TONES;
     exports.FEEDBACK_KINDS = FEEDBACK_KINDS;
+    exports.PREFERENCE_LABELS = PREFERENCE_LABELS;
+    exports.PERSPECTIVE_LABELS = PERSPECTIVE_LABELS;
     exports.PROFILE_REVIEW_INSTRUCTIONS = PROFILE_REVIEW_INSTRUCTIONS;
     exports.PROFILE_REVIEW_SCHEMA_TEXT = PROFILE_REVIEW_SCHEMA_TEXT;
   },
@@ -1285,8 +1632,13 @@ const __ad_modules = {
      */
     const { normalizeTaste, normalizeFeedbackQueue, normalizePlayProfile, normalizeBehaviorDigest, normalizeDismissedGuesses, normalizeCustomFit, emptyCustomFit, normalizeDeckTilt, emptyPlayProfile } = __require("taste.js");
 
-    const SNAPSHOT_VERSION = 6;
-    const SNAPSHOT_BUDGET_BYTES = 3584;
+    const SNAPSHOT_VERSION = 8;
+    const SNAPSHOT_BUDGET_BYTES = 4096;
+
+    const ROADMAP_LIMITS = Object.freeze({ lines: 4, forecast: 4, pastHot: 6, title: 30, spoiler: 80, horizon: 3 });
+    const ROADMAP_LINE_TYPES = Object.freeze(['main', 'char', 'side']);
+    const ROADMAP_STATUSES = Object.freeze(['past', 'current', 'forecast']);
+    const ROADMAP_PALETTE = Object.freeze(['#7aa8e8', '#7ec49c', '#d995e8', '#e78f8f', '#8fd6d0']);
 
     const STAGES = ['guarded', 'probe', 'tangle', 'crack', 'commit'];
     const STAGE_INDEX = Object.freeze({ guarded: 0, probe: 1, tangle: 2, crack: 3, commit: 4 });
@@ -1334,8 +1686,14 @@ const __ad_modules = {
         castFocusMode: 'auto',
         storyMode: 'plot',
         intimacyMode: 'balanced',
-        showChoicesBar: true,
+        storyTone: 'auto',
+        romancePace: 'auto',
+        showChoicesBar: false,
+        showQuickReplies: false,
         diceMode: 'auto',
+        diceNotify: 'silent',
+        autoLearnTaste: true,
+        autoExtendRoadmap: true,
         diceAnim: true,
         redlines: [],
         bannedWords: [],
@@ -1345,7 +1703,7 @@ const __ad_modules = {
             baseUrl: '',
             apiKey: '',
             model: '',
-            maxTokens: 800,
+            maxTokens: 900,
             disableThinking: true,
             timeoutMs: 30000,
             streaming: false,
@@ -1718,6 +2076,231 @@ const __ad_modules = {
     /**
      * Normalize a hot snapshot. Never mutates input. Enforces hard caps.
      */
+    /* ------------------------------------------------------------------ */
+    /* v8 subway roadmap (pure JS; legacy arc.l1/l2 remain as internal     */
+    /* compatibility timeline, but the visible route is roadmap)           */
+    /* ------------------------------------------------------------------ */
+
+    function normalizeRoadmapLine(raw, index) {
+        if (!isPlainObject(raw)) return null;
+        const id = cleanString(raw.id, 32, '') || (index === 0 ? 'main' : `line${index + 1}`);
+        const type = ROADMAP_LINE_TYPES.includes(raw.type) ? raw.type : (id === 'main' ? 'main' : 'side');
+        const label = cleanString(raw.label, 24, type === 'main' ? '主线' : type === 'char' ? '角色线' : '支线');
+        if (!label) return null;
+        return { id, type, label, color: cleanString(raw.color, 16, type === 'main' ? '#e2a856' : ROADMAP_PALETTE[index % ROADMAP_PALETTE.length]) || '#e2a856' };
+    }
+
+    function normalizeRoadmapNode(raw, index, lineIds) {
+        if (!isPlainObject(raw)) return null;
+        const id = cleanString(raw.id, 16, '') || `st${index + 1}`;
+        const title = cleanString(raw.title, ROADMAP_LIMITS.title, '');
+        const spoiler = cleanString(raw.spoiler, ROADMAP_LIMITS.spoiler, '');
+        if (!title && !spoiler) return null;
+        const status = ROADMAP_STATUSES.includes(raw.status) ? raw.status : 'forecast';
+        let nodeLines = Array.isArray(raw.lineIds) ? raw.lineIds.map((x) => cleanString(x, 32, '')).filter(Boolean) : [];
+        nodeLines = [...new Set(nodeLines)].filter((x) => lineIds.has(x));
+        if (!nodeLines.length) nodeLines = ['main'];
+        return {
+            id,
+            order: clampInt(raw.order, 1, 9999, index + 1),
+            title: title || '未命名节点',
+            spoiler,
+            status,
+            lineIds: nodeLines,
+            origin: cleanString(raw.origin, 16, 'auto') || 'auto',
+            locked: raw.locked === true,
+            stale: raw.stale === true,
+            branchSeed: cleanString(raw.branchSeed, 40, ''),
+            triggerHint: cleanString(raw.triggerHint, 80, ''),
+        };
+    }
+
+    function generatedRoadmapLines(cast) {
+        const lines = [{ id: 'main', type: 'main', label: '主线', color: '#e2a856' }];
+        for (const [name] of Object.entries(isPlainObject(cast) ? cast : {})) {
+            if (lines.length >= ROADMAP_LIMITS.lines) break;
+            lines.push({ id: `char:${name}`, type: 'char', label: cleanString(name, 24, name), color: ROADMAP_PALETTE[(lines.length - 1) % ROADMAP_PALETTE.length] });
+        }
+        if (lines.length < ROADMAP_LIMITS.lines) lines.push({ id: 'side:1', type: 'side', label: '支线', color: '#7ec49c' });
+        return lines;
+    }
+
+    function generatedRoadmapNodes(arc) {
+        const a = isPlainObject(arc) ? arc : {};
+        const act = clampInt(a.act, 1, 4, 1);
+        const nodes = [];
+        const l1 = Array.isArray(a.l1) ? a.l1 : [];
+        const l2 = Array.isArray(a.l2) ? a.l2 : [];
+        const add = (title, spoiler, status, lineIds, origin = 'auto', triggerHint = '') => {
+            const n = cleanString(title, ROADMAP_LIMITS.title, '');
+            if (!n) return;
+            nodes.push({
+                id: `st${nodes.length + 1}`, order: nodes.length + 1, title: n,
+                spoiler: cleanString(spoiler, ROADMAP_LIMITS.spoiler, n), status,
+                lineIds: lineIds.length ? lineIds : ['main'], origin, locked: status === 'past', stale: false,
+                branchSeed: '', triggerHint: cleanString(triggerHint, 80, ''),
+            });
+        };
+        const castLines = (Array.isArray(a.__castLines) ? a.__castLines : []).slice(0, 3);
+        const transfer = (idx) => castLines.length ? ['main', castLines[idx % castLines.length]] : ['main'];
+        l1.forEach((n, i) => {
+            const done = n?.done === true || (Number(n?.act) || act) < act;
+            add(n?.goal || '', n?.goal || '', done ? 'past' : 'forecast', transfer(i), 'auto', done ? '已发生' : '');
+        });
+        l2.forEach((n, i) => {
+            const done = n?.done === true;
+            add(n?.text || '', n?.text || '', done ? 'past' : 'forecast', transfer(i + l1.length), 'auto', done ? '已发生' : '');
+        });
+        // A vertical 2~4-station rolling horizon. If the legacy timeline is short,
+        // fill with neutral future seeds (never fabricated past facts).
+        const placeholders = ['未解的交汇', '意外的代价', '隐秘的筹码', '突然逼近的旧账'];
+        const forecastCount = () => nodes.filter((n) => n.status === 'forecast').length;
+        let p = 0;
+        while (nodes.length && forecastCount() < 2) {
+            add(placeholders[p % placeholders.length], placeholders[p % placeholders.length], 'forecast', ['main'], 'auto', '待展开');
+            p++;
+            if (p > placeholders.length * 2) break;
+        }
+        // Only the first non-past station is current.
+        const firstOpen = nodes.find((n) => n.status === 'forecast');
+        if (firstOpen) firstOpen.status = 'current';
+        return nodes.map((n, i) => ({ ...n, order: i + 1, id: `st${i + 1}` }));
+    }
+
+    /** Normalize a v8 roadmap. Generates a route from the legacy timeline if absent. */
+    function normalizeRoadmap(raw, { cast = {}, arc = null } = {}) {
+        const r = isPlainObject(raw) ? raw : {};
+        let lines = Array.isArray(r.lines) ? r.lines.map(normalizeRoadmapLine).filter(Boolean) : [];
+        if (!lines.length) lines = generatedRoadmapLines(cast);
+        if (!lines.some((l) => l.id === 'main')) lines.unshift({ id: 'main', type: 'main', label: '主线', color: '#e2a856' });
+        const seenLineIds = new Set();
+        lines = lines.filter((l) => (seenLineIds.has(l.id) ? false : (seenLineIds.add(l.id), true))).slice(0, ROADMAP_LIMITS.lines);
+        if (!lines.some((l) => l.id === 'main')) lines[0] = { id: 'main', type: 'main', label: '主线', color: '#e2a856' };
+
+        let nodes;
+        if (Array.isArray(r.nodes) && r.nodes.length) {
+            nodes = r.nodes.map((n, i) => normalizeRoadmapNode(n, i, seenLineIds)).filter(Boolean);
+        } else {
+            const legacyArc = isPlainObject(arc) ? { ...arc, __castLines: [...seenLineIds].filter((id) => id.startsWith('char:')) } : arc;
+            nodes = generatedRoadmapNodes(legacyArc);
+        }
+        const seenNodeIds = new Set();
+        nodes = nodes.sort((a, b) => a.order - b.order).map((n, i) => {
+            let id = n.id;
+            while (seenNodeIds.has(id)) id = `${n.id}_${i}`;
+            seenNodeIds.add(id);
+            return { ...n, id, order: i + 1 };
+        });
+        // At most one current.
+        let currentSeen = false;
+        nodes = nodes.map((n) => {
+            if (n.status !== 'current') return n;
+            if (!currentSeen) { currentSeen = true; return n; }
+            return { ...n, status: 'forecast' };
+        });
+        const past = nodes.filter((n) => n.status === 'past').slice(-ROADMAP_LIMITS.pastHot);
+        const open = nodes.filter((n) => n.status !== 'past').slice(0, ROADMAP_LIMITS.forecast + 1);
+        nodes = [...past, ...open].sort((a, b) => a.order - b.order).map((n, i) => ({ ...n, order: i + 1 }));
+        return {
+            lines,
+            nodes,
+            autoExtendedAt: Number.isFinite(Number(r.autoExtendedAt)) ? Number(r.autoExtendedAt) : 0,
+            horizonCount: clampInt(r.horizonCount, 2, 4, ROADMAP_LIMITS.horizon),
+        };
+    }
+
+    /** Split old past nodes out before normalization (controller writes them to cold.pastArchive). */
+    function archiveRoadmapPast(rawRoadmap) {
+        const r = isPlainObject(rawRoadmap) ? rawRoadmap : {};
+        const rawNodes = Array.isArray(r.nodes) ? r.nodes : [];
+        const sorted = [...rawNodes].sort((a, b) => Number(a?.order || 0) - Number(b?.order || 0));
+        const past = sorted.filter((n) => n?.status === 'past');
+        const removed = past.slice(0, Math.max(0, past.length - ROADMAP_LIMITS.pastHot));
+        if (!removed.length) return { roadmap: r, archived: [] };
+        const removedSet = new Set(removed);
+        return {
+            roadmap: { ...r, nodes: rawNodes.filter((n) => !removedSet.has(n)) },
+            archived: removed.map((n) => ({
+                id: cleanString(n.id, 16, ''), title: cleanString(n.title, ROADMAP_LIMITS.title, ''), spoiler: cleanString(n.spoiler, ROADMAP_LIMITS.spoiler, ''),
+                status: 'past', lineIds: Array.isArray(n.lineIds) ? n.lineIds.map((x) => cleanString(x, 32, '')).filter(Boolean) : ['main'],
+                origin: cleanString(n.origin, 16, 'auto'), locked: n.locked === true, stale: false, branchSeed: '', triggerHint: cleanString(n.triggerHint, 80, ''),
+            })),
+        };
+    }
+
+    function roadmapForecastCount(roadmap) {
+        const rm = normalizeRoadmap(roadmap);
+        return rm.nodes.filter((n) => n.status === 'forecast').length;
+    }
+
+    function shouldExtendRoadmap(roadmap, { driftDetected = false } = {}) {
+        return driftDetected || roadmapForecastCount(roadmap) < 2;
+    }
+
+    function makeRoadmapUndo(roadmap, now = Date.now()) {
+        return { before: deepClone(normalizeRoadmap(roadmap)), at: Number(now) || Date.now() };
+    }
+
+    function undoRoadmap({ roadmap, undo } = {}) {
+        if (!isPlainObject(undo) || !isPlainObject(undo.before)) return { ok: false, reason: 'no-undo', roadmap: normalizeRoadmap(roadmap) };
+        return { ok: true, roadmap: normalizeRoadmap(undo.before) };
+    }
+
+    function seedParts(seed, fallbackTitle) {
+        if (typeof seed === 'string') return { key: cleanString(seed, 40, ''), title: cleanString(seed, ROADMAP_LIMITS.title, fallbackTitle), hint: cleanString(seed, ROADMAP_LIMITS.spoiler, fallbackTitle) };
+        const s = isPlainObject(seed) ? seed : {};
+        const title = cleanString(s.title ?? s.label ?? s.text, ROADMAP_LIMITS.title, fallbackTitle);
+        return {
+            key: cleanString(s.key ?? s.id ?? title, 40, ''),
+            title, hint: cleanString(s.hint ?? s.spoiler ?? s.note ?? title, ROADMAP_LIMITS.spoiler, title),
+        };
+    }
+
+    /** Reroll one forecast station. Past/current/locked nodes are immutable. */
+    function rerollRoadmapNode({ roadmap, nodeId, seed, now = Date.now() } = {}) {
+        const rm = normalizeRoadmap(roadmap);
+        const idx = rm.nodes.findIndex((n) => n.id === nodeId);
+        const target = idx >= 0 ? rm.nodes[idx] : null;
+        if (!target) return { ok: false, reason: 'not-found', roadmap: rm };
+        if (target.status !== 'forecast') return { ok: false, reason: 'protected-status', roadmap: rm };
+        if (target.locked) return { ok: false, reason: 'locked', roadmap: rm };
+        const part = seedParts(seed, '新的变数');
+        if (part.key && part.key === target.branchSeed) return { ok: false, reason: 'same-seed', roadmap: rm };
+        const rejected = { id: target.id, title: target.title, spoiler: target.spoiler, at: Number(now) || Date.now() };
+        const nodes = rm.nodes.map((n) => {
+            if (n.id === target.id) {
+                return { ...n, title: part.title, spoiler: part.hint, branchSeed: part.key || part.title, origin: 'reroll', stale: false };
+            }
+            if (n.order > target.order && n.status === 'forecast' && !n.locked) return { ...n, stale: true };
+            return n;
+        });
+        return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes }), rejected, nodeId: target.id };
+    }
+
+    /** Reroll the unlocked forecast segment. Past/current/locked are preserved. */
+    function rerollRoadmapFuture({ roadmap, seeds = [], now = Date.now() } = {}) {
+        const rm = normalizeRoadmap(roadmap);
+        const targets = rm.nodes.filter((n) => n.status === 'forecast' && !n.locked);
+        if (!targets.length) return { ok: false, reason: 'no-forecast', roadmap: rm, rejected: [] };
+        const pool = (Array.isArray(seeds) ? seeds : [seeds]).filter(Boolean);
+        if (!pool.length) return { ok: false, reason: 'no-seeds', roadmap: rm, rejected: [] };
+        const rejected = [];
+        const used = new Map();
+        const nodes = rm.nodes.map((n) => {
+            if (!targets.some((t) => t.id === n.id)) return n;
+            const start = used.get(n.id) || (n.order - 1) % pool.length;
+            let picked = null;
+            for (let k = 0; k < pool.length; k++) {
+                const candidate = seedParts(pool[(start + k) % pool.length], '新的变数');
+                if (candidate.key !== n.branchSeed) { picked = candidate; used.set(n.id, start + k + 1); break; }
+            }
+            if (!picked) picked = seedParts(pool[start % pool.length], '新的变数');
+            rejected.push({ id: n.id, title: n.title, spoiler: n.spoiler, at: Number(now) || Date.now() });
+            return { ...n, title: picked.title, spoiler: picked.hint, branchSeed: picked.key || picked.title, origin: 'reroll', stale: false };
+        });
+        return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes }), rejected };
+    }
+
     function normalizeHotState(raw) {
         const r = isPlainObject(raw) ? raw : {};
         const p = isPlainObject(r.pace) ? r.pace : {};
@@ -1785,6 +2368,10 @@ const __ad_modules = {
                 customFit: normalizeCustomFit(a.customFit),
             },
             cast,
+            roadmap: normalizeRoadmap(r.roadmap, {
+                cast,
+                arc: { l1, l2, act: clampInt(a.act, 1, 4, 1) },
+            }),
             antiRepeat: {
                 recentScenes: normalizeRecentScenes(ar.recentScenes),
                 recentIntimate: normalizeRecentIntimates(ar.recentIntimate),
@@ -1792,6 +2379,7 @@ const __ad_modules = {
             threads,
             queue,
             choices,
+            optionalReplies: cleanStringArray(r.optionalReplies, { maxItems: 4, maxLen: 40 }),
             pendingCheck: normalizeCheck(r.pendingCheck),
             lastRoll: normalizeRoll(r.lastRoll),
             turn: normalizeTurnMeta(r.turn),
@@ -1861,6 +2449,37 @@ const __ad_modules = {
         return out;
     }
 
+    function normalizeRoadmapArchive(raw) {
+        if (!Array.isArray(raw)) return [];
+        return raw.map((n, i) => {
+            if (!isPlainObject(n)) return null;
+            const status = ROADMAP_STATUSES.includes(n.status) ? n.status : 'past';
+            return {
+                id: cleanString(n.id, 16, '') || `arc${i + 1}`,
+                order: clampInt(n.order, 1, 9999, i + 1),
+                title: cleanString(n.title, ROADMAP_LIMITS.title, ''),
+                spoiler: cleanString(n.spoiler, ROADMAP_LIMITS.spoiler, ''),
+                status,
+                lineIds: Array.isArray(n.lineIds) ? n.lineIds.map((x) => cleanString(x, 32, '')).filter(Boolean).slice(0, 4) : ['main'],
+                origin: cleanString(n.origin, 16, 'auto'),
+                locked: n.locked === true,
+                stale: false,
+                branchSeed: cleanString(n.branchSeed, 40, ''),
+                triggerHint: cleanString(n.triggerHint, 80, ''),
+            };
+        }).filter((n) => n && n.title).slice(-40);
+    }
+
+    function normalizeRejectedDrafts(raw) {
+        if (!Array.isArray(raw)) return [];
+        return raw.map((d, i) => (isPlainObject(d) ? {
+            id: cleanString(d.id, 16, '') || `rej${i + 1}`,
+            title: cleanString(d.title, ROADMAP_LIMITS.title, ''),
+            spoiler: cleanString(d.spoiler, ROADMAP_LIMITS.spoiler, ''),
+            at: Number(d.at) || 0,
+        } : null)).filter((d) => d && (d.title || d.spoiler)).slice(-5);
+    }
+
     function normalizeColdState(raw) {
         const r = isPlainObject(raw) ? raw : {};
         let deck = Array.isArray(r.eventDeck) ? r.eventDeck.map(normalizeEventCard).filter(Boolean) : [];
@@ -1888,9 +2507,14 @@ const __ad_modules = {
         } : null;
 
         return {
-            version: 3,
+            version: 4,
             storyBible: normalizeStoryBible(r.storyBible),
             worldIndex,
+            pastArchive: normalizeRoadmapArchive(r.pastArchive),
+            rejectedDrafts: normalizeRejectedDrafts(r.rejectedDrafts),
+            lastRoadmapUndo: isPlainObject(r.lastRoadmapUndo) && isPlainObject(r.lastRoadmapUndo.before)
+                ? { before: normalizeRoadmap(r.lastRoadmapUndo.before), at: Number(r.lastRoadmapUndo.at) || 0 }
+                : null,
             eventDeck: deck,
             coldMemo: normalizeColdArchive(r.coldMemo),
             coldAspects: normalizeColdArchive(r.coldAspects),
@@ -1902,7 +2526,8 @@ const __ad_modules = {
             cardTaste: normalizeTaste(r.cardTaste),
             feedbackQueue: normalizeFeedbackQueue(r.feedbackQueue),
             behaviorDigest: normalizeBehaviorDigest(r.behaviorDigest),
-            turnsSinceProfile: clampInt(r.turnsSinceProfile, 0, 999, 0),
+            turnsSinceProfile: clampInt(r.turnsSinceProfile ?? r.turnsSinceLearn, 0, 999, 0),
+            turnsSinceLearn: clampInt(r.turnsSinceLearn ?? r.turnsSinceProfile, 0, 999, 0),
             dismissedGuesses: normalizeDismissedGuesses(r.dismissedGuesses),
             cardProfile: normalizePlayProfile(r.cardProfile),
             deckTilt: normalizeDeckTilt(r.deckTilt),
@@ -1914,8 +2539,13 @@ const __ad_modules = {
         const d = DEFAULT_SETTINGS;
         const api = isPlainObject(r.api) ? r.api : {};
         const memory = isPlainObject(r.memorySources) ? r.memorySources : {};
-        const storyMode = ['daily', 'plot', 'tease'].includes(r.storyMode) ? r.storyMode : d.storyMode;
-        const intimacyMode = ['slow', 'balanced', 'direct'].includes(r.intimacyMode) ? r.intimacyMode : d.intimacyMode;
+        const storyTone = ['auto', 'daily', 'twist', 'chaos'].includes(r.storyTone) ? r.storyTone : d.storyTone;
+        const romancePace = ['auto', 'slow', 'balanced', 'direct'].includes(r.romancePace) ? r.romancePace : d.romancePace;
+        const storyFromTone = { daily: 'daily', twist: 'plot', chaos: 'tease' }[storyTone];
+        const paceFromRomance = romancePace === 'auto' ? null : romancePace;
+        const storyMode = ['daily', 'plot', 'tease'].includes(r.storyMode) ? r.storyMode : (storyFromTone || d.storyMode);
+        const intimacyMode = ['slow', 'balanced', 'direct'].includes(r.intimacyMode) ? r.intimacyMode : (paceFromRomance || d.intimacyMode);
+        const showQuickReplies = typeof r.showQuickReplies === 'boolean' ? r.showQuickReplies : d.showQuickReplies;
         // Use "direct" to pick trust gain caps below via helper; kept as setting, not runtime.
         return {
             v: 3,
@@ -1923,8 +2553,15 @@ const __ad_modules = {
             castFocusMode: CAST_FOCUS_MODES.includes(r.castFocusMode) ? r.castFocusMode : d.castFocusMode,
             storyMode,
             intimacyMode,
-            showChoicesBar: r.showChoicesBar !== false,
+            storyTone,
+            romancePace,
+            showChoicesBar: showQuickReplies || r.showChoicesBar === true,
+            showQuickReplies,
             diceMode: ['auto', 'always', 'off'].includes(r.diceMode) ? r.diceMode : d.diceMode,
+            diceNotify: ['silent', 'pop', 'off'].includes(r.diceNotify) ? r.diceNotify : d.diceNotify,
+            autoLearnTaste: r.autoLearnTaste !== false,
+            autoExtendRoadmap: r.autoExtendRoadmap !== false,
+            autoAnalyzeProfile: r.autoAnalyzeProfile !== false,
             diceAnim: r.diceAnim !== false,
             redlines: lineList(r.redlines, 60, 80),
             bannedWords: textLines(r.bannedWords, 100, 40),
@@ -2014,6 +2651,22 @@ const __ad_modules = {
      * Fit a snapshot within the byte budget. Trims decorative/optional detail first,
      * then progressively compresses all strings. Hard constraints (caps) stay intact.
      */
+    function roadmapSqueeze(state, { title = 30, spoiler = 80, past = 6, forecast = 4, label = 24 } = {}) {
+        const rm = state.roadmap;
+        if (!rm || !Array.isArray(rm.nodes)) return;
+        const pastNodes = rm.nodes.filter((n) => n.status === 'past').slice(-past);
+        const openNodes = rm.nodes.filter((n) => n.status !== 'past').slice(0, forecast + 1);
+        rm.lines = rm.lines.slice(0, ROADMAP_LIMITS.lines).map((l) => ({ ...l, label: short(l.label, label) }));
+        rm.nodes = [...pastNodes, ...openNodes].sort((a, b) => a.order - b.order).map((n, i) => ({
+            ...n,
+            order: i + 1,
+            title: short(n.title, title),
+            spoiler: short(n.spoiler, spoiler),
+            branchSeed: short(n.branchSeed, 24),
+            triggerHint: short(n.triggerHint, 32),
+        }));
+    }
+
     function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
         const state = normalizeHotState(raw);
         if (snapshotBytes(state) <= budgetBytes) return state;
@@ -2035,9 +2688,12 @@ const __ad_modules = {
         state.arc.endgame = short(state.arc.endgame, 56);
         state.offscreen = short(state.offscreen, 40);
         state.wish = short(state.wish, 40);
+        state.optionalReplies = state.optionalReplies.slice(0, 2).map((s) => short(s, 20));
+        roadmapSqueeze(state, { title: 22, spoiler: 50, past: 4, forecast: 4, label: 14 });
         state.arc.customFit = normalizeCustomFit({
             ...state.arc.customFit,
-            coreTwist: short(state.arc.customFit.coreTwist, 34),
+            tropeBlend: short(state.arc.customFit.tropeBlend || state.arc.customFit.coreTwist, 34),
+            coreTwist: short(state.arc.customFit.coreTwist || state.arc.customFit.tropeBlend, 34),
             pacingStyle: short(state.arc.customFit.pacingStyle, 34),
             castAngle: short(state.arc.customFit.castAngle, 34),
             surpriseSlot: short(state.arc.customFit.surpriseSlot, 34),
@@ -2078,9 +2734,12 @@ const __ad_modules = {
         state.arc.endgame = short(state.arc.endgame, 38);
         state.offscreen = short(state.offscreen, 20);
         state.wish = short(state.wish, 20);
+        state.optionalReplies = state.optionalReplies.slice(0, 1).map((s) => short(s, 10));
+        roadmapSqueeze(state, { title: 12, spoiler: 24, past: 2, forecast: 2, label: 8 });
         state.arc.customFit = normalizeCustomFit({
             ...state.arc.customFit,
-            coreTwist: short(state.arc.customFit.coreTwist, 16),
+            tropeBlend: short(state.arc.customFit.tropeBlend || state.arc.customFit.coreTwist, 16),
+            coreTwist: short(state.arc.customFit.coreTwist || state.arc.customFit.tropeBlend, 16),
             pacingStyle: short(state.arc.customFit.pacingStyle, 16),
             castAngle: short(state.arc.customFit.castAngle, 16),
             surpriseSlot: short(state.arc.customFit.surpriseSlot, 16),
@@ -2111,6 +2770,8 @@ const __ad_modules = {
         state.arc.l1 = state.arc.l1.slice(0, 4).map((n) => ({ ...n, goal: short(n.goal, 22) }));
         state.offscreen = '';
         state.wish = '';
+        state.optionalReplies = [];
+        roadmapSqueeze(state, { title: 8, spoiler: 14, past: 1, forecast: 2, label: 6 });
         state.antiRepeat = { recentScenes: [], recentIntimate: [] };
         choicesSqueeze(state, { count: 3, label: 7, text: 24, checkLabel: 6, stakes: 0 });
         if (state.pendingCheck) state.pendingCheck.stakes = '';
@@ -2129,6 +2790,7 @@ const __ad_modules = {
         state.arc.endgame = short(state.arc.endgame, 22);
         state.arc.authorIntent.premise = short(state.arc.authorIntent.premise, 20);
         state.arc.authorIntent.tone = short(state.arc.authorIntent.tone, 8);
+        roadmapSqueeze(state, { title: 6, spoiler: 10, past: 0, forecast: 2, label: 4 });
         if (state.pendingCheck) {
             state.pendingCheck.label = short(state.pendingCheck.label, 6);
             state.pendingCheck.stakes = '';
@@ -2808,6 +3470,14 @@ const __ad_modules = {
     exports.normalizeCue = normalizeCue;
     exports.normalizeEventCard = normalizeEventCard;
     exports.defaultHotState = defaultHotState;
+    exports.normalizeRoadmap = normalizeRoadmap;
+    exports.archiveRoadmapPast = archiveRoadmapPast;
+    exports.roadmapForecastCount = roadmapForecastCount;
+    exports.shouldExtendRoadmap = shouldExtendRoadmap;
+    exports.makeRoadmapUndo = makeRoadmapUndo;
+    exports.undoRoadmap = undoRoadmap;
+    exports.rerollRoadmapNode = rerollRoadmapNode;
+    exports.rerollRoadmapFuture = rerollRoadmapFuture;
     exports.normalizeHotState = normalizeHotState;
     exports.defaultColdState = defaultColdState;
     exports.normalizeStoryBible = normalizeStoryBible;
@@ -2821,6 +3491,10 @@ const __ad_modules = {
     exports.undoDirectorPatches = undoDirectorPatches;
     exports.SNAPSHOT_VERSION = SNAPSHOT_VERSION;
     exports.SNAPSHOT_BUDGET_BYTES = SNAPSHOT_BUDGET_BYTES;
+    exports.ROADMAP_LIMITS = ROADMAP_LIMITS;
+    exports.ROADMAP_LINE_TYPES = ROADMAP_LINE_TYPES;
+    exports.ROADMAP_STATUSES = ROADMAP_STATUSES;
+    exports.ROADMAP_PALETTE = ROADMAP_PALETTE;
     exports.STAGES = STAGES;
     exports.STAGE_INDEX = STAGE_INDEX;
     exports.STAGE_LABELS = STAGE_LABELS;
@@ -3371,6 +4045,39 @@ const __ad_modules = {
         twist_reveal: 5,
     });
 
+    // Route-reroll seeds: every seed is a different structural turn, not a random mood word.
+    const BRANCH_SEEDS = Object.freeze([
+        { key: 'stance_flip', title: '立场反转', hint: '原本站在同一边的人临时倒戈，旧承诺被迫重新解释' },
+        { key: 'secret_alliance', title: '隐秘结盟', hint: '两个互不信任的人在暗处达成交易，交换一个不能公开的把柄' },
+        { key: 'old_debt', title: '旧账提前曝光', hint: '埋在过去的旧事被提前摊到台面，迫使相关的人当场表态' },
+        { key: 'rival_arrives', title: '原配突发逼近', hint: '关系盲区外的人突然靠近，独处与秘密面临被撞破的代价' },
+        { key: 'external_crisis', title: '突发外部危机', hint: '原卡世界里的势力或规则突然收紧，私人关系被卷入公共代价' },
+        { key: 'active_probe', title: '主动破局试探', hint: '主角不再等对方给答案，主动设局试出对方真正的底线' },
+        { key: 'price_bargain', title: '代价妥协', hint: '想保住在意的东西就必须交出另一样，交易带来新的暗线' },
+        { key: 'witness_hook', title: '意外目击', hint: '一个不该在场的人看见了关键一幕，秘密多出一条泄漏路径' },
+    ]);
+
+    function drawBranchSeed({ rng = Math.random, avoidKeys = [] } = {}) {
+        const avoid = new Set(Array.isArray(avoidKeys) ? avoidKeys : []);
+        const pool = BRANCH_SEEDS.filter((s) => !avoid.has(s.key));
+        const list = pool.length ? pool : [...BRANCH_SEEDS];
+        const i = Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * list.length);
+        return list[i] || list[0];
+    }
+
+    function drawBranchSeeds(count = 4, { rng = Math.random, avoidKeys = [] } = {}) {
+        const out = [];
+        const used = new Set(Array.isArray(avoidKeys) ? avoidKeys : []);
+        const n = Math.max(1, Math.min(BRANCH_SEEDS.length, Number(count) || 4));
+        while (out.length < n) {
+            const seed = drawBranchSeed({ rng, avoidKeys: [...used] });
+            if (!seed || used.has(seed.key)) break;
+            used.add(seed.key);
+            out.push(seed);
+        }
+        return out;
+    }
+
     // Small keyword lexicon for "likes" tilt. Pure string matching, no embeddings.
     const LIKE_KEYWORDS = Object.freeze({
         tease: ['拉扯', '推拉', '暧昧', '撩', '试探', '距离', '靠近', '嘴上', '半寸', '领口', '袖口', '接触', '调情', '张力', '克制'],
@@ -3655,6 +4362,8 @@ const __ad_modules = {
     exports.templatesOf = templatesOf;
     exports.drawTemplate = drawTemplate;
     exports.drawIntimateVariation = drawIntimateVariation;
+    exports.drawBranchSeed = drawBranchSeed;
+    exports.drawBranchSeeds = drawBranchSeeds;
     exports.getTasteTilt = getTasteTilt;
     exports.getTemplateWeights = getTemplateWeights;
     exports.drawWeightedCue = drawWeightedCue;
@@ -3664,6 +4373,7 @@ const __ad_modules = {
     exports.TEMPLATES = TEMPLATES;
     exports.INTIMATE_MATRIX = INTIMATE_MATRIX;
     exports.BASE_WEIGHTS = BASE_WEIGHTS;
+    exports.BRANCH_SEEDS = BRANCH_SEEDS;
   },
   "engine.js": function(module, exports, __require) {
     "use strict";
@@ -5022,7 +5732,7 @@ const __ad_modules = {
     - 画像、喜好、feedback 与 dislikes 只供后台，绝不可写进 choices 或 offscreen。
     ${JSON_ONLY}
     输出格式：
-    {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":"","voices":{}},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"coreTwist":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[]}`;
+    {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":"","voices":{}},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[]}`;
 
     const COMBINED_SYSTEM = `你是 AutoDirector 的冷血场务兼唯一合体编剧。主 API 负责演正文，你只负责在幕后把下一拍安排得更有戏。${JSON_ONLY}
 
@@ -5058,7 +5768,7 @@ const __ad_modules = {
     - 若最近正文是一个完整亲密场景，intimate=true，并在 intimateTag 中据实写出 trigger/loc/dynamic/pace/emotionShift/afterglow；六项都要有，否则不要回报 intimate=true。没有则 intimateTag=null。
 
     七、可选定制字段
-    - 若 prompt 出现“当前 arc.customFit”，按它写作，但原卡 authorIntent 仍是最高优先级。只有当 prompt 明确要求更新 customFit（换幕、L2 为空、或画像复盘发现新偏好）且 customFit 未 locked 时，才输出 customFitUpdate（coreTwist/pacingStyle/castAngle/surpriseSlot，必须保留 surpriseSlot）；否则 customFitUpdate 为 null。绝不跨卡照搬上一张卡的人名、地名或桥段专名。
+    - 若 prompt 出现“当前 arc.customFit”，按它写作，但原卡 authorIntent 仍是最高优先级。只有当 prompt 明确要求更新 customFit（换幕、L2 为空、或画像复盘发现新偏好）且 customFit 未 locked 时，才输出 customFitUpdate（tropeBlend/pacingStyle/castAngle/surpriseSlot，必须保留 surpriseSlot）；否则 customFitUpdate 为 null。绝不跨卡照搬上一张卡的人名、地名或桥段专名。
     - 若 prompt 附有“低频画像复盘”材料，必须在同一 JSON 中输出 profileReview 对象（prompt 会给出 schema）；此时不另发请求。若没有该材料，profileReview 必须为 null。
     - 玩家画像、behaviorDigest、dislikes 都只供后台参考，绝不可把其原文写进正文 cue 或可见 choices。
 
@@ -7634,13 +8344,17 @@ const __ad_modules = {
      */
     const adapter = __require("adapter.js");
     const { STAGE_LABELS, THREAD_STAGES } = __require("schema.js");
+    const { PREFERENCE_CATEGORIES, PREFERENCE_LABELS, PERSPECTIVE_LABELS } = __require("taste.js");
     const { previewCheckBadge, DICE_DOMAIN_LABEL, outcomeLabel } = __require("dice.js");
 
     const ACT_LABELS = ['第一幕', '第二幕', '第三幕', '第四幕'];
     const CAT_LABELS = { main: '主线', bond: '羁绊', world: '外部', daily: '日常', solo: '单人' };
     const OP_LABELS = { update: '修改', add: '新增', remove: '删除' };
+    const ROADMAP_STATUS_LABELS = { past: '已发生', current: '进行中', forecast: '预测延伸' };
+    const STORY_TONE_LABELS = { auto: '随原卡与学习自动匹配', daily: '日常', twist: '暗流反转', chaos: '高压混乱' };
+    const ROMANCE_PACE_LABELS = { auto: '随原卡与学习自动匹配', slow: '慢炖', balanced: '均衡', direct: '直球' };
     const TARGET_LABELS = {
-        authorIntent: '作者意图', l0: 'L0 主线', l1: 'L1 节点', l2: 'L2 节点', event: '事件牌', cast: '角色', voice: '声线',
+        authorIntent: '原卡主题', l0: '主线', l1: '阶段节点', l2: '当前段节点', roadmap: '路线站点', event: '事件牌', cast: '角色', voice: '声线',
         thread: '暗线', wish: '愿望',
     };
 
@@ -7689,13 +8403,16 @@ const __ad_modules = {
             this.unsubscribe = null;
             this.local = {
                 open: false,
-                tab: 'outline',
+                tab: 'roadmap',
                 authorOpen: false,
                 eventsOpen: false,
                 choicesCollapsed: false,
                 directorDraft: '',
                 tasteScope: 'card',
                 changeOpen: false,
+                roadmapLine: 'all',
+                roadmapOpenId: null,
+                roadmapEditId: null,
             };
             this.drafts = {};
             this._onRootClick = this._onRootClick.bind(this);
@@ -7826,31 +8543,12 @@ const __ad_modules = {
             }
         }
 
-        _choiceBarHtml(hot, pendingChoiceId, skipNextRoll) {
+        _choiceBarHtml(hot, pendingChoiceId, _skipNextRoll) {
             const choices = Array.isArray(hot.choices) ? hot.choices : [];
-            const pending = hot.pendingCheck;
-            const pendingBadge = pending ? previewCheckBadge(pending, hot, this.view.settings) : '';
-            const pendingHtml = pending
-                ? `<button type="button" class="ad-pending" data-ad-action="cancel-pending" title="点击取消本轮的待骰"><span class="ad-pending-dot"></span>待骰 · ${esc(pendingBadge || pending.label)} <span aria-hidden="true">×</span></button>`
-                : '';
-            const skipHtml = `<button type="button" class="ad-mini ${skipNextRoll ? 'ad-is-active' : ''}" data-ad-action="toggle-skip" aria-pressed="${skipNextRoll ? 'true' : 'false'}">${skipNextRoll ? '已跳过本轮判定' : '跳过本轮判定'}</button>`;
-            const collapseHtml = this.local.choicesCollapsed
-                ? `<button type="button" class="ad-mini ad-choice-expand" data-ad-action="toggle-collapse" aria-expanded="false">选项 ${choices.length} ▾</button>${pendingHtml}${skipHtml}`
-                : `<button type="button" class="ad-mini" data-ad-action="toggle-collapse" aria-expanded="true">折叠选项 ▴</button>`;
-            if (this.local.choicesCollapsed) {
-                return `<div class="ad-choice-row ad-is-collapsed">${collapseHtml}</div>`;
-            }
-            const capsules = choices.map((choice) => {
-                const badge = choice.check ? previewCheckBadge(choice.check, hot, this.view.settings) : '';
-                const selected = pendingChoiceId === choice.id;
-                return `<button type="button" class="ad-choice ${selected ? 'ad-is-selected' : ''}" data-ad-choice="${esc(choice.id)}" title="${esc(choice.text)}" aria-pressed="${selected ? 'true' : 'false'}">
-                    <span class="ad-choice-label">${esc(choice.label)}</span>${badge ? `<span class="ad-choice-badge ${badge.startsWith('稳过') ? 'ad-is-auto' : ''}">${esc(badge)}</span>` : ''}
-                </button>`;
-            }).join('');
-            return `<div class="ad-choice-row">
-                <div class="ad-choices" role="group" aria-label="Galgame 选项">${capsules || '<span class="ad-choice-empty">等待导演给出下一步选项…</span>'}</div>
-                <div class="ad-choice-tools">${pendingHtml}${skipHtml}${collapseHtml}</div>
-            </div>`;
+            // Optional short action hints only: no percentages, no skip-roll noise,
+            // no collapse controls. Clicking fills the draft and never auto-sends.
+            const capsules = choices.map((choice) => `<button type="button" class="ad-choice ${pendingChoiceId === choice.id ? 'ad-is-selected' : ''}" data-ad-choice="${esc(choice.id)}" title="${esc(choice.text)}" aria-pressed="${pendingChoiceId === choice.id ? 'true' : 'false'}"><span class="ad-choice-label">${esc(choice.label)}</span></button>`).join('');
+            return `<div class="ad-choice-row"><div class="ad-choices" role="group" aria-label="可选动作提示">${capsules}</div></div>`;
         }
 
         _onDockClick(event) {
@@ -7877,6 +8575,7 @@ const __ad_modules = {
 
         showRoll(roll, { animate = true } = {}) {
             if (!this.rollbar || !roll) return;
+            if (this.view.settings.diceNotify !== 'pop') return;
             this._clearRollTimers();
             const reduce = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
             const shouldAnimate = animate !== false && !reduce;
@@ -8002,15 +8701,16 @@ const __ad_modules = {
             </section>`;
 
             const tabs = `<nav class="ad-tabs" role="tablist" aria-label="AutoDirector 面板">
-                ${[['outline', '大纲'], ['director', '导演'], ['archive', '档案']].map(([id, label]) => `<button type="button" role="tab" class="ad-tab ${this.local.tab === id ? 'ad-is-active' : ''}" aria-selected="${this.local.tab === id ? 'true' : 'false'}" data-ad-action="set-tab" data-tab="${id}">${label}</button>`).join('')}
+                ${[['roadmap', '路线图'], ['director', '导演对话'], ['taste', '偏好学习'], ['settings', '设置']].map(([id, label]) => `<button type="button" role="tab" class="ad-tab ${this.local.tab === id ? 'ad-is-active' : ''}" aria-selected="${this.local.tab === id ? 'true' : 'false'}" data-ad-action="set-tab" data-tab="${id}">${label}</button>`).join('')}
             </nav>`;
 
             let pane;
             if (this.local.tab === 'director') pane = this._directorHtml();
-            else if (this.local.tab === 'archive') pane = this._archiveHtml();
-            else pane = this._outlineHtml(dis, deepBusy, blur);
+            else if (this.local.tab === 'taste') pane = this._preferenceHtml();
+            else if (this.local.tab === 'settings') pane = this._settingsHtml();
+            else pane = this._roadmapHtml();
 
-            return `${header}${quick}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
+            return `${header}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
         }
 
         _outlineHtml(dis, deepBusy, blur) {
@@ -8116,6 +8816,198 @@ const __ad_modules = {
             </section>`;
         }
 
+        _roadmapHtml() {
+            const { hot, cold, settings } = this.view;
+            const rm = hot.roadmap || { lines: [], nodes: [] };
+            const lines = rm.lines || [];
+            const lineById = Object.fromEntries(lines.map((l) => [l.id, l]));
+            const filter = this.local.roadmapLine || 'all';
+            const nodes = (rm.nodes || []).filter((n) => filter === 'all' || (n.lineIds || []).includes(filter));
+            const blurFuture = settings.spoilerBlur;
+            const legend = [`<button type="button" class="ad-tab-mini ${filter === 'all' ? 'ad-is-active' : ''}" data-ad-action="roadmap-filter" data-value="all">全部</button>`,
+                ...lines.map((l) => `<button type="button" class="ad-tab-mini ${filter === l.id ? 'ad-is-active' : ''}" data-ad-action="roadmap-filter" data-value="${esc(l.id)}"><span class="ad-line-dot" style="--ad-line-color:${esc(l.color || '#7aa8e8')}"></span>${esc(l.label)}</button>`)].join('');
+            const statusLabel = ROADMAP_STATUS_LABELS;
+            const nodeHtml = nodes.length ? nodes.map((n) => {
+                const isPast = n.status === 'past';
+                const isOpen = this.local.roadmapOpenId === n.id;
+                const isEditing = this.local.roadmapEditId === n.id;
+                const dots = (n.lineIds || []).map((id) => `<span class="ad-rm-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
+                const actions = isPast ? '' : `<div class="ad-rm-actions">
+                    ${isEditing ? `
+                        <input type="text" class="ad-input" data-ad-field="roadmap-title" data-ad-focus="roadmap-title-${esc(n.id)}" data-ad-id="${esc(n.id)}" maxlength="30" value="${esc(this._fieldValue(`roadmap-title-${n.id}`, n.title))}" placeholder="节点标题">
+                        <textarea class="ad-input" data-ad-field="roadmap-spoiler" data-ad-focus="roadmap-spoiler-${esc(n.id)}" data-ad-id="${esc(n.id)}" rows="2" maxlength="80" placeholder="简短剧情摘要">${esc(this._fieldValue(`roadmap-spoiler-${n.id}`, n.spoiler || ''))}</textarea>
+                        <button type="button" class="ad-mini" data-ad-action="roadmap-edit-done">完成</button>
+                    ` : `
+                        ${n.locked ? '' : `<button type="button" class="ad-mini" data-ad-action="roadmap-edit" data-id="${esc(n.id)}">编辑</button>`}
+                        ${n.status === 'forecast' && !n.locked ? `<button type="button" class="ad-mini" data-ad-action="roadmap-reroll-node" data-id="${esc(n.id)}">重骰节点</button>` : ''}
+                        <button type="button" class="ad-mini" data-ad-action="roadmap-lock" data-id="${esc(n.id)}">${n.locked ? '解锁' : '锁定'}</button>
+                        <button type="button" class="ad-mini" data-ad-action="roadmap-discuss" data-id="${esc(n.id)}">讨论调整</button>
+                    `}
+                </div>`;
+                return `<article class="ad-rm-node ad-rm-${esc(n.status)} ${n.stale ? 'ad-is-stale' : ''} ${n.locked ? 'ad-is-locked' : ''}">
+                    <div class="ad-rm-marker">${dots}</div>
+                    <div class="ad-rm-body">
+                        <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
+                            <span class="ad-rm-title">${esc(n.title)}</span>
+                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                        </button>
+                        <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(n.spoiler || '尚未展开')}</p>
+                        ${isOpen ? actions : ''}
+                    </div>
+                </article>`;
+            }).join('') : '<p class="ad-empty">路线图还没有站点。继续聊天，后台会读取原卡并生成可延伸的下一站。</p>';
+            const ai = hot.arc.authorIntent || {};
+            const fit = hot.arc.customFit || {};
+            const aiLocked = ai.locked === true;
+            const fitLocked = fit.locked === true;
+            const theme = `<details class="ad-details ad-theme-details">
+                <summary>原卡主题与当前适配</summary>
+                <div class="ad-card-body">
+                    <label class="ad-label">原卡核心主线与体验卖点</label>
+                    <textarea class="ad-input ${blurFuture ? 'ad-blurred' : ''}" data-ad-field="author-premise" data-ad-focus="author-premise" rows="2" maxlength="80" ${aiLocked ? 'readonly' : ''}>${esc(this._fieldValue('author-premise', ai.premise || ''))}</textarea>
+                    <label class="ad-label">原卡基调</label>
+                    <input type="text" class="ad-input" data-ad-field="author-tone" data-ad-focus="author-tone" maxlength="40" ${aiLocked ? 'readonly' : ''} value="${esc(this._fieldValue('author-tone', ai.tone || ''))}">
+                    <label class="ad-label">原卡未解钩子（一行一条）</label>
+                    <textarea class="ad-input" data-ad-field="author-seeds" data-ad-focus="author-seeds" rows="2" ${aiLocked ? 'readonly' : ''}>${esc(this._fieldValue('author-seeds', (ai.hookSeeds || []).join('\n')))}</textarea>
+                    <div class="ad-inline-actions">
+                        <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="toggle-author-lock">${aiLocked ? '解锁原卡主题' : '锁定原卡主题'}</button>
+                        <button type="button" class="ad-btn" data-ad-action="reread-card">重新精读世界书</button>
+                    </div>
+                    <div class="ad-fit-grid">
+                        ${[['tropeBlend', '题材融合'], ['pacingStyle', '节奏取舍'], ['castAngle', '角色魅力'], ['surpriseSlot', '意外留白']].map(([key, label]) => `<label class="ad-fit-field"><span>${label}</span><input type="text" class="ad-input" data-ad-field="customfit.${key}" data-ad-focus="fit-roadmap-${key}" maxlength="60" ${fitLocked ? 'readonly' : ''} value="${esc(this._fieldValue(`fit-roadmap-${key}`, fit[key] || (key === 'tropeBlend' ? fit.coreTwist || '' : '')))}" placeholder="${key === 'surpriseSlot' ? '保留 20%~30% 未知变数' : '按本卡底盘本土化'}"></label>`).join('')}
+                    </div>
+                    <div class="ad-inline-actions">
+                        <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="toggle-customfit-lock">${fitLocked ? '解锁当前适配' : '锁定当前适配'}</button>
+                    </div>
+                    <p class="ad-hint">优先级：原卡主题 &gt; 排除项 &gt; 已确认偏好 &gt; 自动推测偏好。未来站点默认毛玻璃遮盖，已发生站点不可修改。</p>
+                </div>
+            </details>`;
+            return `<section class="ad-pane ad-pane-roadmap">
+                <div class="ad-roadmap-head">
+                    <div class="ad-roadmap-filters">${legend}</div>
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="spoilerBlur" ${settings.spoilerBlur ? 'checked' : ''}><span>隐藏未来剧透</span></label>
+                    <span class="ad-inline-actions">
+                        <button type="button" class="ad-btn ad-btn-small" data-ad-action="reroll-roadmap-future" ${this.view.busyKind ? 'disabled' : ''}>重骰后续</button>
+                        ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
+                    </span>
+                </div>
+                <div class="ad-metro">${nodeHtml}</div>
+                ${theme}
+            </section>`;
+        }
+
+        _preferenceHtml() {
+            const { settings, cardTaste, tasteNotice } = this.view;
+            const scope = this.local.tasteScope === 'global' ? 'global' : 'card';
+            const layer = scope === 'global' ? settings.globalTaste : cardTaste;
+            const busy = !!this.view.tasteBusy;
+            const notice = tasteNotice ? `<div class="ad-taste-notice ad-is-${esc(tasteNotice.kind || 'info')}">${esc(tasteNotice.text || '')}</div>` : '';
+            const groups = PREFERENCE_CATEGORIES.map((cat) => {
+                const items = Array.isArray(layer?.[cat]) ? layer[cat] : [];
+                const rows = items.map((r) => {
+                    const tags = [];
+                    if (r.status === 'inferred') tags.push('<span class="ad-badge ad-is-inferred">推测</span>');
+                    else tags.push('<span class="ad-badge ad-is-confirmed">已确认</span>');
+                    tags.push(`<span class="ad-badge ad-is-perspective">${esc(PERSPECTIVE_LABELS[r.perspective] || r.perspective)}</span>`);
+                    if (r.polarity === 'avoid') tags.push('<span class="ad-badge ad-is-avoid">排除</span>');
+                    if (r.pinned) tags.push('<span class="ad-badge ad-is-pin">锁定</span>');
+                    return `<div class="ad-pref-item ${r.status === 'confirmed' ? 'ad-is-confirmed' : ''}">
+                        <div class="ad-pref-main"><span class="ad-pref-tag">${esc(r.tag)}</span>${tags.join('')}</div>
+                        ${r.note || r.evidence ? `<div class="ad-pref-note" title="${esc(r.evidence || '')}">${esc(r.note || r.evidence)}</div>` : ''}
+                        <div class="ad-pref-actions">
+                            ${r.status === 'inferred' ? `<button type="button" class="ad-mini" data-ad-action="confirm-pref" data-scope="${scope}" data-category="${cat}" data-id="${esc(r.id)}">确认</button>` : ''}
+                            ${scope === 'card' ? `<button type="button" class="ad-mini" data-ad-action="promote-pref" data-category="${cat}" data-id="${esc(r.id)}">移至全局</button>` : ''}
+                            <button type="button" class="ad-mini ${r.pinned ? 'ad-is-pin' : ''}" data-ad-action="pin-pref" data-scope="${scope}" data-category="${cat}" data-id="${esc(r.id)}">${r.pinned ? '解锁' : '锁定'}</button>
+                            <button type="button" class="ad-mini" data-ad-action="delete-pref" data-scope="${scope}" data-category="${cat}" data-id="${esc(r.id)}">${r.status === 'inferred' ? '删并屏蔽' : '删除'}</button>
+                        </div>
+                    </div>`;
+                }).join('');
+                return `<div class="ad-pref-group"><div class="ad-pref-group-head"><span>${esc(PREFERENCE_LABELS[cat] || cat)}</span><span class="ad-pref-count">${items.length} / ${{ tropes: 8, kinks: 10, style: 6, exclusions: 10 }[cat]}</span></div>${rows || '<p class="ad-empty-inline">暂无词条；继续聊天并反馈，系统会在证据足够时自动学习。</p>'}<div class="ad-pref-add"><input type="text" class="ad-input" data-ad-pref-input data-category="${cat}" maxlength="16" placeholder="手动添加${esc(PREFERENCE_LABELS[cat])}词条，回车确认"><button type="button" class="ad-mini" data-ad-action="add-pref" data-category="${cat}">添加</button></div></div>`;
+            }).join('');
+            return `<section class="ad-pane ad-pane-taste">
+                <div class="ad-pref-head">
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="autoLearnTaste" ${settings.autoLearnTaste ? 'checked' : ''}><span>自动学习</span></label>
+                    <span class="ad-taste-scope">
+                        <button type="button" class="ad-tab-mini ${scope === 'card' ? 'ad-is-active' : ''}" data-ad-action="set-taste-scope" data-scope="card">当前角色卡</button>
+                        <button type="button" class="ad-tab-mini ${scope === 'global' ? 'ad-is-active' : ''}" data-ad-action="set-taste-scope" data-scope="global">全局通用</button>
+                    </span>
+                </div>
+                ${notice}
+                <div class="ad-pref-groups">${groups}</div>
+                <details class="ad-details"><summary>立即分析更新 · 备份</summary>
+                    <div class="ad-inline-actions">
+                        <button type="button" class="ad-btn" data-ad-action="analyze-pref" ${busy ? 'disabled' : ''}>${busy ? '分析中…' : '立即分析更新'}</button>
+                        <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="export-taste">导出备份</button>
+                        <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="import-taste">导入备份</button>
+                        <input type="file" accept="application/json,.json" data-ad-taste-import hidden>
+                    </div>
+                    <p class="ad-hint">自动学习只依据真实输入、主动引导、剧情实际走势与明确反馈；单轮不会贴标签，确认或锁定后的词条不会被自动覆盖或淘汰。</p>
+                </details>
+            </section>`;
+        }
+
+        _settingsHtml() {
+            const { settings } = this.view;
+            const api = settings.api || {};
+            const memory = settings.memorySources || {};
+            const testing = this.view.apiTest?.kind === 'testing';
+            const testResult = this.view.apiTest && !testing
+                ? `<div class="ad-test-result ad-test-${esc(this.view.apiTest.kind || 'unknown')}">${esc(this.view.apiTest.message || '')}</div>` : '';
+            const apiForm = api.useSecondary ? `<div class="ad-api-form">
+                <label class="ad-label">Base URL</label>
+                <input type="text" class="ad-input" data-ad-field="api.baseUrl" data-ad-focus="api.baseUrl" value="${esc(this._fieldValue('api.baseUrl', api.baseUrl))}" placeholder="https://api.deepseek.com" autocomplete="off" spellcheck="false">
+                <label class="ad-label">API Key</label>
+                <input type="password" class="ad-input" data-ad-field="api.apiKey" data-ad-focus="api.apiKey" value="${esc(this._fieldValue('api.apiKey', api.apiKey))}" placeholder="本地/无鉴权中转可留空" autocomplete="off">
+                <div class="ad-two-col">
+                    <label class="ad-field-row"><span>Model</span><input type="text" class="ad-input" data-ad-field="api.model" data-ad-focus="api.model" value="${esc(this._fieldValue('api.model', api.model))}" placeholder="deepseek-chat" autocomplete="off" spellcheck="false"></label>
+                    <label class="ad-field-row"><span>最大字数</span><input type="number" class="ad-input" data-ad-field="api.maxTokens" data-ad-focus="api.maxTokens" min="100" max="8000" value="${esc(this._fieldValue('api.maxTokens', api.maxTokens))}"></label>
+                </div>
+                <div class="ad-two-col">
+                    <label class="ad-field-row"><span>超时（ms）</span><input type="number" class="ad-input" data-ad-field="api.timeoutMs" data-ad-focus="api.timeoutMs" min="3000" max="180000" step="1000" value="${esc(this._fieldValue('api.timeoutMs', api.timeoutMs))}"></label>
+                    <div class="ad-check-col">
+                        <label class="ad-check"><input type="checkbox" data-ad-toggle="api.disableThinking" ${api.disableThinking ? 'checked' : ''}><span>关闭思考</span></label>
+                        <label class="ad-check"><input type="checkbox" data-ad-toggle="api.streaming" ${api.streaming ? 'checked' : ''}><span>流式输出</span></label>
+                    </div>
+                </div>
+                <div class="ad-inline-actions"><button type="button" class="ad-btn" data-ad-action="test-api" ${testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试连通性'}</button></div>
+                ${testResult}
+                <p class="ad-hint">备用 API 由浏览器直接请求，必须允许 CORS。超时/429/503/CORS 只静默降级，不会弹窗或阻塞聊天。</p>
+            </div>` : '';
+            return `<section class="ad-pane ad-pane-settings">
+                <section class="ad-card">
+                    <div class="ad-card-head"><span class="ad-card-title">核心开关</span></div>
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="enabled" ${settings.enabled ? 'checked' : ''}><span>启用 AutoDirector</span></label>
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="autoLearnTaste" ${settings.autoLearnTaste ? 'checked' : ''}><span>自动学习偏好（仅本地存储）</span></label>
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="autoExtendRoadmap" ${settings.autoExtendRoadmap ? 'checked' : ''}><span>自动延伸路线图</span></label>
+                    <label class="ad-field-row"><span>判定骰子</span><select class="ad-select" data-ad-select="diceNotify"><option value="silent" ${settings.diceNotify === 'silent' ? 'selected' : ''}>后台静默</option><option value="pop" ${settings.diceNotify === 'pop' ? 'selected' : ''}>关键提示</option><option value="off" ${settings.diceNotify === 'off' ? 'selected' : ''}>关闭提示</option></select></label>
+                </section>
+                <section class="ad-card">
+                    <div class="ad-card-head"><span class="ad-card-title">API 来源</span></div>
+                    <div class="ad-api-source">
+                        <button type="button" class="ad-tab-mini ${!api.useSecondary ? 'ad-is-active' : ''}" data-ad-action="set-api-source" data-value="main">使用酒馆当前模型</button>
+                        <button type="button" class="ad-tab-mini ${api.useSecondary ? 'ad-is-active' : ''}" data-ad-action="set-api-source" data-value="secondary">使用备用 API</button>
+                    </div>
+                    ${apiForm}
+                </section>
+                <details class="ad-details"><summary>高级设置</summary>
+                    <div class="ad-settings-grid">
+                        <label class="ad-field-row"><span>剧情基调</span><select class="ad-select" data-ad-select="storyTone">${Object.entries(STORY_TONE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.storyTone === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+                        <label class="ad-field-row"><span>感情推进节奏</span><select class="ad-select" data-ad-select="romancePace">${Object.entries(ROMANCE_PACE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.romancePace === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+                        <label class="ad-field-row"><span>角色焦点</span><select class="ad-select" data-ad-select="castFocusMode"><option value="auto" ${settings.castFocusMode === 'auto' ? 'selected' : ''}>自动</option><option value="solo" ${settings.castFocusMode === 'solo' ? 'selected' : ''}>单角色深挖</option><option value="ensemble" ${settings.castFocusMode === 'ensemble' ? 'selected' : ''}>群像</option></select></label>
+                        <label class="ad-check"><input type="checkbox" data-ad-toggle="autoPlay" ${settings.autoPlay ? 'checked' : ''}><span>安全自动连播（最多 5 轮）</span></label>
+                        <label class="ad-check"><input type="checkbox" data-ad-toggle="showQuickReplies" ${settings.showQuickReplies ? 'checked' : ''}><span>输入框短动作提示条（默认关）</span></label>
+                        <label class="ad-field-row"><span>世界书精读上限</span><input type="number" class="ad-input" data-ad-field="deepReadMaxChars" data-ad-focus="deepReadMaxChars" min="2000" max="120000" step="500" value="${esc(this._fieldValue('deepReadMaxChars', memory.deepReadMaxChars))}"></label>
+                        <label class="ad-field-row"><span>重算拉取最近楼数</span><input type="number" class="ad-input" data-ad-field="recentFloorsForReplan" data-ad-focus="recentFloorsForReplan" min="2" max="80" value="${esc(this._fieldValue('recentFloorsForReplan', memory.recentFloorsForReplan))}"></label>
+                    </div>
+                    <div class="ad-inline-actions">
+                        <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="clear-card-data">清空本卡学习数据</button>
+                        <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="reset-settings">恢复默认设置</button>
+                    </div>
+                    <p class="ad-hint">默认只复用当前酒馆模型；备用 API 表单仅在选中时出现。所有学习数据保存在本地酒馆存储。</p>
+                </details>
+            </section>`;
+        }
+
         _directorHtml() {
             const { cold, hot, settings } = this.view;
             const messages = cold.directorChat || [];
@@ -8128,7 +9020,7 @@ const __ad_modules = {
                     ? `<div class="ad-rejects">${m.rejected.map((r) => `<div>未应用：${esc(r.reason)}${r.patch ? `（${esc(TARGET_LABELS[r.patch.target] || r.patch.target || '未知')}）` : ''}</div>`).join('')}</div>`
                     : '';
                 const state = !isUser && Array.isArray(m.patches) && m.patches.length
-                    ? (m.applied ? `<span class="ad-pill ${m.undo ? 'ad-is-undone' : 'ad-is-done'}">${m.undo ? '已撤回' : '已应用'}</span>` : `<button type="button" class="ad-btn ad-btn-small" data-ad-action="apply-patches" data-index="${index}" ${this.view.busyKind === 'deep' ? 'disabled' : ''}>应用这些 Patch</button>`)
+                    ? (m.applied ? `<span class="ad-pill ${m.undo || m.ignored ? 'ad-is-undone' : 'ad-is-done'}">${m.ignored ? '已取消' : (m.undo ? '已撤回' : '已应用')}</span>` : `<span><button type="button" class="ad-btn ad-btn-small" data-ad-action="apply-patches" data-index="${index}" ${this.view.busyKind === 'deep' ? 'disabled' : ''}>应用更改</button> <button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="ignore-patches" data-index="${index}">取消</button></span>`)
                     : '';
                 return `<div class="ad-msg ${isUser ? 'ad-is-user' : 'ad-is-director'}">
                     <div class="ad-msg-role">${isUser ? '你' : '导演'}${state ? ` ${state}` : ''}</div>
@@ -8136,23 +9028,28 @@ const __ad_modules = {
                     ${patchHtml}${rejected}
                 </div>`;
             }).join('');
-            const empty = '<p class="ad-empty">这是独立的导演私聊：可以谈底牌、雷点与改稿。记录只存在本聊天的 directorChat，与正文演员完全隔离。</p>';
+            const empty = '<p class="ad-empty">这是独立的导演对话：可以谈剧情走向、角色交汇与长期偏好。记录只存在本聊天，与正文演员完全隔离。</p>';
             const error = this.view.privateError ? `<div class="ad-warning">${esc(this.view.privateError)}</div>` : '';
             return `<section class="ad-pane ad-pane-director">
                 <div class="ad-director-head">
-                    <span class="ad-section-title">导演私聊 / Diff Patch</span>
+                    <span class="ad-section-title">导演对话 / 变更确认</span>
                     <span>
-                        <button type="button" class="ad-mini" data-ad-action="undo-patch" ${cold.lastPatchUndo ? '' : 'disabled'}>撤回上一步 Patch</button>
-                        <button type="button" class="ad-mini" data-ad-action="clear-director-chat">清空私聊</button>
+                        <button type="button" class="ad-mini" data-ad-action="undo-patch" ${cold.lastPatchUndo ? '' : 'disabled'}>撤回上一版</button>
+                        <button type="button" class="ad-mini" data-ad-action="clear-director-chat">清空对话</button>
                     </span>
                 </div>
                 <div class="ad-chat">${chat || empty}</div>
                 ${error}
+                <div class="ad-director-shortcuts">
+                    <button type="button" class="ad-mini" data-ad-action="director-shortcut" data-value="快进这段无信息过渡，直接推进到下一个交汇点。">快进过渡</button>
+                    <button type="button" class="ad-mini" data-ad-action="director-shortcut" data-value="把当前的拉扯与张力再推高一层，但不要违背角色人设。">增强拉扯与张力</button>
+                    <button type="button" class="ad-mini" data-ad-action="director-shortcut" data-value="安排一次角色交汇，让两条线在下一步产生交集。">安排角色交汇</button>
+                </div>
                 <div class="ad-director-input-row">
-                    <textarea class="ad-input" data-ad-field="director-input" data-ad-focus="director-input" rows="2" placeholder="例如：把第二幕写得更狠一点，但不要动我锁定的节点；Ctrl/Cmd+Enter 发送" ${this.view.privateBusy ? 'disabled' : ''}>${esc(this.local.directorDraft)}</textarea>
+                    <textarea class="ad-input" data-ad-field="director-input" data-ad-focus="director-input" rows="2" placeholder="例如：把下一段写得更狠一点，但不要动已发生的站点；Ctrl/Cmd+Enter 发送" ${this.view.privateBusy ? 'disabled' : ''}>${esc(this.local.directorDraft)}</textarea>
                     <button type="button" class="ad-btn ad-btn-primary" data-ad-action="send-director" ${this.view.privateBusy ? 'disabled' : ''}>${this.view.privateBusy ? '导演思考中…' : '发送'}</button>
                 </div>
-                <p class="ad-hint">锁定节点与锁定的作者意图不会被 Patch 覆盖；被拒绝的 Patch 会列在下方。所有修改先在卡片里预览，不会直接改正文。</p>
+                <p class="ad-hint">锁定站点与锁定的原卡主题不会被自动改写；变更会先出现在确认卡里，不会直接改正文。</p>
             </section>`;
         }
 
@@ -8160,7 +9057,7 @@ const __ad_modules = {
             const op = OP_LABELS[patch.op] || patch.op || '修改';
             const target = TARGET_LABELS[patch.target] || patch.target || '未知';
             return `<div class="ad-patch">
-                <div class="ad-patch-head"><span class="ad-patch-op ad-op-${esc(patch.op || 'update')}">${esc(op)}</span><span>${esc(target)}</span>${patch.id ? `<span class="ad-node-id">${esc(patch.id)}</span>` : ''}</div>
+                <div class="ad-patch-head"><span class="ad-patch-op ad-op-${esc(patch.op || 'update')}">${esc(op)}</span><span>${esc(target)}</span></div>
                 <div class="ad-patch-diff">
                     <div class="ad-patch-col"><span class="ad-patch-label">改前</span><pre>${esc(fmtPatchValue(patch.before))}</pre></div>
                     <div class="ad-patch-arrow" aria-hidden="true">→</div>
@@ -8278,8 +9175,8 @@ const __ad_modules = {
             const fit = this.view.hot.arc.customFit || {};
             const locked = fit.locked === true;
             const ro = locked ? 'readonly' : '';
-            const fields = [['coreTwist', '核心翻转'], ['pacingStyle', '节奏取舍'], ['castAngle', '角色放大'], ['surpriseSlot', '意外留白']];
-            const rows = fields.map(([key, label]) => `<label class="ad-fit-field"><span>${label}</span><input type="text" class="ad-input" data-ad-field="customfit.${key}" data-ad-focus="fit-${esc(prefix)}-${key}" maxlength="60" ${ro} value="${esc(this._fieldValue(`fit-${prefix}-${key}`, fit[key] || ''))}" placeholder="${key === 'surpriseSlot' ? '保留 20%~30% 未知变数，不能一眼看穿' : '贴合原卡与本卡口味'}"></label>`).join('');
+            const fields = [['tropeBlend', '题材融合'], ['pacingStyle', '节奏取舍'], ['castAngle', '角色魅力'], ['surpriseSlot', '意外留白']];
+            const rows = fields.map(([key, label]) => `<label class="ad-fit-field"><span>${label}</span><input type="text" class="ad-input" data-ad-field="customfit.${key}" data-ad-focus="fit-${esc(prefix)}-${key}" maxlength="60" ${ro} value="${esc(this._fieldValue(`fit-${prefix}-${key}`, fit[key] || (key === 'tropeBlend' ? fit.coreTwist || '' : '')))}" placeholder="${key === 'surpriseSlot' ? '保留 20%~30% 未知变数，不能一眼看穿' : '贴合原卡与本卡口味'}"></label>`).join('');
             return `<section class="ad-card ad-fit-card">
                 <div class="ad-card-head"><span class="ad-card-title">本卡定制剧情方案（口味 × 原卡）</span><span class="ad-card-sub">原卡底盘 &gt; 红线 &gt; 显式偏好 &gt; 推测画像</span>${locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</div>
                 <div class="ad-fit-grid">${rows}</div>
@@ -8398,7 +9295,7 @@ const __ad_modules = {
                 case 'set-focus': c.patchSettings({ castFocusMode: value }); break;
                 case 'toggle-autoplay': c.patchSettings({ autoPlay: !this.view.settings.autoPlay }); break;
                 case 'set-tab':
-                    this.local.tab = ['outline', 'director', 'archive'].includes(tab) ? tab : 'outline';
+                    this.local.tab = ['roadmap', 'director', 'taste', 'settings'].includes(tab) ? tab : 'roadmap';
                     this._renderDrawer();
                     break;
                 case 'toggle-author':
@@ -8458,8 +9355,64 @@ const __ad_modules = {
                 case 'profile-promote': c.promoteCardProfile(); break;
                 case 'analyze-profile': this._run(c.analyzeProfileAndTune()); break;
                 case 'toggle-customfit-lock': c.toggleCustomFitLock(); break;
+                case 'roadmap-filter':
+                    this.local.roadmapLine = value || 'all';
+                    this._renderDrawer();
+                    break;
+                case 'roadmap-toggle':
+                    this.local.roadmapOpenId = this.local.roadmapOpenId === id ? null : id;
+                    if (this.local.roadmapOpenId !== id) this.local.roadmapEditId = null;
+                    this._renderDrawer();
+                    break;
+                case 'roadmap-edit':
+                    this.local.roadmapOpenId = id;
+                    this.local.roadmapEditId = id;
+                    this._renderDrawer();
+                    break;
+                case 'roadmap-edit-done':
+                    this.local.roadmapEditId = null;
+                    this._renderDrawer();
+                    break;
+                case 'roadmap-reroll-node': this._run(c.rerollRoadmapStation(id)); break;
+                case 'roadmap-lock': c.toggleRoadmapNodeLock(id); break;
+                case 'roadmap-discuss': {
+                    const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);
+                    if (node) {
+                        this.local.tab = 'director';
+                        this.local.directorDraft = `关于路线节点「${node.title}」：`;
+                        this.local.roadmapOpenId = null;
+                        this._renderDrawer();
+                    }
+                    break;
+                }
+                case 'reroll-roadmap-future': this._run(c.rerollRoadmapFuture()); break;
+                case 'undo-roadmap': c.undoRoadmapChange(); break;
+                case 'confirm-pref': c.confirmPreferenceItem(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
+                case 'pin-pref': c.togglePreferencePin(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
+                case 'delete-pref': c.deletePreferenceItem(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
+                case 'promote-pref': c.promotePreferenceItem(btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
+                case 'add-pref': this._addPreference(btn.getAttribute('data-category')); break;
+                case 'analyze-pref': this._run(c.analyzeProfileAndTune()); break;
+                case 'set-api-source': c.patchSettings({ api: { useSecondary: value === 'secondary' } }); break;
+                case 'clear-card-data': c.clearCurrentCardData(); break;
+                case 'reset-settings': c.resetSettings(); break;
+                case 'ignore-patches': c.ignorePatches(Number(index)); break;
+                case 'director-shortcut':
+                    this.local.directorDraft = String(value || '');
+                    this._renderDrawer();
+                    break;
                 default: break;
             }
+        }
+
+        _addPreference(category) {
+            const input = this.drawer?.querySelector(`[data-ad-pref-input][data-category="${category}"]`);
+            const value = String(input?.value || '').trim();
+            if (!value) return;
+            const scope = this.local.tasteScope === 'global' ? 'global' : 'card';
+            this.controller.addPreference(scope, category, value, 'neutral');
+            if (input) input.value = '';
+            this.applyView(this.controller.getView());
         }
 
         _run(promise) {
@@ -8568,7 +9521,12 @@ const __ad_modules = {
             switch (name) {
                 case 'spoilerBlur': c.patchSettings({ spoilerBlur: t.checked }); break;
                 case 'autoAnalyzeProfile': c.patchSettings({ autoAnalyzeProfile: t.checked }); break;
-                case 'showChoicesBar': c.patchSettings({ showChoicesBar: t.checked }); break;
+                case 'autoLearnTaste': c.patchSettings({ autoLearnTaste: t.checked }); break;
+                case 'autoExtendRoadmap': c.patchSettings({ autoExtendRoadmap: t.checked }); break;
+                case 'enabled': c.patchSettings({ enabled: t.checked }); break;
+                case 'autoPlay': c.patchSettings({ autoPlay: t.checked }); break;
+                case 'showChoicesBar': c.patchSettings({ showChoicesBar: t.checked, showQuickReplies: t.checked }); break;
+                case 'showQuickReplies': c.patchSettings({ showQuickReplies: t.checked }); break;
                 case 'diceAnim': c.patchSettings({ diceAnim: t.checked }); break;
                 case 'useExtPrompts': c.patchSettings({ memorySources: { useExtPrompts: t.checked } }); break;
                 case 'api.useSecondary': c.patchSettings({ api: { useSecondary: t.checked } }); break;
@@ -8585,6 +9543,10 @@ const __ad_modules = {
         _onSelect(t) {
             const name = t.getAttribute('data-ad-select');
             if (name === 'diceMode') this.controller.patchSettings({ diceMode: t.value });
+            else if (name === 'diceNotify') this.controller.patchSettings({ diceNotify: t.value });
+            else if (name === 'storyTone') this.controller.patchSettings({ storyTone: t.value });
+            else if (name === 'romancePace') this.controller.patchSettings({ romancePace: t.value });
+            else if (name === 'castFocusMode') this.controller.patchSettings({ castFocusMode: t.value });
             this.applyView(this.controller.getView());
         }
 
@@ -8626,6 +9588,10 @@ const __ad_modules = {
                 c.editCustomFit(field.slice(10), value);
             } else if (field === 'taste-rule') {
                 c.updateTasteRule(el.getAttribute('data-ad-scope'), el.getAttribute('data-ad-category'), el.getAttribute('data-ad-id'), value);
+            } else if (field === 'roadmap-title') {
+                c.editRoadmapNode(el.getAttribute('data-ad-id'), { title: value });
+            } else if (field === 'roadmap-spoiler') {
+                c.editRoadmapNode(el.getAttribute('data-ad-id'), { spoiler: value });
             } else if (field.startsWith('api.')) {
                 const key = field.slice(4);
                 const numeric = ['maxTokens', 'timeoutMs'].includes(key);
@@ -8651,6 +9617,14 @@ const __ad_modules = {
                 event.preventDefault();
                 const confirm = this.drawer?.querySelector('[data-ad-action="confirm-change"]');
                 if (confirm) confirm.click();
+                return;
+            }
+            if (t && t.matches && t.matches('[data-ad-pref-input]') && event.key === 'Enter') {
+                event.preventDefault();
+                const category = t.getAttribute('data-category');
+                this.controller.addPreference(this.local.tasteScope === 'global' ? 'global' : 'card', category, t.value, 'neutral');
+                t.value = '';
+                this.applyView(this.controller.getView());
                 return;
             }
             if (t && t.matches && t.matches('[data-ad-field="director-input"]') && event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
@@ -8684,13 +9658,13 @@ const __ad_modules = {
      */
     const adapter = __require("adapter.js");
     const { createUI } = __require("ui.js");
-    const { normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node } = __require("schema.js");
+    const { normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node, normalizeRoadmap, rerollRoadmapNode: rerollRoadmapNodePure, rerollRoadmapFuture: rerollRoadmapFuturePure, makeRoadmapUndo, undoRoadmap: undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast } = __require("schema.js");
     const { findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision, shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue, canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices, makeFallbackCue, pickActor, evaluateIntimateRest } = __require("engine.js");
     const { buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory } = __require("lore.js");
     const { diagnoseBagu } = __require("bagu.js");
-    const { drawFallbackChoices, drawTemplate } = __require("templates.js");
+    const { drawFallbackChoices, drawTemplate, drawBranchSeed, drawBranchSeeds } = __require("templates.js");
     const { buildSpineMessages, parseSpineResponse, buildFallbackBootstrap, buildChunkExtractMessages, parseChunkExtractResponse, formatChunkNotes, buildEventBatchMessages, parseEventBatchResponse, buildReplanMessages, applyReplanResponse, buildCombinedMessages, parseCombinedResponse, selectCombinedInputs, buildDirectorChatMessages, parseDirectorChatResponse, buildL1RerollMessages, applyL1RerollResult, createDirectorLock, createDirectorRunner, invalidateDirectorLock } = __require("director.js");
-    const { appendFeedback, makeFloorFeedback, makeDirectFeedback, makeDirectorPreferenceFeedback, makeInferredCandidateFeedback, normalizeFeedbackQueue, normalizeTaste, normalizePlayProfile, normalizeCustomFit, normalizeDeckTilt, normalizeDismissedGuesses, TASTE_CATEGORIES, applyProfileUpdate, applyProfileReview, commitProfileReview, buildLocalCustomFit, mergeCustomFit, updateProfileField, dismissProfileGuess, promoteProfileToGlobal, promoteToGlobal, buildProfileReviewMessages, buildTasteDistillMessages, applyTastePatches, updateTasteRule, deleteTasteRule, toggleTastePinned, positiveStyleRules, mergedTasteRules, importTasteBundle, exportTasteBundle, isSubstantivePlayerInput, extractUserDelta, summarizeCustomInput, mapChoiceTone, summarizeOutcome, makeBehaviorRecord, textSig, reconcileBehaviorDigest, rollbackBehaviorDigest, appendBehaviorDigest, DISTILL_THRESHOLD, emptyPlayProfile } = __require("taste.js");
+    const { appendFeedback, makeFloorFeedback, makeDirectFeedback, makeDirectorPreferenceFeedback, makeInferredCandidateFeedback, normalizeFeedbackQueue, normalizeTaste, normalizePlayProfile, normalizeCustomFit, normalizeDeckTilt, normalizeDismissedGuesses, TASTE_CATEGORIES, applyProfileUpdate, applyProfileReview, commitProfileReview, buildLocalCustomFit, mergeCustomFit, updateProfileField, dismissProfileGuess, promoteProfileToGlobal, promoteToGlobal, buildProfileReviewMessages, buildTasteDistillMessages, applyTastePatches, updateTasteRule, deleteTasteRule, toggleTastePinned, positiveStyleRules, mergedTasteRules, importTasteBundle, exportTasteBundle, isSubstantivePlayerInput, extractUserDelta, summarizeCustomInput, mapChoiceTone, summarizeOutcome, makeBehaviorRecord, textSig, reconcileBehaviorDigest, rollbackBehaviorDigest, appendBehaviorDigest, DISTILL_THRESHOLD, emptyPlayProfile, PREFERENCE_CATEGORIES, applyPreferenceUpdates, manualAddPreference, confirmPreference, deletePreference, togglePreferencePinned, dismissPreference, promotePreferenceToGlobal, preferenceExclusionTerms } = __require("taste.js");
 
     function mergeDeep(base, patch) {
         if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return patch;
@@ -9053,9 +10027,11 @@ const __ad_modules = {
             });
             this.cold.behaviorDigest = reconciled.digest;
             this.cold.turnsSinceProfile = reconciled.turnsSinceProfile;
+            this.cold.turnsSinceLearn = reconciled.turnsSinceProfile;
             const found = findLatestSnapshot(chat);
             this.hot = fitSnapshot(found ? found.snapshot : defaultHotState());
             this.hot.castFocus = resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
+            this.hot = fitSnapshot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
             this.lastSnapshotFloor = found ? found.index : null;
             this.pendingTurn = null;
             this.preparedNonce = -1;
@@ -9329,13 +10305,17 @@ const __ad_modules = {
                         const appended = appendBehaviorDigest(this.cold.behaviorDigest, record);
                         this.cold.behaviorDigest = appended.digest;
                         this.cold.turnsSinceProfile = Math.min(999, (this.cold.turnsSinceProfile || 0) + 1);
+                        this.cold.turnsSinceLearn = this.cold.turnsSinceProfile;
                     }
                 } catch (e) {
                     logUnexpected('behaviorDigest', e);
                 }
             }
 
-            this.hot = fitSnapshot({ ...hot, castFocus: resolveCastFocus({ hot, settings: this.settings, coreCastCount: this.coreCastCount }) });
+            this.hot = fitSnapshot(this.syncRoadmapHot(
+                { ...hot, castFocus: resolveCastFocus({ hot, settings: this.settings, coreCastCount: this.coreCastCount }) },
+                { autoExtend: this.settings.autoExtendRoadmap },
+            ));
             adapter.clearActorPrompt();
             adapter.writeSnapshotAt(id, this.hot);
             adapter.writeChatCold(this.cold);
@@ -9392,10 +10372,14 @@ const __ad_modules = {
         getTasteContext() {
             const cardTaste = normalizeTaste(this.cardTaste);
             const globalTaste = normalizeTaste(this.settings.globalTaste);
+            const exclusionTerms = [...new Set([
+                ...preferenceExclusionTerms(cardTaste), ...preferenceExclusionTerms(globalTaste),
+            ])];
             return {
                 cardTaste, globalTaste,
                 likes: mergedTasteRules(cardTaste, globalTaste, 'likes'),
-                dislikes: mergedTasteRules(cardTaste, globalTaste, 'dislikes'),
+                dislikes: [...mergedTasteRules(cardTaste, globalTaste, 'dislikes'), ...exclusionTerms.map((rule) => ({ rule }))],
+                exclusions: exclusionTerms,
                 stylePref: positiveStyleRules(cardTaste, globalTaste, 6),
             };
         }
@@ -9407,6 +10391,8 @@ const __ad_modules = {
                 cardProfile: this.cardProfile,
                 globalProfile: this.settings.globalProfile,
                 dismissedGuesses: this.cold.dismissedGuesses,
+                cardTaste: this.cardTaste,
+                globalTaste: this.settings.globalTaste,
                 authorIntent: this.hot.arc.authorIntent,
                 storyBible: {
                     authorIntent: sb.authorIntent || this.hot.arc.authorIntent,
@@ -9471,6 +10457,7 @@ const __ad_modules = {
             if (!res.removed) return false;
             this.cold.behaviorDigest = res.digest;
             this.cold.turnsSinceProfile = res.turnsSinceProfile;
+            this.cold.turnsSinceLearn = res.turnsSinceProfile;
             adapter.writeChatCold(this.cold);
             void adapter.persistChat();
             return true;
@@ -9547,8 +10534,10 @@ const __ad_modules = {
             if (!this.settings.enabled) return;
             if (this.dailyBusyKind) await this.waitForDailyIdle(6000);
             if (this.tasteBusy || this.dailyBusyKind) return;
-            if (!skipProfile && this.settings.autoAnalyzeProfile
-                && (this.cold.turnsSinceProfile || 0) >= 8 && (this.cold.behaviorDigest?.length || 0) >= 2) {
+            const digestReady = (this.cold.behaviorDigest?.length || 0) >= 2;
+            if (!skipProfile && this.settings.autoLearnTaste !== false
+                && (((this.cold.turnsSinceProfile || 0) >= 8 && digestReady)
+                    || (this.cold.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD)) {
                 await this.reviewProfile({ manual: false, tune: false });
             }
             if (this.tasteBusy) return;
@@ -9643,8 +10632,8 @@ const __ad_modules = {
         /** Standalone low-frequency semantic review; failure keeps digest/turns untouched. */
         async reviewProfile({ manual = false, tune = false } = {}) {
             if (!this.settings.enabled || this.tasteBusy) return false;
-            if (!manual && (!this.settings.autoAnalyzeProfile || (this.cold.turnsSinceProfile || 0) < 8)) return false;
-            if (!manual && (this.cold.behaviorDigest?.length || 0) < 2) return false;
+            if (!manual && (this.settings.autoLearnTaste === false
+                || ((this.cold.turnsSinceProfile || 0) < 8 && (this.cold.feedbackQueue?.length || 0) < DISTILL_THRESHOLD))) return false;
             if (this.dailyBusyKind) {
                 const idle = await this.waitForDailyIdle(8000);
                 if (!idle) {
@@ -9665,6 +10654,7 @@ const __ad_modules = {
                 behaviorDigest: ctx.behaviorDigest, cardProfile: ctx.cardProfile, globalProfile: ctx.globalProfile,
                 dismissedGuesses: ctx.dismissedGuesses, authorIntent: ctx.authorIntent, storyBible: ctx.storyBible,
                 customFit: ctx.customFit, manual, includeL2: manual || tune,
+                cardTaste: ctx.cardTaste, globalTaste: ctx.globalTaste,
             });
             const opId = ++this.tasteOp;
             this.tasteBusy = true;
@@ -9695,11 +10685,13 @@ const __ad_modules = {
                 }
                 const committed = commitProfileReview({
                     cardProfile: this.cardProfile, behaviorDigest: this.cold.behaviorDigest, turnsSinceProfile: this.cold.turnsSinceProfile,
-                    dismissedGuesses: this.cold.dismissedGuesses, review, feedbackQueue: this.cold.feedbackQueue,
+                    dismissedGuesses: this.cold.dismissedGuesses, review, feedbackQueue: this.cold.feedbackQueue, cardTaste: this.cardTaste,
                 });
                 const reviewed = committed;
                 this.cardProfile = normalizePlayProfile(committed.cardProfile);
+                this.cardTaste = normalizeTaste(committed.taste);
                 this.cold.cardProfile = deepClone(this.cardProfile);
+                this.cold.cardTaste = deepClone(this.cardTaste);
                 this.cold.feedbackQueue = normalizeFeedbackQueue(reviewed.feedbackQueue);
                 let hotChanged = false;
                 const fitSource = isPlainObject(review.customFitUpdate) ? review.customFitUpdate : (isPlainObject(parsed.customFitUpdate) ? parsed.customFitUpdate : null);
@@ -9721,6 +10713,7 @@ const __ad_modules = {
                 // A successful review consumes the evidence window and resets the counter.
                 this.cold.behaviorDigest = committed.behaviorDigest;
                 this.cold.turnsSinceProfile = committed.turnsSinceProfile;
+                this.cold.turnsSinceLearn = committed.turnsSinceProfile;
                 this.cold.cardTaste = deepClone(this.cardTaste);
                 adapter.writeChatCold(this.cold);
                 void adapter.writeCardProfile(this.cardProfile);
@@ -9800,6 +10793,85 @@ const __ad_modules = {
             return true;
         }
 
+        /* ---- v8 inferred taste, perspective-aware ------------------ */
+
+        addPreference(scope, category, tag, perspective = 'neutral') {
+            if (!PREFERENCE_CATEGORIES.includes(category)) return false;
+            const target = scope === 'global' ? this.settings.globalTaste : this.cardTaste;
+            const polarity = category === 'exclusions' ? 'avoid' : 'prefer';
+            const res = manualAddPreference(target, category, { tag, perspective, polarity });
+            if (!res.ok) {
+                this.tasteNotice = { kind: 'warn', text: res.reason === 'cap-pinned' ? '该栏已满且规则都已锁定。' : '词条不能为空或该栏已满。' };
+                this.emit();
+                return false;
+            }
+            if (scope === 'global') this.setGlobalTaste(res.taste);
+            else this.setCardTaste(res.taste);
+            this.tasteNotice = null;
+            return true;
+        }
+
+        confirmPreferenceItem(scope, category, id) {
+            const target = scope === 'global' ? this.settings.globalTaste : this.cardTaste;
+            const res = confirmPreference(target, category, id);
+            if (!res.ok) return false;
+            if (scope === 'global') this.setGlobalTaste(res.taste);
+            else this.setCardTaste(res.taste);
+            return true;
+        }
+
+        deletePreferenceItem(scope, category, id) {
+            const target = scope === 'global' ? this.settings.globalTaste : this.cardTaste;
+            if (scope === 'global') {
+                const res = deletePreference(target, category, id);
+                if (!res.ok) return false;
+                this.setGlobalTaste(res.taste);
+                return true;
+            }
+            const item = normalizeTaste(target)[category].find((r) => r.id === id);
+            if (!item) return false;
+            if (item.status === 'inferred' || item.pinned) {
+                const res = dismissPreference(target, category, id, this.cold.dismissedGuesses);
+                if (!res.ok) return false;
+                this.cold.dismissedGuesses = normalizeDismissedGuesses(res.dismissedGuesses);
+                this.setCardTaste(res.taste);
+                this.cold.dismissedGuesses = normalizeDismissedGuesses(res.dismissedGuesses);
+                adapter.writeChatCold(this.cold);
+                this.tasteNotice = { kind: 'ok', text: '已删除并屏蔽这条推测，之后不会重复写入。' };
+                this.emit();
+                return true;
+            }
+            const res = deletePreference(target, category, id);
+            if (!res.ok) return false;
+            this.setCardTaste(res.taste);
+            return true;
+        }
+
+        togglePreferencePin(scope, category, id) {
+            const target = scope === 'global' ? this.settings.globalTaste : this.cardTaste;
+            const res = togglePreferencePinned(target, category, id);
+            if (!res.ok) return false;
+            if (scope === 'global') this.setGlobalTaste(res.taste);
+            else this.setCardTaste(res.taste);
+            return true;
+        }
+
+        promotePreferenceItem(category, id) {
+            const res = promotePreferenceToGlobal({ cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste, category, id });
+            if (!res.ok) {
+                this.tasteNotice = { kind: 'warn', text: res.reason === 'global-full' ? '全局该栏已满，请先清理。' : '这条词条已不在当前卡。' };
+                this.emit();
+                return false;
+            }
+            this.settings = normalizeSettings({ ...this.settings, globalTaste: res.globalTaste });
+            adapter.writeGlobalSettings(this.settings);
+            void adapter.persistSettings();
+            this.setCardTaste(res.cardTaste);
+            this.tasteNotice = { kind: 'ok', text: res.alreadyGlobal ? '全局已有同款。' : '已移至全局通用。' };
+            this.emit();
+            return true;
+        }
+
         exportTaste() {
             return exportTasteBundle({
                 cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
@@ -9871,7 +10943,7 @@ const __ad_modules = {
         /* ---- customFit editing ----------------------------------- */
 
         editCustomFit(field, value) {
-            if (!['coreTwist', 'pacingStyle', 'castAngle', 'surpriseSlot'].includes(field)) return false;
+            if (!['tropeBlend', 'coreTwist', 'pacingStyle', 'castAngle', 'surpriseSlot'].includes(field)) return false;
             if (this.hot.arc.customFit.locked) {
                 this.setStatus('本卡定制方案已锁定，请先解锁再改。', 'warn');
                 return false;
@@ -10054,7 +11126,7 @@ const __ad_modules = {
                         : [],
                 });
                 const fit = newHot.arc.customFit;
-                if (!fit.coreTwist && !fit.pacingStyle && !fit.castAngle) {
+                if (!fit.tropeBlend && !fit.coreTwist && !fit.pacingStyle && !fit.castAngle) {
                     newHot.arc.customFit = buildLocalCustomFit({
                         authorIntent: newHot.arc.authorIntent, cardProfile: this.cardProfile, globalProfile: this.settings.globalProfile,
                         cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
@@ -10090,7 +11162,7 @@ const __ad_modules = {
                         cardTaste: this.cardTaste, globalTaste: this.settings.globalTaste,
                     });
                     const incomingFit = parsed.hot.arc.customFit;
-                    const fit = incomingFit && (incomingFit.coreTwist || incomingFit.pacingStyle || incomingFit.castAngle) ? incomingFit : localFit;
+                    const fit = incomingFit && (incomingFit.tropeBlend || incomingFit.coreTwist || incomingFit.pacingStyle || incomingFit.castAngle) ? incomingFit : localFit;
                     const merged = mergeCustomFit(this.hot.arc.customFit, fit);
                     if (merged.ok) newHot.arc.customFit = merged.customFit;
                 }
@@ -10282,7 +11354,8 @@ const __ad_modules = {
             const coldBase = deepClone(this.cold);
             const taste = this.getTasteContext();
             const profileContext = this.getProfileContext();
-            const profileReviewDue = this.settings.autoAnalyzeProfile && (coldBase.turnsSinceProfile || 0) >= 8;
+            const profileReviewDue = this.settings.autoLearnTaste !== false
+                && ((coldBase.turnsSinceProfile || 0) >= 8 || (coldBase.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
             const recent = buildRecentDialogue(chat, { floors: 3, maxChars: 360 });
             const inputs = selectCombinedInputs({ hot: hotBase, cold: coldBase, settings, rng: Math.random, likes: taste.likes });
             const built = buildCombinedMessages({
@@ -10327,15 +11400,18 @@ const __ad_modules = {
             if (profileReviewDue && review) {
                 const committed = commitProfileReview({
                     cardProfile: this.cardProfile, behaviorDigest: nextCold.behaviorDigest, turnsSinceProfile: nextCold.turnsSinceProfile,
-                    dismissedGuesses: nextCold.dismissedGuesses, review, feedbackQueue: nextCold.feedbackQueue,
+                    dismissedGuesses: nextCold.dismissedGuesses, review, feedbackQueue: nextCold.feedbackQueue, cardTaste: this.cardTaste,
                 });
                 if (committed.ok) {
                     committedReview = committed;
                     this.cardProfile = normalizePlayProfile(committed.cardProfile);
+                    this.cardTaste = normalizeTaste(committed.taste);
+                    nextCold.cardTaste = deepClone(this.cardTaste);
                     nextCold.feedbackQueue = normalizeFeedbackQueue(committed.feedbackQueue);
                     // A completed review consumes the evidence window; failures never reach here.
                     nextCold.behaviorDigest = committed.behaviorDigest;
                     nextCold.turnsSinceProfile = committed.turnsSinceProfile;
+                    nextCold.turnsSinceLearn = committed.turnsSinceProfile;
                     this.tasteNotice = { kind: 'ok', text: `画像复盘完成：采纳 ${committed.accepted.length} 项推测，候选 ${committed.candidates.length} 条` };
                 }
             }
@@ -10354,7 +11430,7 @@ const __ad_modules = {
             }
             const tiltSource = (profileReviewDue ? review?.deckTilt : null) || obj.deckTilt;
             if (isPlainObject(tiltSource)) nextCold.deckTilt = normalizeDeckTilt(tiltSource);
-            nextHot = fitSnapshot(nextHot);
+            nextHot = fitSnapshot(this.syncRoadmapHot(nextHot, { autoExtend: this.settings.autoExtendRoadmap }));
             nextCold.cardTaste = deepClone(this.cardTaste);
             nextCold.cardProfile = deepClone(this.cardProfile);
 
@@ -10571,7 +11647,118 @@ const __ad_modules = {
             }, delay);
         }
 
-        /* ------------------------------------------------------------ */
+        /* ---- v8 subway roadmap ------------------------------------ */
+
+        syncRoadmapHot(hot, { autoExtend = true } = {}) {
+            const arc = { l1: hot.arc?.l1 || [], l2: hot.arc?.l2 || [], act: hot.arc?.act || 1 };
+            const archived = archiveRoadmapPast(hot.roadmap || {});
+            if (archived.archived?.length && Array.isArray(this.cold?.pastArchive)) {
+                this.cold.pastArchive = [...this.cold.pastArchive, ...archived.archived].slice(-40);
+            }
+            let rm = normalizeRoadmap(archived.roadmap, { cast: hot.cast, arc });
+            if (autoExtend && this.settings.autoExtendRoadmap !== false && rm.nodes.length) {
+                const generated = normalizeRoadmap(null, { cast: hot.cast, arc });
+                const past = rm.nodes.filter((n) => n.status === 'past').slice(-6);
+                const keptOpen = rm.nodes.filter((n) => n.status !== 'past' && (n.status === 'current' || n.locked || n.origin === 'reroll'));
+                const titles = new Set([...keptOpen, ...past].map((n) => n.title));
+                const incoming = generated.nodes.filter((n) => n.status !== 'past' && !titles.has(n.title));
+                // Existing rerolled/locked/current stations win; otherwise follow the
+                // latest legacy timeline forecast so the map never remains a placeholder.
+                const merged = keptOpen.some((n) => n.status === 'current')
+                    ? [...keptOpen, ...incoming.filter((n) => n.status === 'forecast')]
+                    : [...incoming, ...keptOpen];
+                if (merged.length >= 2 || !generated.nodes.length) {
+                    rm = normalizeRoadmap({ ...rm, nodes: [...past, ...merged] });
+                }
+            }
+            return { ...hot, roadmap: rm };
+        }
+
+        refreshRoadmap({ autoExtend = true, persist = true } = {}) {
+            const next = this.syncRoadmapHot(this.hot, { autoExtend });
+            this.hot = fitSnapshot(next);
+            if (persist) this.persistHot();
+            return this.hot.roadmap;
+        }
+
+        editRoadmapNode(id, patch) {
+            const node = this.hot.roadmap?.nodes?.find((n) => n.id === id);
+            if (!node) return false;
+            if (node.status === 'past' || node.locked) {
+                this.setStatus(node.status === 'past' ? '已发生站点不可改动' : '该站点已锁定', 'warn');
+                return false;
+            }
+            const title = typeof patch === 'string' ? patch : patch?.title;
+            const spoiler = isPlainObject(patch) ? patch.spoiler : undefined;
+            const undo = makeRoadmapUndo(this.hot.roadmap);
+            const nodes = this.hot.roadmap.nodes.map((n) => (n.id === id ? {
+                ...n,
+                title: title !== undefined ? cleanString(title, 30, n.title) : n.title,
+                spoiler: spoiler !== undefined ? cleanString(spoiler, 80, n.spoiler) : n.spoiler,
+            } : n));
+            this.cold.lastRoadmapUndo = undo;
+            this.hot = fitSnapshot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
+            this.persistHot();
+            return true;
+        }
+
+        rerollRoadmapStation(id) {
+            const node = this.hot.roadmap?.nodes?.find((n) => n.id === id);
+            if (!node) return false;
+            if (node.status !== 'forecast' || node.locked) {
+                this.setStatus(node.locked ? '该站点已锁定' : '已发生/进行中的站点不能单站重骰', 'warn');
+                return false;
+            }
+            const seed = drawBranchSeed({ rng: Math.random, avoidKeys: [node.branchSeed] });
+            const undo = makeRoadmapUndo(this.hot.roadmap);
+            const res = rerollRoadmapNodePure({ roadmap: this.hot.roadmap, nodeId: id, seed, now: Date.now() });
+            if (!res.ok) { this.setStatus('这个站点暂时不能重骰（可能已锁定或没有新种子）', 'warn'); return false; }
+            this.cold.lastRoadmapUndo = undo;
+            this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), res.rejected].slice(-5);
+            this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
+            this.persistHot();
+            this.setStatus(`已重骰站点，换路种子：${seed.title || '新的变数'}`, 'ok');
+            return true;
+        }
+
+        rerollRoadmapFuture() {
+            const nodes = this.hot.roadmap?.nodes || [];
+            const forecast = nodes.filter((n) => n.status === 'forecast' && !n.locked);
+            if (!forecast.length) { this.setStatus('当前没有可重骰的未来站点', 'warn'); return false; }
+            const seeds = drawBranchSeeds(Math.min(4, forecast.length), { rng: Math.random, avoidKeys: forecast.map((n) => n.branchSeed).filter(Boolean) });
+            const undo = makeRoadmapUndo(this.hot.roadmap);
+            const res = rerollRoadmapFuturePure({ roadmap: this.hot.roadmap, seeds, now: Date.now() });
+            if (!res.ok) { this.setStatus('未来段重骰失败', 'warn'); return false; }
+            this.cold.lastRoadmapUndo = undo;
+            this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), ...res.rejected].slice(-5);
+            this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
+            this.persistHot();
+            this.setStatus('已整体重骰未来路线，已发生与锁定站点保持不变', 'ok');
+            return true;
+        }
+
+        undoRoadmapChange() {
+            const res = undoRoadmapPure({ roadmap: this.hot.roadmap, undo: this.cold.lastRoadmapUndo });
+            if (!res.ok) { this.setStatus('没有可回滚的路线图改动', 'warn'); return false; }
+            this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
+            this.cold.lastRoadmapUndo = null;
+            this.persistHot();
+            this.setStatus('已回滚上一版路线图', 'ok');
+            return true;
+        }
+
+        toggleRoadmapNodeLock(id) {
+            const node = this.hot.roadmap?.nodes?.find((n) => n.id === id);
+            if (!node) return false;
+            if (node.status === 'past') { this.setStatus('已发生站点永远是只读事实', 'warn'); return false; }
+            const undo = makeRoadmapUndo(this.hot.roadmap);
+            const nodes = this.hot.roadmap.nodes.map((n) => (n.id === id ? { ...n, locked: !n.locked } : n));
+            this.cold.lastRoadmapUndo = undo;
+            this.hot = fitSnapshot({ ...this.hot, roadmap: normalizeRoadmap({ ...this.hot.roadmap, nodes }) });
+            this.persistHot();
+            return true;
+        }
+
         /* UI-facing actions                                            */
         /* ------------------------------------------------------------ */
 
@@ -10679,6 +11866,36 @@ const __ad_modules = {
             } else {
                 this.emit();
             }
+        }
+
+        clearCurrentCardData() {
+            this.cardTaste = normalizeTaste({});
+            this.cardProfile = normalizePlayProfile({});
+            this.cold.cardTaste = deepClone(this.cardTaste);
+            this.cold.cardProfile = deepClone(this.cardProfile);
+            this.cold.behaviorDigest = [];
+            this.cold.turnsSinceProfile = 0;
+            this.cold.turnsSinceLearn = 0;
+            this.cold.turnsSinceLearn = 0;
+            this.cold.dismissedGuesses = [];
+            this.cold.feedbackQueue = [];
+            adapter.writeChatCold(this.cold);
+            void adapter.writeCardTaste(this.cardTaste);
+            void adapter.writeCardProfile(this.cardProfile);
+            void adapter.persistChat();
+            this.tasteNotice = { kind: 'ok', text: '已清空当前卡的学习数据与反馈队列。' };
+            this.emit();
+            return true;
+        }
+
+        resetSettings() {
+            const keep = { globalTaste: this.settings.globalTaste, globalProfile: this.settings.globalProfile };
+            this.settings = normalizeSettings(keep);
+            adapter.writeGlobalSettings(this.settings);
+            void adapter.persistSettings();
+            this.cancelAutoTimer();
+            this.emit();
+            return true;
         }
 
         fastForward() {
@@ -10972,7 +12189,7 @@ const __ad_modules = {
                 appliedMsg.applied = true;
                 appliedMsg.rejected = res.rejected;
             }
-            this.hot = res.hot;
+            this.hot = this.syncRoadmapHot({ ...res.hot }, { autoExtend: this.settings.autoExtendRoadmap });
             this.cold = resultCold;
             this.cold.lastPatchUndo = res.undo;
             this.cold = normalizeColdState(this.cold);
@@ -10984,12 +12201,31 @@ const __ad_modules = {
             return true;
         }
 
+        ignorePatches(index = null) {
+            const list = this.cold.directorChat;
+            let targetIndex = index;
+            if (targetIndex === null || targetIndex === undefined || !Number.isInteger(targetIndex)) {
+                for (let i = list.length - 1; i >= 0; i--) {
+                    if (list[i].role === 'assistant' && !list[i].applied && Array.isArray(list[i].patches) && list[i].patches.length) { targetIndex = i; break; }
+                }
+            }
+            const target = list[targetIndex];
+            if (!target || target.role !== 'assistant' || target.applied || !Array.isArray(target.patches) || !target.patches.length) return false;
+            target.applied = true;
+            target.ignored = true;
+            this.cold = normalizeColdState(this.cold);
+            adapter.writeChatCold(this.cold);
+            void adapter.persistChat();
+            this.emit();
+            return true;
+        }
+
         undoPatch() {
             if (!this.cold.lastPatchUndo) return false;
             const restored = undoDirectorPatches(this.hot, this.cold, this.cold.lastPatchUndo);
             if (!restored) return false;
             this.preemptDailyForEdit();
-            this.hot = restored.hot;
+            this.hot = this.syncRoadmapHot({ ...restored.hot }, { autoExtend: this.settings.autoExtendRoadmap });
             this.cold = restored.cold;
             this.cold.lastPatchUndo = null;
             // Mark the most recent applied assistant card as undone.

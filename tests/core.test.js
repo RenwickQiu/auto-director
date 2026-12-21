@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import {
     normalizeHotState, normalizeSettings, normalizeColdState, normalizeStoryBible, fitSnapshot, snapshotBytes,
     repairJson, applyDirectorPatches, undoDirectorPatches, normalizeChoice, normalizeChoices, normalizeCheck,
-    SNAPSHOT_VERSION, SNAPSHOT_BUDGET_BYTES, LIMITS,
+    SNAPSHOT_VERSION, SNAPSHOT_BUDGET_BYTES, LIMITS, ROADMAP_LIMITS,
+    normalizeRoadmap, archiveRoadmapPast, roadmapForecastCount, shouldExtendRoadmap, rerollRoadmapNode, rerollRoadmapFuture,
+    makeRoadmapUndo, undoRoadmap,
 } from '../src/schema.js';
 import {
     TEMPLATES, TEMPLATE_CATEGORIES, INTIMATE_MATRIX, BASE_WEIGHTS, getTemplateWeights, drawIntimateVariation,
@@ -43,6 +45,9 @@ import {
     buildLocalCustomFit, mergeCustomFit, normalizeCustomFit, promoteProfileToGlobal, buildProfileReviewMessages,
     buildTasteDistillMessages, normalizeDismissedGuesses, normalizeDeckTilt, PROFILE_FIELDS, DISTILL_THRESHOLD,
     emptyPlayProfile, emptyCustomFit, flattenTasteRules, isDismissedGuess,
+    applyPreferenceUpdates, manualAddPreference, confirmPreference, deletePreference, togglePreferencePinned,
+    dismissPreference, promotePreferenceToGlobal, preferenceExclusionTerms, preferenceStyleRules,
+    PREFERENCE_CATEGORIES, PREFERENCE_LIMITS, PREFERENCE_LABELS, PERSPECTIVE_LABELS,
 } from '../src/taste.js';
 import { getTasteTilt } from '../src/templates.js';
 
@@ -204,7 +209,7 @@ test('fitSnapshot keeps the hot snapshot within 3.5KB even when bloated', () => 
     assert.ok(snapshotBytes(bloated) > SNAPSHOT_BUDGET_BYTES);
     const fitted = fitSnapshot(bloated);
     assert.ok(snapshotBytes(fitted) <= SNAPSHOT_BUDGET_BYTES, `snapshot is ${snapshotBytes(fitted)} bytes`);
-    assert.equal(fitted.v, 6);
+    assert.equal(fitted.v, 8);
     assert.deepEqual(JSON.parse(JSON.stringify(fitted)), fitted);
 });
 
@@ -1541,4 +1546,212 @@ test('customFit and profile prompts include evidence gates and taste/distill pro
     assert.match(distill.systemPrompt, /严格 JSON/);
     assert.match(distill.systemPrompt, /pinned:true/);
     assert.match(distill.systemPrompt, /origin/);
+});
+
+
+/* ------------------------------------------------------------------ */
+/* v8 subway roadmap and perspective-aware preference learning         */
+/* ------------------------------------------------------------------ */
+
+test('v8 settings default to zero-config: no quick bar, silent dice, auto learning and roadmap extension', () => {
+    const s = normalizeSettings({});
+    assert.equal(s.enabled, true);
+    assert.equal(s.showChoicesBar, false);
+    assert.equal(s.showQuickReplies, false);
+    assert.equal(s.diceNotify, 'silent');
+    assert.equal(s.autoLearnTaste, true);
+    assert.equal(s.autoExtendRoadmap, true);
+    assert.equal(s.api.useSecondary, false);
+    assert.equal(s.storyTone, 'auto');
+    assert.equal(s.romancePace, 'auto');
+    assert.equal(s.api.maxTokens, 900);
+    const mapped = normalizeSettings({ storyTone: 'daily', romancePace: 'direct', showQuickReplies: true });
+    assert.equal(mapped.storyMode, 'daily');
+    assert.equal(mapped.intimacyMode, 'direct');
+    assert.equal(mapped.showChoicesBar, true);
+});
+
+test('v8 roadmap derives a multi-line transfer map from the legacy timeline and preserves forecast/past caps', () => {
+    const hot = makeHot({ castFocus: 'ensemble' });
+    assert.equal(hot.v, 8);
+    assert.ok(hot.roadmap.lines.some((l) => l.id === 'main'));
+    assert.ok(hot.roadmap.nodes.length >= 3);
+    assert.ok(hot.roadmap.nodes.some((n) => n.lineIds.length >= 2), 'expected at least one transfer station');
+    assert.ok(hot.roadmap.nodes.filter((n) => n.status === 'forecast').length >= 2);
+    assert.ok(hot.roadmap.nodes.filter((n) => n.status === 'forecast').length <= 4);
+    assert.ok(hot.roadmap.nodes.some((n) => n.status === 'current'));
+    assert.ok(hot.roadmap.nodes.every((n, i, arr) => i === 0 || n.order > arr[i - 1].order));
+
+    const raw = {
+        lines: [
+            { id: 'main', type: 'main', label: '主线' },
+            { id: 'char:A', type: 'char', label: 'A' },
+            { id: 'char:B', type: 'char', label: 'B' },
+            { id: 'char:C', type: 'char', label: 'C' },
+            { id: 'char:D', type: 'char', label: 'D' },
+            { id: 'char:E', type: 'char', label: 'E' },
+        ],
+        nodes: [
+            ...Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, order: i + 1, title: `已发生${i}`, spoiler: '事实', status: 'past', lineIds: ['main', 'char:A'] })),
+            { id: 'cur', order: 9, title: '此刻', spoiler: '进行中', status: 'current', lineIds: ['main'] },
+            ...Array.from({ length: 6 }, (_, i) => ({ id: `f${i}`, order: 10 + i, title: `未来${i}`, spoiler: '未发生', status: 'forecast', lineIds: ['main', 'char:B'] })),
+        ],
+    };
+    const rm = normalizeRoadmap(raw, { cast: { A: {}, B: {} } });
+    assert.equal(rm.lines.length, ROADMAP_LIMITS.lines);
+    assert.equal(rm.nodes.filter((n) => n.status === 'past').length, ROADMAP_LIMITS.pastHot);
+    assert.ok(rm.nodes.filter((n) => n.status === 'forecast').length <= ROADMAP_LIMITS.forecast);
+    const split = archiveRoadmapPast(raw);
+    assert.equal(split.archived.length, 2);
+    assert.equal(split.roadmap.nodes.filter((n) => n.status === 'past').length, 6);
+    assert.equal(roadmapForecastCount(rm) >= 2, true);
+    assert.equal(shouldExtendRoadmap(rm), false);
+    assert.equal(shouldExtendRoadmap(rm, { driftDetected: true }), true);
+});
+
+test('v8 roadmap reroll protects past/current/locked, avoids same branch seed, marks later stations stale and supports undo', () => {
+    const base = normalizeRoadmap({
+        lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:A', type: 'char', label: 'A' }],
+        nodes: [
+            { id: 'past', order: 1, title: '旧事', spoiler: '已发生', status: 'past', lineIds: ['main'], locked: true },
+            { id: 'cur', order: 2, title: '现在', spoiler: '进行中', status: 'current', lineIds: ['main'] },
+            { id: 'f1', order: 3, title: '未来一', spoiler: '旧未来一', status: 'forecast', lineIds: ['main'], branchSeed: 'same' },
+            { id: 'f2', order: 4, title: '未来二', spoiler: '旧未来二', status: 'forecast', lineIds: ['main', 'char:A'] },
+            { id: 'fl', order: 5, title: '锁定的未来', spoiler: '不动', status: 'forecast', lineIds: ['main'], locked: true },
+        ],
+    });
+    assert.equal(rerollRoadmapNode({ roadmap: base, nodeId: 'past', seed: { key: 'x', title: '新', hint: 'h' } }).ok, false);
+    assert.equal(rerollRoadmapNode({ roadmap: base, nodeId: 'cur', seed: { key: 'x', title: '新', hint: 'h' } }).ok, false);
+    assert.equal(rerollRoadmapNode({ roadmap: base, nodeId: 'fl', seed: { key: 'x', title: '新', hint: 'h' } }).ok, false);
+    assert.equal(rerollRoadmapNode({ roadmap: base, nodeId: 'f1', seed: { key: 'same', title: '重复', hint: 'h' } }).reason, 'same-seed');
+    const rerolled = rerollRoadmapNode({ roadmap: base, nodeId: 'f1', seed: { key: 'new', title: '新的转折', hint: '新的代价' }, now: 100 });
+    assert.equal(rerolled.ok, true);
+    assert.equal(rerolled.rejected.title, '未来一');
+    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'past').title, '旧事');
+    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'cur').title, '现在');
+    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'f1').title, '新的转折');
+    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'f1').branchSeed, 'new');
+    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'f2').stale, true);
+    assert.equal(rerolled.roadmap.nodes.find((n) => n.id === 'fl').title, '锁定的未来');
+
+    const whole = rerollRoadmapFuture({ roadmap: base, seeds: [{ key: 'a', title: '整段甲', hint: '甲' }, { key: 'b', title: '整段乙', hint: '乙' }], now: 200 });
+    assert.equal(whole.ok, true);
+    assert.equal(whole.roadmap.nodes.find((n) => n.id === 'past').title, '旧事');
+    assert.equal(whole.roadmap.nodes.find((n) => n.id === 'cur').title, '现在');
+    assert.equal(whole.roadmap.nodes.find((n) => n.id === 'f1').title !== '未来一', true);
+    assert.equal(whole.roadmap.nodes.find((n) => n.id === 'f2').title !== '旧未来二', true);
+    assert.equal(whole.roadmap.nodes.find((n) => n.id === 'fl').title, '锁定的未来');
+    assert.equal(whole.rejected.length, 2);
+
+    const undo = makeRoadmapUndo(base, 1);
+    const restored = undoRoadmap({ roadmap: rerolled.roadmap, undo });
+    assert.equal(restored.ok, true);
+    assert.deepEqual(restored.roadmap, base);
+});
+
+test('v8 preferences enforce two-turn evidence, keep active/victim perspectives separate, dismissed and pinned protection', () => {
+    const digest = normalizeBehaviorDigest([
+        makeBehaviorRecord({ turn: 1, choiceTone: 'bold', userDelta: '主动设局', outcome: '占先机' }),
+        makeBehaviorRecord({ turn: 2, choiceTone: 'probe', userDelta: '试探底线', outcome: '挑破' }),
+    ]);
+    const low = applyPreferenceUpdates(emptyTaste(), { tropes: [{ tag: '主动截胡/给别人戴绿帽', perspective: 'protagonist_active', polarity: 'prefer', evidenceTurns: [1] }] }, { digest });
+    assert.equal(low.taste.tropes.length, 0);
+    assert.equal(low.rejected[0].reason, 'insufficient-evidence');
+
+    const learned = applyPreferenceUpdates(emptyTaste(), {
+        tropes: [
+            { tag: '主动截胡/给别人戴绿帽', perspective: 'protagonist_active', polarity: 'prefer', note: '主动越界', evidenceTurns: [1, 2], evidence: '第1、2轮' },
+            { tag: '主动截胡/给别人戴绿帽', perspective: 'protagonist_passive', polarity: 'avoid', note: '不要苦主', evidenceTurns: [1, 2], evidence: '第1、2轮' },
+        ],
+        kinks: [{ tag: '嘴硬反差', perspective: 'neutral', polarity: 'prefer', evidenceTurns: [1, 2] }],
+        style: [{ tag: '口语短句', perspective: 'neutral', polarity: 'prefer', evidenceTurns: [1, 2] }],
+        exclusions: [{ tag: '主角被绿', perspective: 'protagonist_passive', polarity: 'avoid', evidenceTurns: [1, 2] }],
+    }, { digest });
+    assert.equal(learned.taste.tropes.length, 2);
+    assert.equal(learned.taste.tropes.some((r) => r.perspective === 'protagonist_active' && r.polarity === 'prefer'), true);
+    assert.equal(learned.taste.tropes.some((r) => r.perspective === 'protagonist_passive' && r.polarity === 'avoid'), true);
+    assert.equal(learned.taste.kinks.length, 1);
+    assert.equal(learned.taste.style.length, 1);
+    assert.equal(learned.taste.exclusions.length, 1);
+
+    const active = learned.taste.tropes.find((r) => r.perspective === 'protagonist_active');
+    const dismissed = dismissPreference(learned.taste, 'tropes', active.id, []);
+    assert.equal(dismissed.ok, true);
+    assert.equal(dismissed.taste.tropes.some((r) => r.id === active.id), false);
+    const again = applyPreferenceUpdates(dismissed.taste, { tropes: [{ tag: '主动截胡/给别人戴绿帽', perspective: 'protagonist_active', polarity: 'prefer', evidenceTurns: [1, 2] }] }, { digest, dismissedGuesses: dismissed.dismissedGuesses });
+    assert.equal(again.accepted.length, 0);
+    assert.ok(again.rejected.some((r) => r.reason === 'dismissed'));
+
+    const victim = dismissed.taste.tropes.find((r) => r.perspective === 'protagonist_passive');
+    const pinned = togglePreferencePinned(dismissed.taste, 'tropes', victim.id, true);
+    assert.equal(pinned.ok, true);
+    const attempted = applyPreferenceUpdates(pinned.taste, { tropes: [{ tag: '主动截胡/给别人戴绿帽', perspective: 'protagonist_passive', polarity: 'avoid', note: '覆盖', evidenceTurns: [1, 2] }] }, { digest });
+    assert.ok(attempted.rejected.some((r) => r.reason === 'pinned'));
+    assert.equal(attempted.taste.tropes.find((r) => r.perspective === 'protagonist_passive').note, '不要苦主');
+
+    const added = manualAddPreference(emptyTaste(), 'kinks', { tag: '丝袜高跟', perspective: 'neutral' });
+    assert.equal(added.ok, true);
+    assert.equal(added.taste.kinks[0].status, 'confirmed');
+    const confirmed = confirmPreference(added.taste, 'kinks', added.id);
+    assert.equal(confirmed.taste.kinks[0].status, 'confirmed');
+    assert.equal(deletePreference(confirmed.taste, 'kinks', added.id).taste.kinks.length, 0);
+    assert.deepEqual(preferenceExclusionTerms(learned.taste).includes('主角被绿'), true);
+    assert.ok(preferenceStyleRules(learned.taste).includes('口语短句'));
+    assert.deepEqual(PREFERENCE_CATEGORIES, ['tropes', 'kinks', 'style', 'exclusions']);
+    assert.ok(PREFERENCE_LABELS.exclusions && PERSPECTIVE_LABELS.protagonist_active);
+});
+
+test('v8 preference caps keep pinned items and promoteToGlobal keeps perspective identity', () => {
+    const tropes = Array.from({ length: PREFERENCE_LIMITS.tropes - 1 }, (_, i) => ({ tag: `题材${i}`, perspective: 'neutral', polarity: 'prefer', status: 'inferred' }));
+    const base = normalizeTaste({ tropes: [{ tag: '锁定题材', perspective: 'neutral', polarity: 'prefer', pinned: true }, ...tropes] });
+    const res = applyPreferenceUpdates(base, { tropes: [{ tag: '新题材', perspective: 'neutral', polarity: 'prefer', evidenceTurns: [1, 2] }] }, { digest: [makeBehaviorRecord({ turn: 1, choiceTone: 'custom', userDelta: 'x', outcome: 'y' }), makeBehaviorRecord({ turn: 2, choiceTone: 'custom', userDelta: 'x', outcome: 'y' })] });
+    assert.equal(res.taste.tropes.length, PREFERENCE_LIMITS.tropes);
+    assert.ok(res.taste.tropes.some((r) => r.tag === '锁定题材' && r.pinned));
+    const card = normalizeTaste({ tropes: [{ id: 'tr1', tag: '主动截胡', perspective: 'protagonist_active', polarity: 'prefer' }] });
+    const promoted = promotePreferenceToGlobal({ cardTaste: card, globalTaste: emptyTaste(), category: 'tropes', id: 'tr1' });
+    assert.equal(promoted.ok, true);
+    assert.equal(promoted.cardTaste.tropes.length, 0);
+    assert.equal(promoted.globalTaste.tropes[0].perspective, 'protagonist_active');
+});
+
+test('v8 review prompt asks for preferenceUpdates and tropeBlend, and exclusions never enter actor prompt', () => {
+    const review = buildProfileReviewMessages({
+        behaviorDigest: [], cardProfile: emptyPlayProfile(), globalProfile: emptyPlayProfile(), dismissedGuesses: [],
+        authorIntent: { premise: '旧钟楼的秘密' }, customFit: emptyCustomFit(),
+        cardTaste: normalizeTaste({ exclusions: [{ tag: '主角被绿', perspective: 'protagonist_passive', polarity: 'avoid' }], style: [{ tag: '口语短句' }] }),
+    });
+    assert.match(review.systemPrompt, /preferenceUpdates/);
+    assert.match(review.systemPrompt, /protagonist_active/);
+    assert.match(review.systemPrompt, /tropeBlend/);
+    const exclusions = preferenceExclusionTerms(normalizeTaste({ exclusions: [{ tag: '主角被绿', perspective: 'protagonist_passive', polarity: 'avoid' }], style: [{ tag: '口语短句' }] }));
+    const hot = makeHot();
+    const settings = quietSettings();
+    const prompt = buildActorPrompt({ cue: '她把杯子推远', hot, settings, actorName: '林晚', dislikes: exclusions, stylePrefs: ['口语短句'] });
+    assert.doesNotMatch(prompt, /主角被绿/);
+    assert.match(prompt, /口语短句/);
+    assert.equal(isActorPromptClean(prompt, { hot, settings, dislikes: exclusions }), true);
+});
+
+test('v8 preference review commit applies evidence-gated tropes and consumes the evidence window', () => {
+    const digest = normalizeBehaviorDigest([
+        makeBehaviorRecord({ turn: 1, choiceTone: 'bold', userDelta: '主动设局', outcome: '占先机' }),
+        makeBehaviorRecord({ turn: 2, choiceTone: 'probe', userDelta: '主动试探', outcome: '挑破' }),
+    ]);
+    const done = commitProfileReview({
+        cardProfile: emptyPlayProfile(), behaviorDigest: digest, turnsSinceProfile: 2, dismissedGuesses: [], feedbackQueue: [], cardTaste: emptyTaste(),
+        review: {
+            profileUpdate: {},
+            preferenceUpdates: {
+                tropes: [{ tag: '主动截胡/给别人戴绿帽', perspective: 'protagonist_active', polarity: 'prefer', note: '主动越界', evidenceTurns: [1, 2], evidence: '第1、2轮' }],
+                kinks: [], style: [], exclusions: [],
+            },
+        },
+    });
+    assert.equal(done.ok, true);
+    assert.equal(done.taste.tropes.length, 1);
+    assert.equal(done.taste.tropes[0].perspective, 'protagonist_active');
+    assert.equal(done.taste.tropes[0].status, 'inferred');
+    assert.equal(done.behaviorDigest.length, 0);
+    assert.equal(done.turnsSinceProfile, 0);
+    assert.equal(done.acceptedPreferences.length, 1);
 });

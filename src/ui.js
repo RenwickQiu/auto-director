@@ -7,13 +7,17 @@
  */
 import * as adapter from './adapter.js';
 import { STAGE_LABELS, THREAD_STAGES } from './schema.js';
+import { PREFERENCE_CATEGORIES, PREFERENCE_LABELS, PERSPECTIVE_LABELS } from './taste.js';
 import { previewCheckBadge, DICE_DOMAIN_LABEL, outcomeLabel } from './dice.js';
 
 const ACT_LABELS = ['第一幕', '第二幕', '第三幕', '第四幕'];
 const CAT_LABELS = { main: '主线', bond: '羁绊', world: '外部', daily: '日常', solo: '单人' };
 const OP_LABELS = { update: '修改', add: '新增', remove: '删除' };
+const ROADMAP_STATUS_LABELS = { past: '已发生', current: '进行中', forecast: '预测延伸' };
+const STORY_TONE_LABELS = { auto: '随原卡与学习自动匹配', daily: '日常', twist: '暗流反转', chaos: '高压混乱' };
+const ROMANCE_PACE_LABELS = { auto: '随原卡与学习自动匹配', slow: '慢炖', balanced: '均衡', direct: '直球' };
 const TARGET_LABELS = {
-    authorIntent: '作者意图', l0: 'L0 主线', l1: 'L1 节点', l2: 'L2 节点', event: '事件牌', cast: '角色', voice: '声线',
+    authorIntent: '原卡主题', l0: '主线', l1: '阶段节点', l2: '当前段节点', roadmap: '路线站点', event: '事件牌', cast: '角色', voice: '声线',
     thread: '暗线', wish: '愿望',
 };
 
@@ -62,13 +66,16 @@ class AutoDirectorUI {
         this.unsubscribe = null;
         this.local = {
             open: false,
-            tab: 'outline',
+            tab: 'roadmap',
             authorOpen: false,
             eventsOpen: false,
             choicesCollapsed: false,
             directorDraft: '',
             tasteScope: 'card',
             changeOpen: false,
+            roadmapLine: 'all',
+            roadmapOpenId: null,
+            roadmapEditId: null,
         };
         this.drafts = {};
         this._onRootClick = this._onRootClick.bind(this);
@@ -199,31 +206,12 @@ class AutoDirectorUI {
         }
     }
 
-    _choiceBarHtml(hot, pendingChoiceId, skipNextRoll) {
+    _choiceBarHtml(hot, pendingChoiceId, _skipNextRoll) {
         const choices = Array.isArray(hot.choices) ? hot.choices : [];
-        const pending = hot.pendingCheck;
-        const pendingBadge = pending ? previewCheckBadge(pending, hot, this.view.settings) : '';
-        const pendingHtml = pending
-            ? `<button type="button" class="ad-pending" data-ad-action="cancel-pending" title="点击取消本轮的待骰"><span class="ad-pending-dot"></span>待骰 · ${esc(pendingBadge || pending.label)} <span aria-hidden="true">×</span></button>`
-            : '';
-        const skipHtml = `<button type="button" class="ad-mini ${skipNextRoll ? 'ad-is-active' : ''}" data-ad-action="toggle-skip" aria-pressed="${skipNextRoll ? 'true' : 'false'}">${skipNextRoll ? '已跳过本轮判定' : '跳过本轮判定'}</button>`;
-        const collapseHtml = this.local.choicesCollapsed
-            ? `<button type="button" class="ad-mini ad-choice-expand" data-ad-action="toggle-collapse" aria-expanded="false">选项 ${choices.length} ▾</button>${pendingHtml}${skipHtml}`
-            : `<button type="button" class="ad-mini" data-ad-action="toggle-collapse" aria-expanded="true">折叠选项 ▴</button>`;
-        if (this.local.choicesCollapsed) {
-            return `<div class="ad-choice-row ad-is-collapsed">${collapseHtml}</div>`;
-        }
-        const capsules = choices.map((choice) => {
-            const badge = choice.check ? previewCheckBadge(choice.check, hot, this.view.settings) : '';
-            const selected = pendingChoiceId === choice.id;
-            return `<button type="button" class="ad-choice ${selected ? 'ad-is-selected' : ''}" data-ad-choice="${esc(choice.id)}" title="${esc(choice.text)}" aria-pressed="${selected ? 'true' : 'false'}">
-                <span class="ad-choice-label">${esc(choice.label)}</span>${badge ? `<span class="ad-choice-badge ${badge.startsWith('稳过') ? 'ad-is-auto' : ''}">${esc(badge)}</span>` : ''}
-            </button>`;
-        }).join('');
-        return `<div class="ad-choice-row">
-            <div class="ad-choices" role="group" aria-label="Galgame 选项">${capsules || '<span class="ad-choice-empty">等待导演给出下一步选项…</span>'}</div>
-            <div class="ad-choice-tools">${pendingHtml}${skipHtml}${collapseHtml}</div>
-        </div>`;
+        // Optional short action hints only: no percentages, no skip-roll noise,
+        // no collapse controls. Clicking fills the draft and never auto-sends.
+        const capsules = choices.map((choice) => `<button type="button" class="ad-choice ${pendingChoiceId === choice.id ? 'ad-is-selected' : ''}" data-ad-choice="${esc(choice.id)}" title="${esc(choice.text)}" aria-pressed="${pendingChoiceId === choice.id ? 'true' : 'false'}"><span class="ad-choice-label">${esc(choice.label)}</span></button>`).join('');
+        return `<div class="ad-choice-row"><div class="ad-choices" role="group" aria-label="可选动作提示">${capsules}</div></div>`;
     }
 
     _onDockClick(event) {
@@ -250,6 +238,7 @@ class AutoDirectorUI {
 
     showRoll(roll, { animate = true } = {}) {
         if (!this.rollbar || !roll) return;
+        if (this.view.settings.diceNotify !== 'pop') return;
         this._clearRollTimers();
         const reduce = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         const shouldAnimate = animate !== false && !reduce;
@@ -375,15 +364,16 @@ class AutoDirectorUI {
         </section>`;
 
         const tabs = `<nav class="ad-tabs" role="tablist" aria-label="AutoDirector 面板">
-            ${[['outline', '大纲'], ['director', '导演'], ['archive', '档案']].map(([id, label]) => `<button type="button" role="tab" class="ad-tab ${this.local.tab === id ? 'ad-is-active' : ''}" aria-selected="${this.local.tab === id ? 'true' : 'false'}" data-ad-action="set-tab" data-tab="${id}">${label}</button>`).join('')}
+            ${[['roadmap', '路线图'], ['director', '导演对话'], ['taste', '偏好学习'], ['settings', '设置']].map(([id, label]) => `<button type="button" role="tab" class="ad-tab ${this.local.tab === id ? 'ad-is-active' : ''}" aria-selected="${this.local.tab === id ? 'true' : 'false'}" data-ad-action="set-tab" data-tab="${id}">${label}</button>`).join('')}
         </nav>`;
 
         let pane;
         if (this.local.tab === 'director') pane = this._directorHtml();
-        else if (this.local.tab === 'archive') pane = this._archiveHtml();
-        else pane = this._outlineHtml(dis, deepBusy, blur);
+        else if (this.local.tab === 'taste') pane = this._preferenceHtml();
+        else if (this.local.tab === 'settings') pane = this._settingsHtml();
+        else pane = this._roadmapHtml();
 
-        return `${header}${quick}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
+        return `${header}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
     }
 
     _outlineHtml(dis, deepBusy, blur) {
@@ -489,6 +479,198 @@ class AutoDirectorUI {
         </section>`;
     }
 
+    _roadmapHtml() {
+        const { hot, cold, settings } = this.view;
+        const rm = hot.roadmap || { lines: [], nodes: [] };
+        const lines = rm.lines || [];
+        const lineById = Object.fromEntries(lines.map((l) => [l.id, l]));
+        const filter = this.local.roadmapLine || 'all';
+        const nodes = (rm.nodes || []).filter((n) => filter === 'all' || (n.lineIds || []).includes(filter));
+        const blurFuture = settings.spoilerBlur;
+        const legend = [`<button type="button" class="ad-tab-mini ${filter === 'all' ? 'ad-is-active' : ''}" data-ad-action="roadmap-filter" data-value="all">全部</button>`,
+            ...lines.map((l) => `<button type="button" class="ad-tab-mini ${filter === l.id ? 'ad-is-active' : ''}" data-ad-action="roadmap-filter" data-value="${esc(l.id)}"><span class="ad-line-dot" style="--ad-line-color:${esc(l.color || '#7aa8e8')}"></span>${esc(l.label)}</button>`)].join('');
+        const statusLabel = ROADMAP_STATUS_LABELS;
+        const nodeHtml = nodes.length ? nodes.map((n) => {
+            const isPast = n.status === 'past';
+            const isOpen = this.local.roadmapOpenId === n.id;
+            const isEditing = this.local.roadmapEditId === n.id;
+            const dots = (n.lineIds || []).map((id) => `<span class="ad-rm-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
+            const actions = isPast ? '' : `<div class="ad-rm-actions">
+                ${isEditing ? `
+                    <input type="text" class="ad-input" data-ad-field="roadmap-title" data-ad-focus="roadmap-title-${esc(n.id)}" data-ad-id="${esc(n.id)}" maxlength="30" value="${esc(this._fieldValue(`roadmap-title-${n.id}`, n.title))}" placeholder="节点标题">
+                    <textarea class="ad-input" data-ad-field="roadmap-spoiler" data-ad-focus="roadmap-spoiler-${esc(n.id)}" data-ad-id="${esc(n.id)}" rows="2" maxlength="80" placeholder="简短剧情摘要">${esc(this._fieldValue(`roadmap-spoiler-${n.id}`, n.spoiler || ''))}</textarea>
+                    <button type="button" class="ad-mini" data-ad-action="roadmap-edit-done">完成</button>
+                ` : `
+                    ${n.locked ? '' : `<button type="button" class="ad-mini" data-ad-action="roadmap-edit" data-id="${esc(n.id)}">编辑</button>`}
+                    ${n.status === 'forecast' && !n.locked ? `<button type="button" class="ad-mini" data-ad-action="roadmap-reroll-node" data-id="${esc(n.id)}">重骰节点</button>` : ''}
+                    <button type="button" class="ad-mini" data-ad-action="roadmap-lock" data-id="${esc(n.id)}">${n.locked ? '解锁' : '锁定'}</button>
+                    <button type="button" class="ad-mini" data-ad-action="roadmap-discuss" data-id="${esc(n.id)}">讨论调整</button>
+                `}
+            </div>`;
+            return `<article class="ad-rm-node ad-rm-${esc(n.status)} ${n.stale ? 'ad-is-stale' : ''} ${n.locked ? 'ad-is-locked' : ''}">
+                <div class="ad-rm-marker">${dots}</div>
+                <div class="ad-rm-body">
+                    <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
+                        <span class="ad-rm-title">${esc(n.title)}</span>
+                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                    </button>
+                    <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(n.spoiler || '尚未展开')}</p>
+                    ${isOpen ? actions : ''}
+                </div>
+            </article>`;
+        }).join('') : '<p class="ad-empty">路线图还没有站点。继续聊天，后台会读取原卡并生成可延伸的下一站。</p>';
+        const ai = hot.arc.authorIntent || {};
+        const fit = hot.arc.customFit || {};
+        const aiLocked = ai.locked === true;
+        const fitLocked = fit.locked === true;
+        const theme = `<details class="ad-details ad-theme-details">
+            <summary>原卡主题与当前适配</summary>
+            <div class="ad-card-body">
+                <label class="ad-label">原卡核心主线与体验卖点</label>
+                <textarea class="ad-input ${blurFuture ? 'ad-blurred' : ''}" data-ad-field="author-premise" data-ad-focus="author-premise" rows="2" maxlength="80" ${aiLocked ? 'readonly' : ''}>${esc(this._fieldValue('author-premise', ai.premise || ''))}</textarea>
+                <label class="ad-label">原卡基调</label>
+                <input type="text" class="ad-input" data-ad-field="author-tone" data-ad-focus="author-tone" maxlength="40" ${aiLocked ? 'readonly' : ''} value="${esc(this._fieldValue('author-tone', ai.tone || ''))}">
+                <label class="ad-label">原卡未解钩子（一行一条）</label>
+                <textarea class="ad-input" data-ad-field="author-seeds" data-ad-focus="author-seeds" rows="2" ${aiLocked ? 'readonly' : ''}>${esc(this._fieldValue('author-seeds', (ai.hookSeeds || []).join('\n')))}</textarea>
+                <div class="ad-inline-actions">
+                    <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="toggle-author-lock">${aiLocked ? '解锁原卡主题' : '锁定原卡主题'}</button>
+                    <button type="button" class="ad-btn" data-ad-action="reread-card">重新精读世界书</button>
+                </div>
+                <div class="ad-fit-grid">
+                    ${[['tropeBlend', '题材融合'], ['pacingStyle', '节奏取舍'], ['castAngle', '角色魅力'], ['surpriseSlot', '意外留白']].map(([key, label]) => `<label class="ad-fit-field"><span>${label}</span><input type="text" class="ad-input" data-ad-field="customfit.${key}" data-ad-focus="fit-roadmap-${key}" maxlength="60" ${fitLocked ? 'readonly' : ''} value="${esc(this._fieldValue(`fit-roadmap-${key}`, fit[key] || (key === 'tropeBlend' ? fit.coreTwist || '' : '')))}" placeholder="${key === 'surpriseSlot' ? '保留 20%~30% 未知变数' : '按本卡底盘本土化'}"></label>`).join('')}
+                </div>
+                <div class="ad-inline-actions">
+                    <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="toggle-customfit-lock">${fitLocked ? '解锁当前适配' : '锁定当前适配'}</button>
+                </div>
+                <p class="ad-hint">优先级：原卡主题 &gt; 排除项 &gt; 已确认偏好 &gt; 自动推测偏好。未来站点默认毛玻璃遮盖，已发生站点不可修改。</p>
+            </div>
+        </details>`;
+        return `<section class="ad-pane ad-pane-roadmap">
+            <div class="ad-roadmap-head">
+                <div class="ad-roadmap-filters">${legend}</div>
+                <label class="ad-check"><input type="checkbox" data-ad-toggle="spoilerBlur" ${settings.spoilerBlur ? 'checked' : ''}><span>隐藏未来剧透</span></label>
+                <span class="ad-inline-actions">
+                    <button type="button" class="ad-btn ad-btn-small" data-ad-action="reroll-roadmap-future" ${this.view.busyKind ? 'disabled' : ''}>重骰后续</button>
+                    ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
+                </span>
+            </div>
+            <div class="ad-metro">${nodeHtml}</div>
+            ${theme}
+        </section>`;
+    }
+
+    _preferenceHtml() {
+        const { settings, cardTaste, tasteNotice } = this.view;
+        const scope = this.local.tasteScope === 'global' ? 'global' : 'card';
+        const layer = scope === 'global' ? settings.globalTaste : cardTaste;
+        const busy = !!this.view.tasteBusy;
+        const notice = tasteNotice ? `<div class="ad-taste-notice ad-is-${esc(tasteNotice.kind || 'info')}">${esc(tasteNotice.text || '')}</div>` : '';
+        const groups = PREFERENCE_CATEGORIES.map((cat) => {
+            const items = Array.isArray(layer?.[cat]) ? layer[cat] : [];
+            const rows = items.map((r) => {
+                const tags = [];
+                if (r.status === 'inferred') tags.push('<span class="ad-badge ad-is-inferred">推测</span>');
+                else tags.push('<span class="ad-badge ad-is-confirmed">已确认</span>');
+                tags.push(`<span class="ad-badge ad-is-perspective">${esc(PERSPECTIVE_LABELS[r.perspective] || r.perspective)}</span>`);
+                if (r.polarity === 'avoid') tags.push('<span class="ad-badge ad-is-avoid">排除</span>');
+                if (r.pinned) tags.push('<span class="ad-badge ad-is-pin">锁定</span>');
+                return `<div class="ad-pref-item ${r.status === 'confirmed' ? 'ad-is-confirmed' : ''}">
+                    <div class="ad-pref-main"><span class="ad-pref-tag">${esc(r.tag)}</span>${tags.join('')}</div>
+                    ${r.note || r.evidence ? `<div class="ad-pref-note" title="${esc(r.evidence || '')}">${esc(r.note || r.evidence)}</div>` : ''}
+                    <div class="ad-pref-actions">
+                        ${r.status === 'inferred' ? `<button type="button" class="ad-mini" data-ad-action="confirm-pref" data-scope="${scope}" data-category="${cat}" data-id="${esc(r.id)}">确认</button>` : ''}
+                        ${scope === 'card' ? `<button type="button" class="ad-mini" data-ad-action="promote-pref" data-category="${cat}" data-id="${esc(r.id)}">移至全局</button>` : ''}
+                        <button type="button" class="ad-mini ${r.pinned ? 'ad-is-pin' : ''}" data-ad-action="pin-pref" data-scope="${scope}" data-category="${cat}" data-id="${esc(r.id)}">${r.pinned ? '解锁' : '锁定'}</button>
+                        <button type="button" class="ad-mini" data-ad-action="delete-pref" data-scope="${scope}" data-category="${cat}" data-id="${esc(r.id)}">${r.status === 'inferred' ? '删并屏蔽' : '删除'}</button>
+                    </div>
+                </div>`;
+            }).join('');
+            return `<div class="ad-pref-group"><div class="ad-pref-group-head"><span>${esc(PREFERENCE_LABELS[cat] || cat)}</span><span class="ad-pref-count">${items.length} / ${{ tropes: 8, kinks: 10, style: 6, exclusions: 10 }[cat]}</span></div>${rows || '<p class="ad-empty-inline">暂无词条；继续聊天并反馈，系统会在证据足够时自动学习。</p>'}<div class="ad-pref-add"><input type="text" class="ad-input" data-ad-pref-input data-category="${cat}" maxlength="16" placeholder="手动添加${esc(PREFERENCE_LABELS[cat])}词条，回车确认"><button type="button" class="ad-mini" data-ad-action="add-pref" data-category="${cat}">添加</button></div></div>`;
+        }).join('');
+        return `<section class="ad-pane ad-pane-taste">
+            <div class="ad-pref-head">
+                <label class="ad-check"><input type="checkbox" data-ad-toggle="autoLearnTaste" ${settings.autoLearnTaste ? 'checked' : ''}><span>自动学习</span></label>
+                <span class="ad-taste-scope">
+                    <button type="button" class="ad-tab-mini ${scope === 'card' ? 'ad-is-active' : ''}" data-ad-action="set-taste-scope" data-scope="card">当前角色卡</button>
+                    <button type="button" class="ad-tab-mini ${scope === 'global' ? 'ad-is-active' : ''}" data-ad-action="set-taste-scope" data-scope="global">全局通用</button>
+                </span>
+            </div>
+            ${notice}
+            <div class="ad-pref-groups">${groups}</div>
+            <details class="ad-details"><summary>立即分析更新 · 备份</summary>
+                <div class="ad-inline-actions">
+                    <button type="button" class="ad-btn" data-ad-action="analyze-pref" ${busy ? 'disabled' : ''}>${busy ? '分析中…' : '立即分析更新'}</button>
+                    <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="export-taste">导出备份</button>
+                    <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="import-taste">导入备份</button>
+                    <input type="file" accept="application/json,.json" data-ad-taste-import hidden>
+                </div>
+                <p class="ad-hint">自动学习只依据真实输入、主动引导、剧情实际走势与明确反馈；单轮不会贴标签，确认或锁定后的词条不会被自动覆盖或淘汰。</p>
+            </details>
+        </section>`;
+    }
+
+    _settingsHtml() {
+        const { settings } = this.view;
+        const api = settings.api || {};
+        const memory = settings.memorySources || {};
+        const testing = this.view.apiTest?.kind === 'testing';
+        const testResult = this.view.apiTest && !testing
+            ? `<div class="ad-test-result ad-test-${esc(this.view.apiTest.kind || 'unknown')}">${esc(this.view.apiTest.message || '')}</div>` : '';
+        const apiForm = api.useSecondary ? `<div class="ad-api-form">
+            <label class="ad-label">Base URL</label>
+            <input type="text" class="ad-input" data-ad-field="api.baseUrl" data-ad-focus="api.baseUrl" value="${esc(this._fieldValue('api.baseUrl', api.baseUrl))}" placeholder="https://api.deepseek.com" autocomplete="off" spellcheck="false">
+            <label class="ad-label">API Key</label>
+            <input type="password" class="ad-input" data-ad-field="api.apiKey" data-ad-focus="api.apiKey" value="${esc(this._fieldValue('api.apiKey', api.apiKey))}" placeholder="本地/无鉴权中转可留空" autocomplete="off">
+            <div class="ad-two-col">
+                <label class="ad-field-row"><span>Model</span><input type="text" class="ad-input" data-ad-field="api.model" data-ad-focus="api.model" value="${esc(this._fieldValue('api.model', api.model))}" placeholder="deepseek-chat" autocomplete="off" spellcheck="false"></label>
+                <label class="ad-field-row"><span>最大字数</span><input type="number" class="ad-input" data-ad-field="api.maxTokens" data-ad-focus="api.maxTokens" min="100" max="8000" value="${esc(this._fieldValue('api.maxTokens', api.maxTokens))}"></label>
+            </div>
+            <div class="ad-two-col">
+                <label class="ad-field-row"><span>超时（ms）</span><input type="number" class="ad-input" data-ad-field="api.timeoutMs" data-ad-focus="api.timeoutMs" min="3000" max="180000" step="1000" value="${esc(this._fieldValue('api.timeoutMs', api.timeoutMs))}"></label>
+                <div class="ad-check-col">
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="api.disableThinking" ${api.disableThinking ? 'checked' : ''}><span>关闭思考</span></label>
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="api.streaming" ${api.streaming ? 'checked' : ''}><span>流式输出</span></label>
+                </div>
+            </div>
+            <div class="ad-inline-actions"><button type="button" class="ad-btn" data-ad-action="test-api" ${testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试连通性'}</button></div>
+            ${testResult}
+            <p class="ad-hint">备用 API 由浏览器直接请求，必须允许 CORS。超时/429/503/CORS 只静默降级，不会弹窗或阻塞聊天。</p>
+        </div>` : '';
+        return `<section class="ad-pane ad-pane-settings">
+            <section class="ad-card">
+                <div class="ad-card-head"><span class="ad-card-title">核心开关</span></div>
+                <label class="ad-check"><input type="checkbox" data-ad-toggle="enabled" ${settings.enabled ? 'checked' : ''}><span>启用 AutoDirector</span></label>
+                <label class="ad-check"><input type="checkbox" data-ad-toggle="autoLearnTaste" ${settings.autoLearnTaste ? 'checked' : ''}><span>自动学习偏好（仅本地存储）</span></label>
+                <label class="ad-check"><input type="checkbox" data-ad-toggle="autoExtendRoadmap" ${settings.autoExtendRoadmap ? 'checked' : ''}><span>自动延伸路线图</span></label>
+                <label class="ad-field-row"><span>判定骰子</span><select class="ad-select" data-ad-select="diceNotify"><option value="silent" ${settings.diceNotify === 'silent' ? 'selected' : ''}>后台静默</option><option value="pop" ${settings.diceNotify === 'pop' ? 'selected' : ''}>关键提示</option><option value="off" ${settings.diceNotify === 'off' ? 'selected' : ''}>关闭提示</option></select></label>
+            </section>
+            <section class="ad-card">
+                <div class="ad-card-head"><span class="ad-card-title">API 来源</span></div>
+                <div class="ad-api-source">
+                    <button type="button" class="ad-tab-mini ${!api.useSecondary ? 'ad-is-active' : ''}" data-ad-action="set-api-source" data-value="main">使用酒馆当前模型</button>
+                    <button type="button" class="ad-tab-mini ${api.useSecondary ? 'ad-is-active' : ''}" data-ad-action="set-api-source" data-value="secondary">使用备用 API</button>
+                </div>
+                ${apiForm}
+            </section>
+            <details class="ad-details"><summary>高级设置</summary>
+                <div class="ad-settings-grid">
+                    <label class="ad-field-row"><span>剧情基调</span><select class="ad-select" data-ad-select="storyTone">${Object.entries(STORY_TONE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.storyTone === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+                    <label class="ad-field-row"><span>感情推进节奏</span><select class="ad-select" data-ad-select="romancePace">${Object.entries(ROMANCE_PACE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.romancePace === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+                    <label class="ad-field-row"><span>角色焦点</span><select class="ad-select" data-ad-select="castFocusMode"><option value="auto" ${settings.castFocusMode === 'auto' ? 'selected' : ''}>自动</option><option value="solo" ${settings.castFocusMode === 'solo' ? 'selected' : ''}>单角色深挖</option><option value="ensemble" ${settings.castFocusMode === 'ensemble' ? 'selected' : ''}>群像</option></select></label>
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="autoPlay" ${settings.autoPlay ? 'checked' : ''}><span>安全自动连播（最多 5 轮）</span></label>
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="showQuickReplies" ${settings.showQuickReplies ? 'checked' : ''}><span>输入框短动作提示条（默认关）</span></label>
+                    <label class="ad-field-row"><span>世界书精读上限</span><input type="number" class="ad-input" data-ad-field="deepReadMaxChars" data-ad-focus="deepReadMaxChars" min="2000" max="120000" step="500" value="${esc(this._fieldValue('deepReadMaxChars', memory.deepReadMaxChars))}"></label>
+                    <label class="ad-field-row"><span>重算拉取最近楼数</span><input type="number" class="ad-input" data-ad-field="recentFloorsForReplan" data-ad-focus="recentFloorsForReplan" min="2" max="80" value="${esc(this._fieldValue('recentFloorsForReplan', memory.recentFloorsForReplan))}"></label>
+                </div>
+                <div class="ad-inline-actions">
+                    <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="clear-card-data">清空本卡学习数据</button>
+                    <button type="button" class="ad-btn ad-btn-quiet" data-ad-action="reset-settings">恢复默认设置</button>
+                </div>
+                <p class="ad-hint">默认只复用当前酒馆模型；备用 API 表单仅在选中时出现。所有学习数据保存在本地酒馆存储。</p>
+            </details>
+        </section>`;
+    }
+
     _directorHtml() {
         const { cold, hot, settings } = this.view;
         const messages = cold.directorChat || [];
@@ -501,7 +683,7 @@ class AutoDirectorUI {
                 ? `<div class="ad-rejects">${m.rejected.map((r) => `<div>未应用：${esc(r.reason)}${r.patch ? `（${esc(TARGET_LABELS[r.patch.target] || r.patch.target || '未知')}）` : ''}</div>`).join('')}</div>`
                 : '';
             const state = !isUser && Array.isArray(m.patches) && m.patches.length
-                ? (m.applied ? `<span class="ad-pill ${m.undo ? 'ad-is-undone' : 'ad-is-done'}">${m.undo ? '已撤回' : '已应用'}</span>` : `<button type="button" class="ad-btn ad-btn-small" data-ad-action="apply-patches" data-index="${index}" ${this.view.busyKind === 'deep' ? 'disabled' : ''}>应用这些 Patch</button>`)
+                ? (m.applied ? `<span class="ad-pill ${m.undo || m.ignored ? 'ad-is-undone' : 'ad-is-done'}">${m.ignored ? '已取消' : (m.undo ? '已撤回' : '已应用')}</span>` : `<span><button type="button" class="ad-btn ad-btn-small" data-ad-action="apply-patches" data-index="${index}" ${this.view.busyKind === 'deep' ? 'disabled' : ''}>应用更改</button> <button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="ignore-patches" data-index="${index}">取消</button></span>`)
                 : '';
             return `<div class="ad-msg ${isUser ? 'ad-is-user' : 'ad-is-director'}">
                 <div class="ad-msg-role">${isUser ? '你' : '导演'}${state ? ` ${state}` : ''}</div>
@@ -509,23 +691,28 @@ class AutoDirectorUI {
                 ${patchHtml}${rejected}
             </div>`;
         }).join('');
-        const empty = '<p class="ad-empty">这是独立的导演私聊：可以谈底牌、雷点与改稿。记录只存在本聊天的 directorChat，与正文演员完全隔离。</p>';
+        const empty = '<p class="ad-empty">这是独立的导演对话：可以谈剧情走向、角色交汇与长期偏好。记录只存在本聊天，与正文演员完全隔离。</p>';
         const error = this.view.privateError ? `<div class="ad-warning">${esc(this.view.privateError)}</div>` : '';
         return `<section class="ad-pane ad-pane-director">
             <div class="ad-director-head">
-                <span class="ad-section-title">导演私聊 / Diff Patch</span>
+                <span class="ad-section-title">导演对话 / 变更确认</span>
                 <span>
-                    <button type="button" class="ad-mini" data-ad-action="undo-patch" ${cold.lastPatchUndo ? '' : 'disabled'}>撤回上一步 Patch</button>
-                    <button type="button" class="ad-mini" data-ad-action="clear-director-chat">清空私聊</button>
+                    <button type="button" class="ad-mini" data-ad-action="undo-patch" ${cold.lastPatchUndo ? '' : 'disabled'}>撤回上一版</button>
+                    <button type="button" class="ad-mini" data-ad-action="clear-director-chat">清空对话</button>
                 </span>
             </div>
             <div class="ad-chat">${chat || empty}</div>
             ${error}
+            <div class="ad-director-shortcuts">
+                <button type="button" class="ad-mini" data-ad-action="director-shortcut" data-value="快进这段无信息过渡，直接推进到下一个交汇点。">快进过渡</button>
+                <button type="button" class="ad-mini" data-ad-action="director-shortcut" data-value="把当前的拉扯与张力再推高一层，但不要违背角色人设。">增强拉扯与张力</button>
+                <button type="button" class="ad-mini" data-ad-action="director-shortcut" data-value="安排一次角色交汇，让两条线在下一步产生交集。">安排角色交汇</button>
+            </div>
             <div class="ad-director-input-row">
-                <textarea class="ad-input" data-ad-field="director-input" data-ad-focus="director-input" rows="2" placeholder="例如：把第二幕写得更狠一点，但不要动我锁定的节点；Ctrl/Cmd+Enter 发送" ${this.view.privateBusy ? 'disabled' : ''}>${esc(this.local.directorDraft)}</textarea>
+                <textarea class="ad-input" data-ad-field="director-input" data-ad-focus="director-input" rows="2" placeholder="例如：把下一段写得更狠一点，但不要动已发生的站点；Ctrl/Cmd+Enter 发送" ${this.view.privateBusy ? 'disabled' : ''}>${esc(this.local.directorDraft)}</textarea>
                 <button type="button" class="ad-btn ad-btn-primary" data-ad-action="send-director" ${this.view.privateBusy ? 'disabled' : ''}>${this.view.privateBusy ? '导演思考中…' : '发送'}</button>
             </div>
-            <p class="ad-hint">锁定节点与锁定的作者意图不会被 Patch 覆盖；被拒绝的 Patch 会列在下方。所有修改先在卡片里预览，不会直接改正文。</p>
+            <p class="ad-hint">锁定站点与锁定的原卡主题不会被自动改写；变更会先出现在确认卡里，不会直接改正文。</p>
         </section>`;
     }
 
@@ -533,7 +720,7 @@ class AutoDirectorUI {
         const op = OP_LABELS[patch.op] || patch.op || '修改';
         const target = TARGET_LABELS[patch.target] || patch.target || '未知';
         return `<div class="ad-patch">
-            <div class="ad-patch-head"><span class="ad-patch-op ad-op-${esc(patch.op || 'update')}">${esc(op)}</span><span>${esc(target)}</span>${patch.id ? `<span class="ad-node-id">${esc(patch.id)}</span>` : ''}</div>
+            <div class="ad-patch-head"><span class="ad-patch-op ad-op-${esc(patch.op || 'update')}">${esc(op)}</span><span>${esc(target)}</span></div>
             <div class="ad-patch-diff">
                 <div class="ad-patch-col"><span class="ad-patch-label">改前</span><pre>${esc(fmtPatchValue(patch.before))}</pre></div>
                 <div class="ad-patch-arrow" aria-hidden="true">→</div>
@@ -651,8 +838,8 @@ class AutoDirectorUI {
         const fit = this.view.hot.arc.customFit || {};
         const locked = fit.locked === true;
         const ro = locked ? 'readonly' : '';
-        const fields = [['coreTwist', '核心翻转'], ['pacingStyle', '节奏取舍'], ['castAngle', '角色放大'], ['surpriseSlot', '意外留白']];
-        const rows = fields.map(([key, label]) => `<label class="ad-fit-field"><span>${label}</span><input type="text" class="ad-input" data-ad-field="customfit.${key}" data-ad-focus="fit-${esc(prefix)}-${key}" maxlength="60" ${ro} value="${esc(this._fieldValue(`fit-${prefix}-${key}`, fit[key] || ''))}" placeholder="${key === 'surpriseSlot' ? '保留 20%~30% 未知变数，不能一眼看穿' : '贴合原卡与本卡口味'}"></label>`).join('');
+        const fields = [['tropeBlend', '题材融合'], ['pacingStyle', '节奏取舍'], ['castAngle', '角色魅力'], ['surpriseSlot', '意外留白']];
+        const rows = fields.map(([key, label]) => `<label class="ad-fit-field"><span>${label}</span><input type="text" class="ad-input" data-ad-field="customfit.${key}" data-ad-focus="fit-${esc(prefix)}-${key}" maxlength="60" ${ro} value="${esc(this._fieldValue(`fit-${prefix}-${key}`, fit[key] || (key === 'tropeBlend' ? fit.coreTwist || '' : '')))}" placeholder="${key === 'surpriseSlot' ? '保留 20%~30% 未知变数，不能一眼看穿' : '贴合原卡与本卡口味'}"></label>`).join('');
         return `<section class="ad-card ad-fit-card">
             <div class="ad-card-head"><span class="ad-card-title">本卡定制剧情方案（口味 × 原卡）</span><span class="ad-card-sub">原卡底盘 &gt; 红线 &gt; 显式偏好 &gt; 推测画像</span>${locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</div>
             <div class="ad-fit-grid">${rows}</div>
@@ -771,7 +958,7 @@ class AutoDirectorUI {
             case 'set-focus': c.patchSettings({ castFocusMode: value }); break;
             case 'toggle-autoplay': c.patchSettings({ autoPlay: !this.view.settings.autoPlay }); break;
             case 'set-tab':
-                this.local.tab = ['outline', 'director', 'archive'].includes(tab) ? tab : 'outline';
+                this.local.tab = ['roadmap', 'director', 'taste', 'settings'].includes(tab) ? tab : 'roadmap';
                 this._renderDrawer();
                 break;
             case 'toggle-author':
@@ -831,8 +1018,64 @@ class AutoDirectorUI {
             case 'profile-promote': c.promoteCardProfile(); break;
             case 'analyze-profile': this._run(c.analyzeProfileAndTune()); break;
             case 'toggle-customfit-lock': c.toggleCustomFitLock(); break;
+            case 'roadmap-filter':
+                this.local.roadmapLine = value || 'all';
+                this._renderDrawer();
+                break;
+            case 'roadmap-toggle':
+                this.local.roadmapOpenId = this.local.roadmapOpenId === id ? null : id;
+                if (this.local.roadmapOpenId !== id) this.local.roadmapEditId = null;
+                this._renderDrawer();
+                break;
+            case 'roadmap-edit':
+                this.local.roadmapOpenId = id;
+                this.local.roadmapEditId = id;
+                this._renderDrawer();
+                break;
+            case 'roadmap-edit-done':
+                this.local.roadmapEditId = null;
+                this._renderDrawer();
+                break;
+            case 'roadmap-reroll-node': this._run(c.rerollRoadmapStation(id)); break;
+            case 'roadmap-lock': c.toggleRoadmapNodeLock(id); break;
+            case 'roadmap-discuss': {
+                const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);
+                if (node) {
+                    this.local.tab = 'director';
+                    this.local.directorDraft = `关于路线节点「${node.title}」：`;
+                    this.local.roadmapOpenId = null;
+                    this._renderDrawer();
+                }
+                break;
+            }
+            case 'reroll-roadmap-future': this._run(c.rerollRoadmapFuture()); break;
+            case 'undo-roadmap': c.undoRoadmapChange(); break;
+            case 'confirm-pref': c.confirmPreferenceItem(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
+            case 'pin-pref': c.togglePreferencePin(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
+            case 'delete-pref': c.deletePreferenceItem(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
+            case 'promote-pref': c.promotePreferenceItem(btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
+            case 'add-pref': this._addPreference(btn.getAttribute('data-category')); break;
+            case 'analyze-pref': this._run(c.analyzeProfileAndTune()); break;
+            case 'set-api-source': c.patchSettings({ api: { useSecondary: value === 'secondary' } }); break;
+            case 'clear-card-data': c.clearCurrentCardData(); break;
+            case 'reset-settings': c.resetSettings(); break;
+            case 'ignore-patches': c.ignorePatches(Number(index)); break;
+            case 'director-shortcut':
+                this.local.directorDraft = String(value || '');
+                this._renderDrawer();
+                break;
             default: break;
         }
+    }
+
+    _addPreference(category) {
+        const input = this.drawer?.querySelector(`[data-ad-pref-input][data-category="${category}"]`);
+        const value = String(input?.value || '').trim();
+        if (!value) return;
+        const scope = this.local.tasteScope === 'global' ? 'global' : 'card';
+        this.controller.addPreference(scope, category, value, 'neutral');
+        if (input) input.value = '';
+        this.applyView(this.controller.getView());
     }
 
     _run(promise) {
@@ -941,7 +1184,12 @@ class AutoDirectorUI {
         switch (name) {
             case 'spoilerBlur': c.patchSettings({ spoilerBlur: t.checked }); break;
             case 'autoAnalyzeProfile': c.patchSettings({ autoAnalyzeProfile: t.checked }); break;
-            case 'showChoicesBar': c.patchSettings({ showChoicesBar: t.checked }); break;
+            case 'autoLearnTaste': c.patchSettings({ autoLearnTaste: t.checked }); break;
+            case 'autoExtendRoadmap': c.patchSettings({ autoExtendRoadmap: t.checked }); break;
+            case 'enabled': c.patchSettings({ enabled: t.checked }); break;
+            case 'autoPlay': c.patchSettings({ autoPlay: t.checked }); break;
+            case 'showChoicesBar': c.patchSettings({ showChoicesBar: t.checked, showQuickReplies: t.checked }); break;
+            case 'showQuickReplies': c.patchSettings({ showQuickReplies: t.checked }); break;
             case 'diceAnim': c.patchSettings({ diceAnim: t.checked }); break;
             case 'useExtPrompts': c.patchSettings({ memorySources: { useExtPrompts: t.checked } }); break;
             case 'api.useSecondary': c.patchSettings({ api: { useSecondary: t.checked } }); break;
@@ -958,6 +1206,10 @@ class AutoDirectorUI {
     _onSelect(t) {
         const name = t.getAttribute('data-ad-select');
         if (name === 'diceMode') this.controller.patchSettings({ diceMode: t.value });
+        else if (name === 'diceNotify') this.controller.patchSettings({ diceNotify: t.value });
+        else if (name === 'storyTone') this.controller.patchSettings({ storyTone: t.value });
+        else if (name === 'romancePace') this.controller.patchSettings({ romancePace: t.value });
+        else if (name === 'castFocusMode') this.controller.patchSettings({ castFocusMode: t.value });
         this.applyView(this.controller.getView());
     }
 
@@ -999,6 +1251,10 @@ class AutoDirectorUI {
             c.editCustomFit(field.slice(10), value);
         } else if (field === 'taste-rule') {
             c.updateTasteRule(el.getAttribute('data-ad-scope'), el.getAttribute('data-ad-category'), el.getAttribute('data-ad-id'), value);
+        } else if (field === 'roadmap-title') {
+            c.editRoadmapNode(el.getAttribute('data-ad-id'), { title: value });
+        } else if (field === 'roadmap-spoiler') {
+            c.editRoadmapNode(el.getAttribute('data-ad-id'), { spoiler: value });
         } else if (field.startsWith('api.')) {
             const key = field.slice(4);
             const numeric = ['maxTokens', 'timeoutMs'].includes(key);
@@ -1024,6 +1280,14 @@ class AutoDirectorUI {
             event.preventDefault();
             const confirm = this.drawer?.querySelector('[data-ad-action="confirm-change"]');
             if (confirm) confirm.click();
+            return;
+        }
+        if (t && t.matches && t.matches('[data-ad-pref-input]') && event.key === 'Enter') {
+            event.preventDefault();
+            const category = t.getAttribute('data-category');
+            this.controller.addPreference(this.local.tasteScope === 'global' ? 'global' : 'card', category, t.value, 'neutral');
+            t.value = '';
+            this.applyView(this.controller.getView());
             return;
         }
         if (t && t.matches && t.matches('[data-ad-field="director-input"]') && event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
