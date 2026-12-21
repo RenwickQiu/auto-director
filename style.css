@@ -2201,17 +2201,40 @@ input.ad-input {
     border: 2px solid rgba(8, 13, 20, 0.8);
 }
 
-.ad-rm-branch {
-    display: grid;
-    gap: 6px;
+.ad-rm-from {
+    font-size: 0.68rem;
+    color: var(--ad-muted);
+    padding: 1px 0 3px;
 }
 
-.ad-rm-children {
+.ad-rm-merge {
+    color: #d9b46a;
+}
+
+.ad-pill.ad-is-merge {
+    color: #f0c878;
+}
+
+.ad-pill.ad-is-placeholder {
+    color: #b7a9e8;
+}
+
+.ad-api-error {
     display: grid;
-    gap: 6px;
-    margin-left: 18px;
-    padding-left: 10px;
-    border-left: 1px dashed rgba(156, 190, 230, 0.22);
+    gap: 3px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border: 1px solid rgba(230, 164, 112, 0.35);
+    border-radius: 9px;
+    background: rgba(58, 34, 22, 0.55);
+    color: #f1c7a2;
+    font-size: 0.76rem;
+    line-height: 1.45;
+}
+
+.ad-api-error strong {
+    color: #ffd9b0;
+    font-size: 0.78rem;
 }
 
 .ad-rm-body {
@@ -2439,4 +2462,17 @@ input.ad-input {
         transition-duration: 0.001ms !important;
         scroll-behavior: auto !important;
     }
+}
+
+.ad-pref-edit {
+    display: grid;
+    gap: 5px;
+}
+
+.ad-pref-edit .ad-input {
+    font-size: 0.74rem;
+}
+
+.ad-pref-edit .ad-mini {
+    justify-self: start;
 }

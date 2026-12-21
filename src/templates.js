@@ -181,7 +181,7 @@ export const INTIMATE_MATRIX = Object.freeze({
  * Pick a fresh 5-dimension combination. It avoids trigger/loc/dynamic values
  * seen in the last three intimate beats; emotionShift and afterglow are mandatory.
  */
-export function drawIntimateVariation({ recentIntimate = [], rng = Math.random } = {}) {
+export function drawIntimateVariation({ recentIntimate = [], rng = Math.random, tastePolicy = null } = {}) {
     const recent = (Array.isArray(recentIntimate) ? recentIntimate : []).slice(-3);
     const used = (key) => new Set(recent.map((r) => String(r?.[key] ?? '')).filter(Boolean));
     const avoidTrigger = used('trigger');
@@ -201,6 +201,33 @@ export function drawIntimateVariation({ recentIntimate = [], rng = Math.random }
     if (!shifts.length) shifts = [...INTIMATE_MATRIX.emotionShift];
     if (!afterglows.length) afterglows = [...INTIMATE_MATRIX.afterglow];
 
+    // Policy-driven priority: matching kink/trope tags and the protagonist's
+    // active/passive stance duplicate preferred rows so they are chosen more often.
+    const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : null;
+    const policyTags = policy ? [...(policy.tropeTags || []), ...(policy.kinkTags || [])] : [];
+    const prioritized = (arr) => {
+        if (!policy || !arr.length) return arr;
+        const preferred = arr.filter((row) => policyTags.some((tag) => tag.length >= 2 && String(row).includes(tag)));
+        return preferred.length ? [...preferred, ...arr] : arr;
+    };
+    triggers = prioritized(triggers);
+    locs = prioritized(locs);
+    dynamics = prioritized(dynamics);
+    shifts = prioritized(shifts);
+    afterglows = prioritized(afterglows);
+    if (policy?.allowActiveSteal || policy?.activePerspective === 'protagonist_active') {
+        const active = dynamics.filter((row) => /主导|主动|越界|易手/.test(row));
+        if (active.length) dynamics = [...active, ...dynamics];
+    }
+    let paces = [...INTIMATE_MATRIX.pace];
+    if (policy?.preferSlowBurn) {
+        const slow = paces.filter((row) => /慢|折返|克制|停顿|试探/.test(row));
+        if (slow.length) paces = [...slow, ...paces];
+    } else if (policy?.preferDirect) {
+        const direct = paces.filter((row) => /直|快|不再|当场/.test(row));
+        if (direct.length) paces = [...direct, ...paces];
+    }
+
     let seed = Number(rng());
     if (!Number.isFinite(seed)) seed = 0;
     seed = Math.min(0.999999, Math.max(0, seed));
@@ -211,7 +238,7 @@ export function drawIntimateVariation({ recentIntimate = [], rng = Math.random }
     const trigger = pick(triggers, 0);
     const loc = pick(locs, 1);
     const dynamic = pick(dynamics, 2);
-    const pace = pick(INTIMATE_MATRIX.pace, 0);
+    const pace = pick(paces, 0);
     const emotionShift = pick(shifts, 1);
     const afterglow = pick(afterglows, 2);
     const mold = fillTemplate(templatesOf('intimate_variation')[0].text, {
@@ -293,21 +320,47 @@ function likeRules(likes) {
         .filter(Boolean);
 }
 
-/** Light keyword-hit tilt for likes (max +50% per category). */
-export function getTasteTilt(likes = []) {
+/** Light keyword-hit tilt for likes + the compiled v8 tastePolicy. */
+export function getTasteTilt(likes = [], tastePolicy = null) {
     const mult = {};
     const rules = likeRules(likes);
+    const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : {};
+    const policyTags = [...(policy.tropeTags || []), ...(policy.kinkTags || []), ...(policy.styleTags || [])];
     for (const [cat, words] of Object.entries(LIKE_KEYWORDS)) {
         let hits = 0;
-        for (const rule of rules) {
-            for (const w of words) if (rule.includes(w)) hits++;
-        }
-        mult[cat] = 1 + Math.min(0.5, hits * 0.12);
+        for (const rule of rules) for (const w of words) if (rule.includes(w)) hits++;
+        let policyHits = 0;
+        for (const tag of policyTags) for (const w of words) if (String(tag).includes(w)) policyHits++;
+        mult[cat] = 1 + Math.min(0.5, hits * 0.12) + Math.min(0.3, policyHits * 0.09);
+    }
+    if (policy.allowActiveSteal) {
+        mult.twist = (mult.twist || 1) + 0.25;
+        mult.tease = (mult.tease || 1) + 0.2;
+    }
+    if (policy.oneOnOne) {
+        mult.world_hook = (mult.world_hook || 1) * 0.4;
+        mult.solo_spark = (mult.solo_spark || 1) * 1.3;
+        mult.daily_echo = (mult.daily_echo || 1) * 1.15;
+    }
+    if (policy.forbiddenThirdParty && !policy.allowActiveSteal) {
+        mult.world_hook = (mult.world_hook || 1) * 0.5;
+        mult.twist = (mult.twist || 1) * 0.7;
+    }
+    if (policy.preferSlowBurn) {
+        mult.daily_echo = (mult.daily_echo || 1) * 1.2;
+        mult.tease = (mult.tease || 1) * 1.15;
+        mult.anti_rush = (mult.anti_rush || 1) * 1.1;
+        mult.compress = (mult.compress || 1) * 0.85;
+    }
+    if (policy.preferDirect) {
+        mult.tease = (mult.tease || 1) * 1.2;
+        mult.compress = (mult.compress || 1) * 1.15;
+        mult.brake = (mult.brake || 1) * 0.8;
     }
     return mult;
 }
 
-export function getTemplateWeights({ storyMode = 'plot', cooldown = 0, intimacyMode = 'balanced', focus = 'ensemble', likes = [] } = {}) {
+export function getTemplateWeights({ storyMode = 'plot', cooldown = 0, intimacyMode = 'balanced', focus = 'ensemble', likes = [], tastePolicy = null } = {}) {
     const w = { ...BASE_WEIGHTS };
 
     if (focus === 'ensemble') {
@@ -382,7 +435,7 @@ export function getTemplateWeights({ storyMode = 'plot', cooldown = 0, intimacyM
 
     // Likes gently tilt the draw toward matching beat categories; singular
     // dislikes are deliberately not fed into this local cue-selection tilt.
-    const tilt = getTasteTilt(likes);
+    const tilt = getTasteTilt(likes, tastePolicy);
     for (const cat of ['tease', 'compress', 'brake', 'anti_rush', 'daily_echo', 'solo_spark', 'world_hook']) {
         w[cat] *= tilt[cat] ?? 1;
     }
@@ -411,7 +464,7 @@ function weightedPick(weights, rng) {
  * Draw a filled cue from the dynamic distribution. Brake is never returned in
  * "direct" mode; world_hook is never returned in solo focus.
  */
-export function drawWeightedCue({ hot = null, settings = {}, focus = null, stage = null, rng = Math.random, vars = {}, likes = [] } = {}) {
+export function drawWeightedCue({ hot = null, settings = {}, focus = null, stage = null, rng = Math.random, vars = {}, likes = [], tastePolicy = null } = {}) {
     const s = normalizeSettings(settings || {});
     const effectiveFocus = focus || (s.castFocusMode === 'auto' ? (hot?.castFocus || 'solo') : s.castFocusMode);
     const cooldown = Number(hot?.pace?.cooldown || 0);
@@ -421,6 +474,7 @@ export function drawWeightedCue({ hot = null, settings = {}, focus = null, stage
         intimacyMode: s.intimacyMode,
         focus: effectiveFocus === 'solo' ? 'solo' : 'ensemble',
         likes,
+        tastePolicy,
     });
     if (s.intimacyMode === 'direct') weights.brake = 0;
     if (effectiveFocus === 'solo') weights.world_hook = 0;

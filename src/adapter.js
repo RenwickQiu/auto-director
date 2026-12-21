@@ -15,6 +15,7 @@
 import * as st from '../../../../../script.js';
 import * as wi from '../../../../../scripts/world-info.js';
 import { DICE_DOMAIN_LABEL, outcomeLabel } from './dice.js';
+import { fitSnapshot, SNAPSHOT_BUDGET_BYTES } from './schema.js';
 
 export const PROMPT_KEY = 'auto_director_cue';
 export const SNAPSHOT_KEY = 'autoDirector';
@@ -151,19 +152,44 @@ export function readChatCold() {
 
 export function writeChatCold(cold) {
     try {
+        const copy = clone(cold);
+        const bytes = BufferLikeBytes(copy);
+        if (bytes > 512 * 1024) console.warn(`[AutoDirector] cold chat metadata is ${bytes} bytes; consider trimming archives/directorChat`);
         if (st.chat_metadata && typeof st.chat_metadata === 'object') {
-            st.chat_metadata[SNAPSHOT_KEY] = clone(cold);
+            st.chat_metadata[SNAPSHOT_KEY] = copy;
             return true;
         }
         const meta = getContext()?.chatMetadata;
         if (meta && typeof meta === 'object') {
-            meta[SNAPSHOT_KEY] = clone(cold);
+            meta[SNAPSHOT_KEY] = copy;
             return true;
         }
     } catch (e) {
         console.warn('[AutoDirector] writeChatCold failed', e);
     }
     return false;
+}
+
+/** Lightweight storage monitor exposed to the controller/UI. */
+export function getStorageStats() {
+    const chat = getChat();
+    let hotFloors = 0;
+    let hotCopies = 0;
+    let hotBytes = 0;
+    for (const message of chat) {
+        if (message?.extra?.[SNAPSHOT_KEY]) { hotFloors++; hotBytes += BufferLikeBytes(message.extra[SNAPSHOT_KEY]); hotCopies++; }
+        if (Array.isArray(message?.swipe_info)) {
+            for (const swipe of message.swipe_info) {
+                if (swipe?.extra?.[SNAPSHOT_KEY]) { hotCopies++; hotBytes += BufferLikeBytes(swipe.extra[SNAPSHOT_KEY]); }
+            }
+        }
+    }
+    let coldBytes = 0;
+    try {
+        const cold = st.chat_metadata?.[SNAPSHOT_KEY] || getContext()?.chatMetadata?.[SNAPSHOT_KEY];
+        if (cold) coldBytes = BufferLikeBytes(cold);
+    } catch { /* noop */ }
+    return { hotFloors, hotCopies, hotBytes, coldBytes };
 }
 
 /**
@@ -183,19 +209,42 @@ export function readCardTaste() {
     }
 }
 
-/** Best-effort card persistence; returns 'card' or 'chat' (fallback only). */
-export async function writeCardTaste(taste) {
+/** Single-card primary store id, or null when only chat-level fallback is available. */
+export function getCardStoreId() {
     try {
         const ctx = getContext();
-        if (!ctx || ctx.groupId) return 'chat';
-        if (ctx.characterId !== undefined && typeof ctx.writeExtensionField === 'function') {
-            await ctx.writeExtensionField(ctx.characterId, 'autoDirectorTaste', clone(taste));
-            return 'card';
-        }
+        if (!ctx || ctx.groupId) return null;
+        if (ctx.characterId === undefined || typeof ctx.writeExtensionField !== 'function') return null;
+        return ctx.characterId;
+    } catch {
+        return null;
+    }
+}
+
+export async function writeCardTasteFor(characterId, taste) {
+    try {
+        if (characterId === null || characterId === undefined) return 'chat';
+        const ctx = getContext();
+        if (!ctx || typeof ctx.writeExtensionField !== 'function') return 'chat';
+        await ctx.writeExtensionField(characterId, 'autoDirectorTaste', clone(taste));
+        return 'card';
     } catch (e) {
         console.warn('[AutoDirector] writeCardTaste failed; chat fallback retained', e);
+        return 'chat';
     }
-    return 'chat';
+}
+
+export async function writeCardProfileFor(characterId, profile) {
+    try {
+        if (characterId === null || characterId === undefined) return 'chat';
+        const ctx = getContext();
+        if (!ctx || typeof ctx.writeExtensionField !== 'function') return 'chat';
+        await ctx.writeExtensionField(characterId, 'autoDirectorProfile', clone(profile));
+        return 'card';
+    } catch (e) {
+        console.warn('[AutoDirector] writeCardProfile failed; chat fallback retained', e);
+        return 'chat';
+    }
 }
 
 export function readCardProfile() {
@@ -210,18 +259,14 @@ export function readCardProfile() {
     }
 }
 
+export async function writeCardTaste(taste) {
+    const id = getCardStoreId();
+    return id === null ? 'chat' : writeCardTasteFor(id, taste);
+}
+
 export async function writeCardProfile(profile) {
-    try {
-        const ctx = getContext();
-        if (!ctx || ctx.groupId) return 'chat';
-        if (ctx.characterId !== undefined && typeof ctx.writeExtensionField === 'function') {
-            await ctx.writeExtensionField(ctx.characterId, 'autoDirectorProfile', clone(profile));
-            return 'card';
-        }
-    } catch (e) {
-        console.warn('[AutoDirector] writeCardProfile failed; chat fallback retained', e);
-    }
-    return 'chat';
+    const id = getCardStoreId();
+    return id === null ? 'chat' : writeCardProfileFor(id, profile);
 }
 
 /** Persist chat + metadata after a state change. Never throws. */
@@ -256,15 +301,34 @@ export async function persistChat() {
 
 export function writeSnapshotToMessage(message, snapshot) {
     if (!message || typeof message !== 'object' || !snapshot) return false;
-    const copy = clone(snapshot);
+    let copy = clone(snapshot);
+    let bytes = BufferLikeBytes(copy);
+    if (bytes > SNAPSHOT_BUDGET_BYTES) {
+        copy = fitSnapshot(copy, SNAPSHOT_BUDGET_BYTES);
+        bytes = BufferLikeBytes(copy);
+        if (bytes > SNAPSHOT_BUDGET_BYTES) console.warn(`[AutoDirector] hot snapshot still ${bytes} bytes after fit (limit ${SNAPSHOT_BUDGET_BYTES})`);
+    }
     if (!message.extra || typeof message.extra !== 'object') message.extra = {};
     message.extra[SNAPSHOT_KEY] = copy;
     const swipeId = Number.isInteger(message.swipe_id) ? message.swipe_id : 0;
     if (Array.isArray(message.swipe_info) && message.swipe_info[swipeId]) {
         if (!message.swipe_info[swipeId].extra || typeof message.swipe_info[swipeId].extra !== 'object') message.swipe_info[swipeId].extra = {};
-        message.swipe_info[swipeId].extra[SNAPSHOT_KEY] = clone(snapshot);
+        message.swipe_info[swipeId].extra[SNAPSHOT_KEY] = clone(copy);
+    }
+    // Cap per-message swipe snapshots: keep current + the most recent 4 swipes.
+    if (Array.isArray(message.swipe_info) && message.swipe_info.length > 5) {
+        const keep = new Set([swipeId, ...message.swipe_info.map((_, i) => i).slice(-4)]);
+        for (let i = 0; i < message.swipe_info.length; i++) {
+            if (keep.has(i)) continue;
+            const entry = message.swipe_info[i];
+            if (entry?.extra && Object.prototype.hasOwnProperty.call(entry.extra, SNAPSHOT_KEY)) delete entry.extra[SNAPSHOT_KEY];
+        }
     }
     return true;
+}
+
+function BufferLikeBytes(value) {
+    try { return new TextEncoder().encode(JSON.stringify(value)).length; } catch { return 0; }
 }
 
 export function writeSnapshotAt(floor, snapshot) {
@@ -278,8 +342,9 @@ export function writeSnapshotAt(floor, snapshot) {
 export function readRollFromMessage(message) {
     if (!message) return null;
     try {
-        const snap = message.extra?.[SNAPSHOT_KEY]
-            || message.swipe_info?.[message.swipe_id ?? 0]?.extra?.[SNAPSHOT_KEY];
+        // Current swipe snapshot wins; shared message.extra is only the fallback.
+        const snap = message.swipe_info?.[message.swipe_id ?? 0]?.extra?.[SNAPSHOT_KEY]
+            || message.extra?.[SNAPSHOT_KEY];
         return snap?.lastRoll || null;
     } catch {
         return null;
@@ -743,6 +808,7 @@ const PURPOSE_MIN_TOKENS = Object.freeze({
     spine: 1800,
     taste: 1000,
     profile: 1100,
+    roadmap: 700,
 });
 
 export function normalizeChatCompletionsUrl(baseUrl) {

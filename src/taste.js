@@ -12,6 +12,12 @@ export const TASTE_LIMITS = Object.freeze({ likes: 10, dislikes: 10, stylePref: 
 export const PREFERENCE_CATEGORIES = Object.freeze(['tropes', 'kinks', 'style', 'exclusions']);
 export const PREFERENCE_LIMITS = Object.freeze({ tropes: 8, kinks: 10, style: 6, exclusions: 10 });
 export const PERSPECTIVES = Object.freeze(['protagonist_active', 'protagonist_passive', 'mutual', 'neutral']);
+export function normalizePerspective(value) {
+    const p = String(value ?? '').trim();
+    if (PERSPECTIVES.includes(p)) return p;
+    if (p === 'protagonist_victim') return 'protagonist_passive';
+    return 'neutral';
+}
 export const POLARITIES = Object.freeze(['prefer', 'avoid']);
 export const PREFERENCE_STATUSES = Object.freeze(['inferred', 'confirmed']);
 export const PREFERENCE_TAG_MAX = 16;
@@ -174,7 +180,7 @@ export function normalizeTaste(raw, { limits = TASTE_LIMITS } = {}) {
             if (!isPlainObject(item)) continue;
             const tag = cleanLine(item.tag, PREFERENCE_TAG_MAX);
             if (!tag) continue;
-            const perspective = PERSPECTIVES.includes(item.perspective) ? item.perspective : 'neutral';
+            const perspective = normalizePerspective(item.perspective);
             const polarity = POLARITIES.includes(item.polarity) ? item.polarity : (cat === 'exclusions' ? 'avoid' : 'prefer');
             const key = `${ruleKey(tag)}|${perspective}|${polarity}`;
             if (seen.has(key)) continue;
@@ -476,7 +482,7 @@ export function applyPreferenceUpdates(tasteRaw, updatesRaw, { digest = [], dism
             if (!isPlainObject(raw)) { rejected.push({ category: cat, reason: 'bad-shape' }); continue; }
             const tag = cleanLine(raw.tag, PREFERENCE_TAG_MAX);
             if (!tag) { rejected.push({ category: cat, reason: 'empty-tag' }); continue; }
-            const perspective = PERSPECTIVES.includes(raw.perspective) ? raw.perspective : 'neutral';
+            const perspective = normalizePerspective(raw.perspective);
             const polarity = POLARITIES.includes(raw.polarity) ? raw.polarity : (cat === 'exclusions' ? 'avoid' : 'prefer');
             const itemIdentity = { tag, perspective, polarity };
             if (isDismissedPreference(dismissed, cat, itemIdentity)) { rejected.push({ category: cat, tag, reason: 'dismissed' }); continue; }
@@ -543,7 +549,7 @@ export function manualAddPreference(tasteRaw, category, rawItem) {
     const raw = isPlainObject(rawItem) ? rawItem : { tag: rawItem };
     const tag = cleanLine(raw.tag, PREFERENCE_TAG_MAX);
     if (!tag) return { ok: false, reason: 'empty-tag', taste: normalizeTaste(tasteRaw) };
-    const perspective = PERSPECTIVES.includes(raw.perspective) ? raw.perspective : 'neutral';
+    const perspective = normalizePerspective(raw.perspective);
     const polarity = POLARITIES.includes(raw.polarity) ? raw.polarity : (category === 'exclusions' ? 'avoid' : 'prefer');
     const base = normalizeTaste(tasteRaw);
     const existing = base[category].find((r) => preferenceKey(r) === preferenceKey({ tag, perspective, polarity }));
@@ -551,6 +557,21 @@ export function manualAddPreference(tasteRaw, category, rawItem) {
     if (base[category].length >= PREFERENCE_LIMITS[category] && base[category].every((r) => r.pinned)) return { ok: false, reason: 'cap-pinned', taste: base };
     const result = applyPreferenceUpdates(base, { [category]: [{ ...raw, tag, perspective, polarity }] }, { source: 'manual' });
     return { ok: result.accepted.length > 0, taste: result.taste, id: result.accepted[0]?.id };
+}
+
+export function editPreference(tasteRaw, category, id, patch = {}) {
+    if (!PREFERENCE_CATEGORIES.includes(category)) return { ok: false, reason: 'bad-category', taste: normalizeTaste(tasteRaw) };
+    const taste = normalizeTaste(tasteRaw);
+    const idx = taste[category].findIndex((r) => r.id === id);
+    if (idx < 0) return { ok: false, reason: 'missing', taste };
+    const item = taste[category][idx];
+    const nextTag = cleanLine(patch.tag, PREFERENCE_TAG_MAX);
+    if (!nextTag) return { ok: false, reason: 'empty-tag', taste };
+    const nextNote = patch.note === undefined ? item.note : cleanLine(patch.note, 120);
+    const duplicate = taste[category].some((r, i) => i !== idx && r.tag === nextTag && r.perspective === item.perspective && r.polarity === item.polarity);
+    if (duplicate) return { ok: false, reason: 'duplicate', taste };
+    taste[category][idx] = { ...item, tag: nextTag, note: nextNote, isNew: false };
+    return { ok: true, taste: normalizeTaste(taste) };
 }
 
 export function confirmPreference(tasteRaw, category, id) {
@@ -921,15 +942,32 @@ export function reconcileBehaviorDigest({ digest: digestRaw, turnsSinceProfile =
     const digest = normalizeBehaviorDigest(digestRaw);
     const chat = Array.isArray(messages) ? messages : [];
     const kept = [];
+    const used = new Set();
+    const matches = (idx, sig) => {
+        const msg = chat[idx];
+        if (!msg || msg.is_user || msg.is_system) return false;
+        return !sig || textSig(msg.mes) === sig;
+    };
     for (const rec of digest) {
-        const msg = chat[rec.turn];
-        if (!msg || msg.is_user || msg.is_system) continue;
-        if (rec.sig && textSig(msg.mes) !== rec.sig) continue;
-        kept.push(rec);
+        let idx = Number.isInteger(rec.turn) ? rec.turn : -1;
+        if (idx < 0 || !matches(idx, rec.sig) || used.has(idx)) {
+            // Deletion shifts numeric floor IDs. Re-bind the observation to the
+            // same assistant text instead of dropping valid later observations.
+            idx = -1;
+            let best = Infinity;
+            for (let i = 0; i < chat.length; i++) {
+                if (used.has(i) || !matches(i, rec.sig)) continue;
+                const dist = Math.abs(i - (Number(rec.turn) || 0));
+                if (dist < best) { best = dist; idx = i; }
+            }
+        }
+        if (idx < 0) continue;
+        used.add(idx);
+        kept.push({ ...rec, turn: idx });
     }
     const removed = digest.length - kept.length;
     return {
-        digest: kept,
+        digest: kept.sort((a, b) => a.turn - b.turn),
         turnsSinceProfile: Math.max(0, (Number(turnsSinceProfile) || 0) - removed),
         removed,
     };
@@ -1311,6 +1349,52 @@ export function isPositiveStyleRule(rule) {
 }
 
 /** Up to max positive stylePref rules, card before global, pinned first. */
+/** Compile the four v8 preference columns into ONE code-level policy used by
+ * template weighting, event selection, intimate variation and actor guards. */
+export function compileTastePolicy(cardRaw = {}, globalRaw = {}) {
+    const card = normalizeTaste(cardRaw);
+    const global = normalizeTaste(globalRaw);
+    const items = [];
+    for (const layer of [global, card]) {
+        for (const cat of PREFERENCE_CATEGORIES) {
+            for (const item of layer[cat] || []) items.push({ ...item, category: cat });
+        }
+    }
+    const prefer = items.filter((i) => i.polarity === 'prefer');
+    const avoid = items.filter((i) => i.polarity === 'avoid');
+    const tags = (list, cat) => list.filter((i) => !cat || i.category === cat).map((i) => i.tag);
+    const hasAny = (text, words) => words.some((w) => text.includes(w));
+    const activeSteal = prefer.some((i) => i.perspective === 'protagonist_active' && hasAny(i.tag, ['截胡', '抢人', '夺走', '绿帽', '第三者', '插足', 'NTR', 'ntr', '背叛']));
+    const victimAvoid = avoid.some((i) => i.perspective === 'protagonist_passive' && hasAny(i.tag, ['绿', '苦主', '被绿', 'NTR', 'ntr', '受害者', '背叛', '戴绿']));
+    const exclusionTags = tags(items, 'exclusions').concat(tags(avoid));
+    const oneOnOne = hasAny(tags(prefer).join('|'), ['纯爱', '1v1', '一对一', '双洁', '专一', '独宠', '独占']) || hasAny(exclusionTags.join('|'), ['多角', '后宫', '群像恋爱', 'NTR', 'ntr']);
+    const thirdPartyForbidden = victimAvoid || hasAny(exclusionTags.join('|'), ['绿帽', '被绿', 'NTR', 'ntr', '第三者', '出轨', '背叛']);
+    const activePerspective = prefer.some((i) => i.perspective === 'protagonist_active')
+        ? 'protagonist_active'
+        : (prefer.some((i) => i.perspective === 'protagonist_passive') ? 'protagonist_passive'
+            : (prefer.some((i) => i.perspective === 'mutual') ? 'mutual' : 'neutral'));
+    return {
+        card, global, items,
+        tropeTags: tags(prefer, 'tropes'),
+        kinkTags: tags(prefer, 'kinks'),
+        styleTags: tags(prefer, 'style'),
+        exclusionTags: [...new Set(exclusionTags)],
+        preferTropes: prefer.filter((i) => i.category === 'tropes'),
+        preferKinks: prefer.filter((i) => i.category === 'kinks'),
+        avoidTropes: avoid.filter((i) => i.category === 'tropes'),
+        avoidKinks: avoid.filter((i) => i.category === 'kinks'),
+        activePerspective,
+        allowActiveSteal: activeSteal,
+        victimPerspectiveExcluded: victimAvoid,
+        forbiddenThirdParty: thirdPartyForbidden,
+        oneOnOne,
+        // explicit flags consumed by template/event/intimate code
+        preferSlowBurn: hasAny(tags(prefer).join('|'), ['慢热', '拉扯', '克制', '暧昧', '试探', '日常']),
+        preferDirect: hasAny(tags(prefer).join('|'), ['直球', '快速', '强攻', '主动', '强势']),
+        preferIntimacy: tags(prefer, 'kinks').length > 0 || hasAny(tags(prefer).join('|'), ['亲密', '情欲', '肉体', '性']),
+    };
+}
+
 export function positiveStyleRules(cardTaste, globalTaste, max = 2) {
     const card = normalizeTaste(cardTaste);
     const global = normalizeTaste(globalTaste);
@@ -1463,7 +1547,7 @@ function validateImportedLayer(raw, categoryLabel) {
             if (typeof item.tag !== 'string' || !item.tag.trim()) { errors.push(`${categoryLabel}.${cat}[${i}].tag 不能为空`); return; }
             if (Array.from(item.tag.trim()).length > PREFERENCE_TAG_MAX) errors.push(`${categoryLabel}.${cat}[${i}].tag 超过 ${PREFERENCE_TAG_MAX} 字`);
             if (item.note !== undefined && (typeof item.note !== 'string' || Array.from(item.note).length > PREFERENCE_NOTE_MAX)) errors.push(`${categoryLabel}.${cat}[${i}].note 不合法`);
-            if (item.perspective !== undefined && !PERSPECTIVES.includes(item.perspective)) errors.push(`${categoryLabel}.${cat}[${i}].perspective 不合法`);
+            if (item.perspective !== undefined && !PERSPECTIVES.includes(item.perspective) && item.perspective !== 'protagonist_victim') errors.push(`${categoryLabel}.${cat}[${i}].perspective 不合法`);
             if (item.polarity !== undefined && !POLARITIES.includes(item.polarity)) errors.push(`${categoryLabel}.${cat}[${i}].polarity 不合法`);
             if (item.status !== undefined && !PREFERENCE_STATUSES.includes(item.status)) errors.push(`${categoryLabel}.${cat}[${i}].status 不合法`);
             if (item.pinned !== undefined && typeof item.pinned !== 'boolean') errors.push(`${categoryLabel}.${cat}[${i}].pinned 必须是 boolean`);

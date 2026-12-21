@@ -5,7 +5,7 @@
   "type": "module",
   "description": "AutoDirector — a zero-dependency SillyTavern narrative director extension.",
   "scripts": {
-    "test": "node --test tests/core.test.js",
+    "test": "node --test tests/core.test.js tests/controller.test.js",
     "build": "node scripts/build.js"
   }
 }

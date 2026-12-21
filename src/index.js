@@ -6,10 +6,10 @@
 import * as adapter from './adapter.js';
 import { createUI } from './ui.js';
 import {
-    normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll,
+    normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, isPlainObject,
     LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node,
     normalizeRoadmap, rerollRoadmapNode as rerollRoadmapNodePure, rerollRoadmapFuture as rerollRoadmapFuturePure,
-    makeRoadmapUndo, undoRoadmap as undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes,
+    makeRoadmapUndo, undoRoadmap as undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes, applyRoadmapForecastPlan,
 } from './schema.js';
 import {
     findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision,
@@ -21,12 +21,13 @@ import {
     buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
 } from './lore.js';
 import { diagnoseBagu } from './bagu.js';
-import { drawFallbackChoices, drawTemplate, drawBranchSeed, drawBranchSeeds } from './templates.js';
+import { drawFallbackChoices, drawTemplate } from './templates.js';
 import {
     buildSpineMessages, parseSpineResponse, buildFallbackBootstrap, buildChunkExtractMessages, parseChunkExtractResponse,
     formatChunkNotes, buildEventBatchMessages, parseEventBatchResponse, buildReplanMessages, applyReplanResponse,
     buildCombinedMessages, parseCombinedResponse, selectCombinedInputs, buildDirectorChatMessages, parseDirectorChatResponse,
     buildL1RerollMessages, applyL1RerollResult, createDirectorLock, createDirectorRunner, invalidateDirectorLock,
+    buildRoadmapRerollMessages, parseRoadmapRerollResponse,
 } from './director.js';
 import {
     appendFeedback, makeFloorFeedback, makeDirectFeedback, makeDirectorPreferenceFeedback, makeInferredCandidateFeedback, normalizeFeedbackQueue,
@@ -36,8 +37,8 @@ import {
     updateTasteRule, deleteTasteRule, toggleTastePinned, positiveStyleRules, mergedTasteRules, importTasteBundle, exportTasteBundle,
     isSubstantivePlayerInput, extractUserDelta, summarizeCustomInput, mapChoiceTone, summarizeOutcome, makeBehaviorRecord,
     textSig, reconcileBehaviorDigest, rollbackBehaviorDigest, appendBehaviorDigest, DISTILL_THRESHOLD, emptyPlayProfile,
-    PREFERENCE_CATEGORIES, applyPreferenceUpdates, manualAddPreference, confirmPreference, deletePreference, togglePreferencePinned,
-    dismissPreference, promotePreferenceToGlobal, preferenceExclusionTerms,
+    PREFERENCE_CATEGORIES, applyPreferenceUpdates, manualAddPreference, editPreference, confirmPreference, deletePreference, togglePreferencePinned,
+    dismissPreference, promotePreferenceToGlobal, preferenceExclusionTerms, compileTastePolicy,
 } from './taste.js';
 
 function mergeDeep(base, patch) {
@@ -105,6 +106,8 @@ export class AutoDirectorApp {
         this.autoTimer = null;
         this.wishTimer = null;
         this.bootstrapTimer = null;
+        this.cardPersistTimer = null;
+        this.pendingCardWrite = null;
         this.lastTurn = null;
         this.lastFinalizedKey = '';
         this.lastSnapshotFloor = null;
@@ -125,6 +128,7 @@ export class AutoDirectorApp {
         this.status = { text: '就绪', kind: 'idle', at: 0 };
         this.privateError = null;
         this.apiTest = null;
+        this.apiError = null;
         this._interceptor = null;
     }
 
@@ -166,12 +170,14 @@ export class AutoDirectorApp {
             status: this.status,
             privateError: this.privateError,
             apiTest: this.apiTest,
+            apiError: this.apiError,
             pendingChoiceId: this.pendingChoiceId,
             skipNextRoll: this.skipNextRoll,
             autoTurns: this.autoTurns,
             maxAutoTurns: getAutoTurnLimit(this.settings),
             stateFloor: this.stateFloor(),
             hasMessages: adapter.getChat().length > 0,
+            storage: adapter.getStorageStats(),
         };
     }
 
@@ -386,6 +392,7 @@ export class AutoDirectorApp {
         this.cancelWishTimer();
         this.cancelAutoTasteTimer();
         this.cancelBootstrapTimer();
+        this.flushCardPersist();
         try { this.tasteRunner.abort(); } catch { /* noop */ }
         this.tasteOp++;
         this.tasteBusy = false;
@@ -394,12 +401,23 @@ export class AutoDirectorApp {
         this.coreCastCount = this.charInfo.coreCastCount;
         this.cold = normalizeColdState(adapter.readChatCold() || {});
         const chat = adapter.getChat();
-        // Card-scoped profile/taste live in the character card when available;
-        // the cold metadata copy is the fallback for groups/older hosts.
-        this.cardTaste = normalizeTaste(adapter.readCardTaste() || this.cold.cardTaste || {});
-        this.cardProfile = normalizePlayProfile(adapter.readCardProfile() || this.cold.cardProfile || {});
-        this.cold.cardTaste = deepClone(this.cardTaste);
-        this.cold.cardProfile = deepClone(this.cardProfile);
+        // Single-card data has ONE primary store: character-card extension field.
+        // The chat metadata copy is only a group/legacy fallback.
+        const cardStoreId = adapter.getCardStoreId();
+        const cardTaste = adapter.readCardTaste();
+        const cardProfile = adapter.readCardProfile();
+        this.cardTaste = normalizeTaste((cardStoreId !== null && cardTaste) ? cardTaste : (this.cold.cardTaste || {}));
+        this.cardProfile = normalizePlayProfile((cardStoreId !== null && cardProfile) ? cardProfile : (this.cold.cardProfile || {}));
+        if (cardStoreId !== null) {
+            const migrated = (!cardTaste && Object.values(this.cardTaste).some((v) => Array.isArray(v) && v.length))
+                || (!cardProfile && Object.values(this.cardProfile).some((v) => typeof v === 'string' && v));
+            this.cold.cardTaste = normalizeTaste({});
+            this.cold.cardProfile = normalizePlayProfile({});
+            if (migrated) this.scheduleCardPersist();
+        } else {
+            this.cold.cardTaste = deepClone(this.cardTaste);
+            this.cold.cardProfile = deepClone(this.cardProfile);
+        }
         const reconciled = reconcileBehaviorDigest({
             digest: this.cold.behaviorDigest, turnsSinceProfile: this.cold.turnsSinceProfile, messages: chat,
         });
@@ -434,18 +452,6 @@ export class AutoDirectorApp {
         };
         setTimeout(redecorate, 700);
         setTimeout(redecorate, 1800);
-        // Existing chats installed later: extract card + worldbook + chat history
-        // first, then build the route tree. Never invent a roadmap before this.
-        if (this.settings.enabled && chat.length > 0 && needsBootstrap(this.hot, this.cold)) {
-            const bootstrapChatId = this.chatId;
-            this.bootstrapTimer = setTimeout(() => {
-                this.bootstrapTimer = null;
-                if (this.chatId !== bootstrapChatId || !this.settings.enabled) return;
-                if (!needsBootstrap(this.hot, this.cold)) return;
-                if (this.dailyBusyKind || this.privateBusy || adapter.isGenerating()) return;
-                void this.runDeepRead({ reread: false }).catch((e) => logUnexpected('initialBootstrap', e));
-            }, 1200);
-        }
         if (!silent) this.emit();
     }
 
@@ -537,6 +543,7 @@ export class AutoDirectorApp {
         let hotForTurn = applyTurnDecision(base, decision);
         hotForTurn.castFocus = resolveCastFocus({ hot: hotForTurn, settings: this.settings, coreCastCount: this.coreCastCount });
         const restEval = evaluateIntimateRest(hotForTurn, { settings: this.settings, input, wish: hotForTurn.wish, choice: decision.choice });
+        const tastePolicy = compileTastePolicy(this.cardTaste, this.settings.globalTaste);
 
         let cue = null;
         let consumedQueue = false;
@@ -546,7 +553,7 @@ export class AutoDirectorApp {
             hotForTurn.queue = hotForTurn.queue.slice(1);
             consumedQueue = true;
         } else if (hotForTurn.pace.flatStreak >= 2 || autoRound) {
-            const fallback = makeFallbackCue({ hot: hotForTurn, settings: this.settings, rng: Math.random, focus: hotForTurn.castFocus });
+            const fallback = makeFallbackCue({ hot: hotForTurn, settings: this.settings, rng: Math.random, focus: hotForTurn.castFocus, tastePolicy });
             if (fallback?.cue) {
                 cue = fallback;
                 usedFallback = true;
@@ -562,13 +569,19 @@ export class AutoDirectorApp {
         };
 
         const actor = pickActor(hotForTurn, cue?.cue || '');
-        const dislikes = mergedTasteRules(this.cardTaste, this.settings.globalTaste, 'dislikes').map((r) => r.rule);
-        const stylePrefs = positiveStyleRules(this.cardTaste, this.settings.globalTaste, 2);
+        const dislikes = [...new Set([
+            ...tastePolicy.exclusionTags,
+            ...mergedTasteRules(this.cardTaste, this.settings.globalTaste, 'dislikes').map((r) => r.rule),
+        ])];
+        const stylePrefs = [...new Set([
+            ...positiveStyleRules(this.cardTaste, this.settings.globalTaste, 2),
+            ...tastePolicy.styleTags,
+        ])].slice(0, 2);
         const prompt = buildActorPrompt({
             cue: cue?.cue || '', hot: hotForTurn, settings: this.settings, actorName: actor?.name || null,
             futureQueue: hotForTurn.queue, baguNote: this.baguNote, roll: decision.roll,
             shortInput: shortInput || autoRound, autoRound, intimateRest: restEval.active,
-            stylePrefs, dislikes,
+            stylePrefs, dislikes, tastePolicy,
         });
         if (prompt) adapter.setActorPrompt(prompt);
         else adapter.clearActorPrompt();
@@ -661,8 +674,7 @@ export class AutoDirectorApp {
         if (!hot.turn.cueType && !hot.turn.choiceTone && !hot.turn.choiceLabel && !hot.turn.sceneTag) hot.turn = null;
         this.hot = hot;
         this.cold = normalizeColdState(adapter.readChatCold() || this.cold);
-        this.cold.cardTaste = deepClone(this.cardTaste);
-        this.cold.cardProfile = deepClone(this.cardProfile);
+        this.syncCardFallbackToCold();
         this.pendingTurn = null;
 
         // Local writing-health scan (current reply + previous for class-5 repetition).
@@ -670,7 +682,11 @@ export class AutoDirectorApp {
         const currentText = String(msg.mes ?? '');
         let baguNote = '';
         try {
-            baguNote = diagnoseBagu(currentText, { previousText: prevText }).note;
+            const baguStyle = [...new Set([
+                ...positiveStyleRules(this.cardTaste, this.settings.globalTaste, 4),
+                ...compileTastePolicy(this.cardTaste, this.settings.globalTaste).styleTags,
+            ])];
+            baguNote = diagnoseBagu(currentText, { previousText: prevText, stylePrefs: baguStyle }).note;
         } catch (e) {
             logUnexpected('bagu', e);
         }
@@ -793,24 +809,91 @@ export class AutoDirectorApp {
         };
     }
 
+    scheduleCardPersist() {
+        const id = adapter.getCardStoreId();
+        if (id === null) {
+            this.flushCardPersist();
+            return;
+        }
+        if (this.pendingCardWrite && this.pendingCardWrite.id !== id) this.flushCardPersist();
+        this.pendingCardWrite = {
+            id, chatId: this.chatId,
+            taste: deepClone(this.cardTaste), profile: deepClone(this.cardProfile),
+        };
+        if (this.cardPersistTimer) clearTimeout(this.cardPersistTimer);
+        this.cardPersistTimer = setTimeout(() => { this.cardPersistTimer = null; this.flushCardPersist(); }, 600);
+    }
+
+    flushCardPersist() {
+        if (this.cardPersistTimer) { clearTimeout(this.cardPersistTimer); this.cardPersistTimer = null; }
+        const pending = this.pendingCardWrite;
+        this.pendingCardWrite = null;
+        if (!pending) return;
+        if (pending.id === null || pending.id === undefined) return;
+        Promise.all([
+            adapter.writeCardTasteFor(pending.id, pending.taste),
+            adapter.writeCardProfileFor(pending.id, pending.profile),
+        ]).then(([tasteWhere, profileWhere]) => {
+            if ((tasteWhere === 'chat' || profileWhere === 'chat') && this.chatId === pending.chatId) {
+                // The host refused card-field writes: use the current chat fallback only.
+                this.cold.cardTaste = normalizeTaste(pending.taste);
+                this.cold.cardProfile = normalizePlayProfile(pending.profile);
+                adapter.writeChatCold(this.cold);
+                void adapter.persistChat();
+            }
+        }).catch((e) => console.warn('[AutoDirector] card persist failed', e));
+    }
+
+    syncCardFallbackToCold() {
+        if (adapter.getCardStoreId() === null) {
+            this.cold.cardTaste = deepClone(this.cardTaste);
+            this.cold.cardProfile = deepClone(this.cardProfile);
+        } else {
+            this.cold.cardTaste = normalizeTaste({});
+            this.cold.cardProfile = normalizePlayProfile({});
+        }
+    }
+
+    persistCardStore() {
+        if (adapter.getCardStoreId() === null) {
+            this.syncCardFallbackToCold();
+            adapter.writeChatCold(this.cold);
+            void adapter.persistChat();
+        } else {
+            this.cold.cardTaste = normalizeTaste({});
+            this.cold.cardProfile = normalizePlayProfile({});
+            this.scheduleCardPersist();
+        }
+    }
+
     setCardTaste(taste, { persist = true, emit = true } = {}) {
         this.cardTaste = normalizeTaste(taste);
-        this.cold.cardTaste = deepClone(this.cardTaste);
-        if (persist) {
-            adapter.writeChatCold(this.cold);
-            void adapter.writeCardTaste(this.cardTaste);
-            void adapter.persistChat();
+        const id = adapter.getCardStoreId();
+        if (id === null) {
+            this.cold.cardTaste = deepClone(this.cardTaste);
+            if (persist) {
+                adapter.writeChatCold(this.cold);
+                void adapter.persistChat();
+            }
+        } else {
+            this.cold.cardTaste = normalizeTaste({});
+            if (persist) this.scheduleCardPersist();
         }
         if (emit) this.emit();
     }
 
     setCardProfile(profile, { persist = true, emit = true } = {}) {
         this.cardProfile = normalizePlayProfile(profile);
-        this.cold.cardProfile = deepClone(this.cardProfile);
-        if (persist) {
-            adapter.writeChatCold(this.cold);
-            void adapter.writeCardProfile(this.cardProfile);
-            void adapter.persistChat();
+        const id = adapter.getCardStoreId();
+        if (id === null) {
+            this.cold.cardProfile = deepClone(this.cardProfile);
+            if (persist) {
+                adapter.writeChatCold(this.cold);
+                void adapter.persistChat();
+            }
+        } else {
+            this.cold.cardProfile = normalizePlayProfile({});
+            if (persist) this.scheduleCardPersist();
         }
         if (emit) this.emit();
     }
@@ -854,8 +937,9 @@ export class AutoDirectorApp {
     }
 
     floorSnapshot(message) {
-        return message?.extra?.autoDirector
-            || message?.swipe_info?.[Number.isInteger(message?.swipe_id) ? message.swipe_id : 0]?.extra?.autoDirector
+        const swipeId = Number.isInteger(message?.swipe_id) ? message.swipe_id : 0;
+        return message?.swipe_info?.[swipeId]?.extra?.autoDirector
+            || message?.extra?.autoDirector
             || null;
     }
 
@@ -981,10 +1065,10 @@ export class AutoDirectorApp {
             }
             const consumed = new Set(consumedIds);
             this.cardTaste = normalizeTaste(result.taste);
-            this.cold.cardTaste = deepClone(this.cardTaste);
             this.cold.feedbackQueue = normalizeFeedbackQueue(this.cold.feedbackQueue.filter((e) => !consumed.has(e.id)));
+            this.syncCardFallbackToCold();
             adapter.writeChatCold(this.cold);
-            void adapter.writeCardTaste(this.cardTaste);
+            this.persistCardStore();
             void adapter.persistChat();
             this.tasteNotice = { kind: 'ok', text: `已沉淀 ${result.applied.length} 条口味变更` };
             this.clearBackgroundError();
@@ -1080,8 +1164,6 @@ export class AutoDirectorApp {
             const reviewed = committed;
             this.cardProfile = normalizePlayProfile(committed.cardProfile);
             this.cardTaste = normalizeTaste(committed.taste);
-            this.cold.cardProfile = deepClone(this.cardProfile);
-            this.cold.cardTaste = deepClone(this.cardTaste);
             this.cold.feedbackQueue = normalizeFeedbackQueue(reviewed.feedbackQueue);
             let hotChanged = false;
             const fitSource = isPlainObject(review.customFitUpdate) ? review.customFitUpdate : (isPlainObject(parsed.customFitUpdate) ? parsed.customFitUpdate : null);
@@ -1104,10 +1186,9 @@ export class AutoDirectorApp {
             this.cold.behaviorDigest = committed.behaviorDigest;
             this.cold.turnsSinceProfile = committed.turnsSinceProfile;
             this.cold.turnsSinceLearn = committed.turnsSinceProfile;
-            this.cold.cardTaste = deepClone(this.cardTaste);
+            this.syncCardFallbackToCold();
             adapter.writeChatCold(this.cold);
-            void adapter.writeCardProfile(this.cardProfile);
-            void adapter.writeCardTaste(this.cardTaste);
+            this.persistCardStore();
             if (hotChanged && floorId >= 0) adapter.writeSnapshotAt(floorId, this.hot);
             void adapter.persistChat();
             this.tasteNotice = {
@@ -1201,6 +1282,21 @@ export class AutoDirectorApp {
         return true;
     }
 
+    editPreferenceItem(scope, category, id, patch = {}) {
+        const target = scope === 'global' ? this.settings.globalTaste : this.cardTaste;
+        const res = editPreference(target, category, id, patch);
+        if (!res.ok) {
+            this.tasteNotice = { kind: 'warn', text: res.reason === 'duplicate' ? '已有同视角、同极性的相同词条。' : '词条不能为空，或该词条已不存在。' };
+            this.emit();
+            return false;
+        }
+        if (scope === 'global') this.setGlobalTaste(res.taste);
+        else this.setCardTaste(res.taste);
+        this.tasteNotice = { kind: 'ok', text: '词条已更新。' };
+        this.emit();
+        return true;
+    }
+
     confirmPreferenceItem(scope, category, id) {
         const target = scope === 'global' ? this.settings.globalTaste : this.cardTaste;
         const res = confirmPreference(target, category, id);
@@ -1279,14 +1375,12 @@ export class AutoDirectorApp {
         this.settings = normalizeSettings({ ...this.settings, globalTaste: res.globalTaste, globalProfile: res.globalProfile });
         this.cardTaste = normalizeTaste(res.cardTaste);
         this.cardProfile = normalizePlayProfile(res.cardProfile);
-        this.cold.cardTaste = deepClone(this.cardTaste);
-        this.cold.cardProfile = deepClone(this.cardProfile);
         this.cold.dismissedGuesses = normalizeDismissedGuesses(res.dismissedGuesses);
         adapter.writeGlobalSettings(this.settings);
         void adapter.persistSettings();
+        this.syncCardFallbackToCold();
         adapter.writeChatCold(this.cold);
-        void adapter.writeCardTaste(this.cardTaste);
-        void adapter.writeCardProfile(this.cardProfile);
+        this.persistCardStore();
         void adapter.persistChat();
         this.tasteNotice = { kind: 'ok', text: '口味本与画像 JSON 已导入（当前卡 + 全局）。' };
         this.emit();
@@ -1307,10 +1401,10 @@ export class AutoDirectorApp {
         const res = dismissProfileGuess(this.cardProfile, this.cold.dismissedGuesses, field);
         if (!res.ok) return false;
         this.cardProfile = normalizePlayProfile(res.profile);
-        this.cold.cardProfile = deepClone(this.cardProfile);
         this.cold.dismissedGuesses = normalizeDismissedGuesses(res.dismissedGuesses);
+        this.syncCardFallbackToCold();
         adapter.writeChatCold(this.cold);
-        void adapter.writeCardProfile(this.cardProfile);
+        this.persistCardStore();
         void adapter.persistChat();
         this.tasteNotice = { kind: 'ok', text: '已划掉该推测，之后复盘不会再写入同一条。' };
         this.emit();
@@ -1359,16 +1453,47 @@ export class AutoDirectorApp {
     /* Background request plumbing                                  */
     /* ------------------------------------------------------------ */
 
+    classifyApiFailure(error) {
+        if (error?.code === 'CONFIG') return { kind: 'config', label: '未配置独立 API', message: error.message || '请先到设置填写 Base URL 与 Model。' };
+        if (error?.code === 'CORS_OR_NETWORK' || error?.name === 'TypeError' || !error?.status) {
+            if (error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT') {
+                return { kind: 'network', label: 'CORS 或网络失败', message: '请求超时；请检查网络、Base URL 或 CORS。' };
+            }
+            if (error?.name !== 'BadResponse' && error?.name !== 'StreamError') {
+                return { kind: 'network', label: 'CORS 或网络失败', message: '浏览器没有拿到有效 HTTP 响应（常见是 CORS/网络不可达），或上游 429/5xx。' };
+            }
+        }
+        if (['BadResponse', 'StreamError'].includes(error?.name)) {
+            return { kind: 'response', label: '模型拒答或空 JSON', message: error.message || '模型拒绝回答、返回空内容或无法解析的 JSON。' };
+        }
+        const status = Number(error?.status) || 0;
+        if ([400, 401, 403, 404, 422].includes(status)) {
+            return { kind: 'auth_model', label: 'Key、URL 或模型错误', message: `HTTP ${status}：请检查 API Key、Base URL 与 Model 名。` };
+        }
+        if (status) {
+            return { kind: 'network', label: 'CORS 或网络失败', message: `上游返回 HTTP ${status}；稍后重试或检查代理/CORS。` };
+        }
+        return { kind: 'response', label: '模型拒答或空 JSON', message: error?.message || '请求失败。' };
+    }
+
+    setApiError(errorOrState) {
+        if (!errorOrState) { this.apiError = null; return; }
+        const state = errorOrState.label ? errorOrState : this.classifyApiFailure(errorOrState);
+        this.apiError = { ...state, at: Date.now() };
+        this.status = { text: `后台静默降级：${state.label}`, kind: 'warn', at: Date.now() };
+        this.emit();
+    }
+
     markBackgroundError(error, kind = '') {
-        const code = error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT'
-            ? '超时'
-            : (error?.status ? `HTTP ${error.status}` : (error?.code === 'CORS_OR_NETWORK' ? 'CORS/网络' : (error?.code === 'CONFIG' ? '配置缺失' : (error?.name === 'BadResponse' ? '响应异常' : '请求失败'))));
-        this.status = { text: `后台静默降级（${kind || '合体编剧'}）：${code}，保留本地兜底`, kind: 'warn', at: Date.now() };
-        console.debug('[AutoDirector] background degraded', kind, code, error?.message || error);
+        const state = this.classifyApiFailure(error);
+        this.apiError = { ...state, source: kind || '', at: Date.now() };
+        this.status = { text: `后台静默降级（${kind || '合体编剧'}）：${state.label}`, kind: 'warn', at: Date.now() };
+        console.debug('[AutoDirector] background degraded', kind, state.kind, error?.message || error);
         this.emit();
     }
 
     clearBackgroundError() {
+        this.apiError = null;
         if (this.status.kind === 'warn') this.status = { text: '就绪', kind: 'idle', at: Date.now() };
     }
 
@@ -1526,6 +1651,7 @@ export class AutoDirectorApp {
             // Route tree comes only from this extraction; merge nothing from the
             // old L1/L2 timeline. ensureCharacterRoutes only fills missing character branches.
             newHot.roadmap = ensureCharacterRoutes(newHot.roadmap, Object.keys(newHot.cast || {}));
+            this.archiveHotPastOverflow(newHot);
             newHot = fitSnapshot(newHot);
             this.hot = newHot;
             if (parsed.events?.length) this.cold = normalizeColdState({ ...this.cold, eventDeck: this.cold.eventDeck });
@@ -1563,6 +1689,7 @@ export class AutoDirectorApp {
             if (parsed.hot.roadmap?.nodes?.length) {
                 newHot.roadmap = ensureCharacterRoutes(parsed.hot.roadmap, Object.keys(newHot.cast || {}));
             }
+            this.archiveHotPastOverflow(newHot);
             this.hot = fitSnapshot(newHot);
         }
         if (parsed.events?.length) {
@@ -1757,11 +1884,13 @@ export class AutoDirectorApp {
         const profileContext = this.getProfileContext();
         const profileReviewDue = this.settings.autoLearnTaste !== false
             && ((coldBase.turnsSinceProfile || 0) >= 8 || (coldBase.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
+        const driftDetected = this.lastTurn?.rolled === true || (hotBase.pace?.flatStreak || 0) >= 2;
+        const roadmapUpdateDue = this.roadmapUpdateDue({ profileReviewDue, driftDetected });
         const recent = buildRecentDialogue(chat, { floors: 3, maxChars: 360 });
-        const inputs = selectCombinedInputs({ hot: hotBase, cold: coldBase, settings, rng: Math.random, likes: taste.likes });
+        const inputs = selectCombinedInputs({ hot: hotBase, cold: coldBase, settings, rng: Math.random, likes: taste.likes, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste) });
         const built = buildCombinedMessages({
             hot: hotBase, cold: coldBase, settings, recentText: recent, inputs, rng: Math.random,
-            taste, profileContext, profileReviewDue,
+            taste, profileContext, profileReviewDue, roadmapUpdateDue,
         });
         const out = await this.runDailyRequest({
             kind: 'combined', chatId: ctx.chatId, floorId: ctx.floorId,
@@ -1831,18 +1960,24 @@ export class AutoDirectorApp {
         }
         const tiltSource = (profileReviewDue ? review?.deckTilt : null) || obj.deckTilt;
         if (isPlainObject(tiltSource)) nextCold.deckTilt = normalizeDeckTilt(tiltSource);
+        if (Array.isArray(obj.roadmapForecast) && obj.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
+            const planned = applyRoadmapForecastPlan({ roadmap: nextHot.roadmap, nodes: obj.roadmapForecast, source: 'director' });
+            if (planned.ok) nextHot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(nextHot.cast || {}));
+            else this.setStatus('合体编剧返回了空路线计划，保留原路线图', 'warn');
+        }
         nextHot = fitSnapshot(this.syncRoadmapHot(nextHot, { autoExtend: this.settings.autoExtendRoadmap }));
         nextCold.cardTaste = deepClone(this.cardTaste);
         nextCold.cardProfile = deepClone(this.cardProfile);
 
         this.hot = nextHot;
         this.cold = normalizeColdState(nextCold);
+        this.syncCardFallbackToCold();
         this.wishDirty = false;
         this.lastSnapshotFloor = ctx.floorId;
         adapter.writeSnapshotAt(ctx.floorId, this.hot);
         adapter.writeChatCold(this.cold);
+        this.persistCardStore();
         void adapter.persistChat();
-        void adapter.writeCardProfile(this.cardProfile);
         this.clearBackgroundError();
         this.emit();
         this.cancelAutoTasteTimer();
@@ -1908,6 +2043,7 @@ export class AutoDirectorApp {
             hot: hotBase, cold: coldBase, settings, recentText: recent,
             externalMemory: external.text, userInstruction: instruction,
             focus: hotBase.castFocus, rng: Math.random, taste, profileContext,
+            roadmapUpdateDue: this.settings.autoExtendRoadmap && !!hotBase.roadmap?.nodes?.length,
         });
         const out = await this.runDailyRequest({
             kind: 'replan', chatId: ctx.chatId, floorId: ctx.floorId,
@@ -1932,10 +2068,15 @@ export class AutoDirectorApp {
         });
         this.hot = applied.hot;
         this.cold = applied.cold;
-        this.cold.cardTaste = deepClone(this.cardTaste);
-        this.cold.cardProfile = deepClone(this.cardProfile);
+        if (Array.isArray(parsed.roadmapForecast) && parsed.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
+            const planned = applyRoadmapForecastPlan({ roadmap: this.hot.roadmap, nodes: parsed.roadmapForecast, source: 'replan' });
+            if (planned.ok) this.hot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(this.hot.cast || {}));
+        }
+        this.hot = fitSnapshot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
+        this.syncCardFallbackToCold();
         adapter.writeSnapshotAt(ctx.floorId, this.hot);
         adapter.writeChatCold(this.cold);
+        this.persistCardStore();
         void adapter.persistChat();
         this.lastSnapshotFloor = ctx.floorId;
         this.clearBackgroundError();
@@ -2057,6 +2198,26 @@ export class AutoDirectorApp {
 
     /* ---- v8 subway roadmap ------------------------------------ */
 
+    archiveHotPastOverflow(hot) {
+        const archived = archiveRoadmapPast(hot.roadmap || {});
+        if (archived.archived.length) {
+            this.cold.pastArchive = [...(this.cold.pastArchive || []), ...archived.archived].slice(-LIMITS.pastArchive);
+            hot.roadmap = normalizeRoadmap(archived.roadmap);
+        }
+        return hot;
+    }
+
+    roadmapUpdateDue({ profileReviewDue = false, driftDetected = false } = {}) {
+        if (!this.settings.autoExtendRoadmap) return false;
+        const rm = this.hot.roadmap;
+        if (!rm?.nodes?.length) return false;
+        if (profileReviewDue || driftDetected) return true;
+        const forecast = rm.nodes.filter((n) => n.status === 'forecast');
+        if (forecast.length < 2) return true;
+        // A scripted rollback/re-roll or a long flat streak is a local drift proxy.
+        return (this.hot.pace?.flatStreak || 0) >= 2 || this.lastTurn?.rolled === true;
+    }
+
     syncRoadmapHot(hot, { autoExtend = true } = {}) {
         const arc = { l1: hot.arc?.l1 || [], l2: hot.arc?.l2 || [], act: hot.arc?.act || 1 };
         const archived = archiveRoadmapPast(hot.roadmap || {});
@@ -2096,14 +2257,46 @@ export class AutoDirectorApp {
         return true;
     }
 
-    rerollRoadmapStation(id) {
+    async requestRoadmapRerollPlan({ mode = 'node', targetId = null } = {}) {
+        const ctx = this.prepareContext();
+        if (!ctx.ok) return null;
+        this.preemptDailyForEdit();
+        const built = buildRoadmapRerollMessages({
+            roadmap: this.hot.roadmap, mode, targetId, rejectedDrafts: this.cold.rejectedDrafts || [],
+            recentText: buildRecentDialogue(adapter.getChat(), { floors: 5, maxChars: 2400 }),
+            settings: this.settings, taste: this.getTasteContext(),
+        });
+        const out = await this.runDailyRequest({
+            kind: 'roadmap', chatId: ctx.chatId, floorId: ctx.floorId,
+            request: { systemPrompt: built.systemPrompt, prompt: built.prompt, purpose: 'roadmap', minTokens: 700 },
+        });
+        if (!out || out.stale || out.aborted || out.error) return null;
+        if (!this.isContext(ctx.chatId, ctx.floorId)) return null;
+        const plan = parseRoadmapRerollResponse(out.result, mode);
+        if (!plan) {
+            this.markBackgroundError({ name: 'BadResponse' }, '路线重骰');
+            return null;
+        }
+        return plan;
+    }
+
+    async rerollRoadmapStation(id) {
         const node = this.hot.roadmap?.nodes?.find((n) => n.id === id);
         if (!node) return false;
         if (node.status !== 'forecast' || node.locked) {
             this.setStatus(node.locked ? '该站点已锁定' : '已发生/进行中的站点不能单站重骰', 'warn');
             return false;
         }
-        const seed = drawBranchSeed({ rng: Math.random, avoidKeys: [node.branchSeed] });
+        if (!this.settings.api?.baseUrl || !this.settings.api?.model) {
+            this.setStatus('未配置独立 API，无法进行路线重骰', 'warn');
+            return false;
+        }
+        const plan = await this.requestRoadmapRerollPlan({ mode: 'node', targetId: id });
+        if (!plan) { this.setStatus('路线重骰请求失败，原路线已保留', 'warn'); return false; }
+        const rejectedTitles = new Set((this.cold.rejectedDrafts || []).map((d) => cleanString(d.title, 60, '')));
+        if (rejectedTitles.has(plan.title)) { this.setStatus('模型复用了被拒绝的旧标题，原路线已保留', 'warn'); return false; }
+        const seed = { key: plan.branchSeed || plan.title, title: plan.title, hint: plan.spoiler, lineIds: plan.lineIds, fromNodeIds: plan.fromNodeIds };
+        if (seed.key && seed.key === node.branchSeed) { this.setStatus('模型用了相同 branchSeed，原路线已保留', 'warn'); return false; }
         const undo = makeRoadmapUndo(this.hot.roadmap);
         const res = rerollRoadmapNodePure({ roadmap: this.hot.roadmap, nodeId: id, seed, now: Date.now() });
         if (!res.ok) { this.setStatus('这个站点暂时不能重骰（可能已锁定或没有新种子）', 'warn'); return false; }
@@ -2111,23 +2304,31 @@ export class AutoDirectorApp {
         this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), res.rejected].slice(-5);
         this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
         this.persistHot();
-        this.setStatus(`已重骰站点，换路种子：${seed.title || '新的变数'}`, 'ok');
+        this.setStatus(`已用独立 API 重骰站点，换路种子：${plan.branchSeed || '新的变数'}`, 'ok');
         return true;
     }
 
-    rerollRoadmapFuture() {
+    async rerollRoadmapFuture() {
         const nodes = this.hot.roadmap?.nodes || [];
         const forecast = nodes.filter((n) => n.status === 'forecast' && !n.locked);
         if (!forecast.length) { this.setStatus('当前没有可重骰的未来站点', 'warn'); return false; }
-        const seeds = drawBranchSeeds(Math.min(4, forecast.length), { rng: Math.random, avoidKeys: forecast.map((n) => n.branchSeed).filter(Boolean) });
+        if (!this.settings.api?.baseUrl || !this.settings.api?.model) {
+            this.setStatus('未配置独立 API，无法进行路线重骰', 'warn');
+            return false;
+        }
+        const plan = await this.requestRoadmapRerollPlan({ mode: 'future' });
+        if (!plan) { this.setStatus('未来段重骰请求失败，原路线已保留', 'warn'); return false; }
+        const rejectedTitles = new Set((this.cold.rejectedDrafts || []).map((d) => cleanString(d.title, 60, '')));
+        const seeds = (plan.seeds || []).filter((s) => !rejectedTitles.has(s.title)).slice(0, 8);
+        if (!seeds.length) { this.setStatus('模型没有给出可用的新未来，原路线已保留', 'warn'); return false; }
         const undo = makeRoadmapUndo(this.hot.roadmap);
         const res = rerollRoadmapFuturePure({ roadmap: this.hot.roadmap, seeds, now: Date.now() });
-        if (!res.ok) { this.setStatus('未来段重骰失败', 'warn'); return false; }
+        if (!res.ok) { this.setStatus('未来段重骰失败，原路线已保留', 'warn'); return false; }
         this.cold.lastRoadmapUndo = undo;
         this.cold.rejectedDrafts = [...(this.cold.rejectedDrafts || []), ...res.rejected].slice(-5);
         this.hot = fitSnapshot({ ...this.hot, roadmap: res.roadmap });
         this.persistHot();
-        this.setStatus('已整体重骰未来路线，已发生与锁定站点保持不变', 'ok');
+        this.setStatus('已用独立 API 整体重骰未来路线，已发生与锁定站点保持不变', 'ok');
         return true;
     }
 
@@ -2265,17 +2466,14 @@ export class AutoDirectorApp {
     clearCurrentCardData() {
         this.cardTaste = normalizeTaste({});
         this.cardProfile = normalizePlayProfile({});
-        this.cold.cardTaste = deepClone(this.cardTaste);
-        this.cold.cardProfile = deepClone(this.cardProfile);
         this.cold.behaviorDigest = [];
         this.cold.turnsSinceProfile = 0;
         this.cold.turnsSinceLearn = 0;
-        this.cold.turnsSinceLearn = 0;
         this.cold.dismissedGuesses = [];
         this.cold.feedbackQueue = [];
+        this.syncCardFallbackToCold();
         adapter.writeChatCold(this.cold);
-        void adapter.writeCardTaste(this.cardTaste);
-        void adapter.writeCardProfile(this.cardProfile);
+        this.persistCardStore();
         void adapter.persistChat();
         this.tasteNotice = { kind: 'ok', text: '已清空当前卡的学习数据与反馈队列。' };
         this.emit();
@@ -2338,6 +2536,18 @@ export class AutoDirectorApp {
 
     rereadCardAndLore() {
         return this.runDeepRead({ reread: true });
+    }
+
+    startDeepRead() {
+        if (!this.settings.enabled) {
+            this.setStatus('AutoDirector 已暂停', 'warn');
+            return false;
+        }
+        if (!this.settings.api?.baseUrl || !this.settings.api?.model) {
+            this.setApiError({ kind: 'config', label: '未配置独立 API', message: '请先到“设置 → 插件 API”填写 Base URL 与 Model。' });
+            return false;
+        }
+        return this.runDeepRead({ reread: !needsBootstrap(this.hot, this.cold) });
     }
 
     toggleL1Lock(id) {
@@ -2481,6 +2691,17 @@ export class AutoDirectorApp {
         this.emit();
         const result = await adapter.testSecondaryConnection(api || this.settings.api);
         this.apiTest = result;
+        if (result.ok) this.apiError = null;
+        else {
+            const map = {
+                config: ['config', '未配置独立 API'], cors: ['network', 'CORS 或网络失败'], timeout: ['network', 'CORS 或网络失败'],
+                server: ['network', 'CORS 或网络失败'], rate_limit: ['network', 'CORS 或网络失败'],
+                auth: ['auth_model', 'Key、URL 或模型错误'], not_found: ['auth_model', 'Key、URL 或模型错误'],
+                http: ['auth_model', 'Key、URL 或模型错误'], response: ['response', '模型拒答或空 JSON'],
+            };
+            const [kind, label] = map[result.kind] || ['response', '模型拒答或空 JSON'];
+            this.apiError = { kind, label, message: result.message || '', at: Date.now(), source: 'test' };
+        }
         this.emit();
         return result;
     }

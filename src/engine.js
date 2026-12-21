@@ -81,12 +81,14 @@ export function pickActor(hotRaw, cueText = '') {
 export function readMessageSnapshot(message) {
     if (!message || typeof message !== 'object') return null;
     const candidates = [];
-    if (isPlainObject(message.extra?.autoDirector)) candidates.push(message.extra.autoDirector);
     const swipeId = Number.isInteger(message.swipe_id) ? message.swipe_id : 0;
+    // Current swipe wins over the shared message.extra copy; otherwise swiping
+    // back can replay the previous swipe's lock/turn state.
     const fromSwipe = message.swipe_info?.[swipeId]?.extra?.autoDirector;
     if (isPlainObject(fromSwipe)) candidates.push(fromSwipe);
+    if (isPlainObject(message.extra?.autoDirector)) candidates.push(message.extra.autoDirector);
     for (const raw of candidates) {
-        if (isPlainObject(raw) && isPlainObject(raw.arc) && Array.isArray(raw.arc.l1)) return normalizeHotState(raw);
+        if (isPlainObject(raw) && (raw.v || raw.arc || raw.roadmap)) return normalizeHotState(raw);
     }
     return null;
 }
@@ -157,6 +159,15 @@ export function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], e
         const text = typeof cue === 'string' ? cue : String(cue?.cue ?? '');
         if (Array.from(text).length >= 2) hidden.add(text);
     }
+    // Future/offscreen fields are never allowed to leak into a cue/choice.
+    // (hot.queue is passed explicitly as futureQueue by callers that need it;
+    // including the queue being sanitized would scrub the cue against itself.)
+    if (Array.from(String(hot.offscreen || '')).length >= 2) hidden.add(String(hot.offscreen));
+    for (const node of hot.roadmap?.nodes || []) {
+        for (const text of [node.triggerHint, node.branchSeed]) {
+            if (Array.from(String(text || '')).length >= 2) hidden.add(String(text));
+        }
+    }
     // Terms from the pre-update snapshot: prevents a response that rewrites a
     // gate/truth from echoing the old hidden value in its outgoing cue/choice.
     for (const term of extraHidden || []) {
@@ -206,7 +217,7 @@ function stripPunctuation(s) {
 export function buildActorPrompt({
     cue = '', hot: hotRaw, settings: settingsRaw, actorName = null, futureQueue = [], baguNote = '',
     roll = null, shortInput = false, autoRound = false, intimateRest = false, rng = Math.random,
-    stylePrefs = [], dislikes = [],
+    stylePrefs = [], dislikes = [], tastePolicy = null,
 } = {}) {
     const hot = normalizeHotState(hotRaw);
     const settings = normalizeSettings(settingsRaw || {});
@@ -251,6 +262,16 @@ export function buildActorPrompt({
         if (safeStyleRules.length >= 2) break;
     }
     if (safeStyleRules.length) lines.push(`【文风偏好（正向）】${safeStyleRules.join('；')}`);
+
+    // The compiled policy changes staging without exposing raw preference text.
+    if (tastePolicy?.forbiddenThirdParty || tastePolicy?.allowActiveSteal) {
+        const bits = [];
+        if (tastePolicy.allowActiveSteal) bits.push('竞争关系里让主角保持主动选择、主动推进权，可以主动介入/截胡');
+        if (tastePolicy.forbiddenThirdParty) bits.push('不把主角写成被绿、苦主或被动戴绿帽的一方');
+        lines.push(`【关系站位】${bits.join('；')}。不要写成旁观受害者。`);
+    }
+    if (tastePolicy?.oneOnOne && !tastePolicy.allowActiveSteal) lines.push('【关系焦点】张力集中在既定一对一关系，不引入无关第三者抢戏。');
+    if (tastePolicy?.preferSlowBurn) lines.push('【节奏】偏慢热：先试探、拉扯、克制，再越过边界；不要跳关。');
 
     const bag = baguNote ? scrubWithTerms(baguNote, { hidden: [], hard: termsAll.hard }) : '';
     if (bag) lines.push(`【镜头纠偏】${bag}`);
@@ -522,7 +543,7 @@ export function postGenerationUpdate(hotRaw, { cueUsed = false, cueType = null }
 /* Event deck helpers                                                  */
 /* ------------------------------------------------------------------ */
 
-export function getEventCandidates(eventDeck, { act = 1, limit = 3, rng = Math.random, focus = 'ensemble' } = {}) {
+export function getEventCandidates(eventDeck, { act = 1, limit = 3, rng = Math.random, focus = 'ensemble', tastePolicy = null } = {}) {
     const cards = normalizeColdState({ eventDeck }).eventDeck;
     let pool = cards.filter((c) => !c.used && c.act.includes(act));
     if (focus === 'solo') {
@@ -531,9 +552,30 @@ export function getEventCandidates(eventDeck, { act = 1, limit = 3, rng = Math.r
         else pool = pool.filter((c) => c.cat !== 'world');
     }
     const arr = [...pool];
-    for (let i = arr.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * (i + 1));
-        [arr[i], arr[j]] = [arr[j], arr[i]];
+    const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : null;
+    const policyTags = policy ? [...(policy.tropeTags || []), ...(policy.kinkTags || []), ...(policy.styleTags || [])] : [];
+    const policyActive = !!policy && (policyTags.length > 0 || policy.allowActiveSteal || policy.oneOnOne || policy.forbiddenThirdParty || policy.preferIntimacy);
+    if (policyActive) {
+        // Policy weights event category and tag matches; random jitter keeps variety.
+        const score = (card) => {
+            const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat}`;
+            let s = 0;
+            for (const tag of policyTags) if (tag.length >= 2 && hay.includes(tag)) s += 2;
+            if (policy.oneOnOne) {
+                if (card.cat === 'world') s -= 3;
+                if (['bond', 'daily', 'solo'].includes(card.cat)) s += 1;
+            }
+            if (policy.allowActiveSteal && ['main', 'world', 'bond'].includes(card.cat)) s += 1;
+            if (policy.preferIntimacy && ['bond', 'solo'].includes(card.cat)) s += 1;
+            if (policy.forbiddenThirdParty && !policy.allowActiveSteal && card.cat === 'world') s -= 2;
+            return s + (Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * 0.6);
+        };
+        arr.sort((a, b) => score(b) - score(a));
+    } else {
+        for (let i = arr.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * (i + 1));
+            [arr[i], arr[j]] = [arr[j], arr[i]];
+        }
     }
     const seen = new Set();
     const out = [];
@@ -777,12 +819,15 @@ export function buildTemplateVars(hotRaw, { actorName = null, rng = Math.random,
 const FALLBACK_CUE_ZERO = { type: 'compress', cue: '', stop: false };
 
 /** Local fallback when the queue is empty and the scene has gone flat. */
-export function makeFallbackCue({ hot: hotRaw, settings: settingsRaw = {}, rng = Math.random, focus = null, vars = null } = {}) {
+export function makeFallbackCue({ hot: hotRaw, settings: settingsRaw = {}, rng = Math.random, focus = null, vars = null, tastePolicy = null } = {}) {
     const hot = normalizeHotState(hotRaw);
     const settings = normalizeSettings(settingsRaw || {});
     const f = focus || (settings.castFocusMode === 'auto' ? hot.castFocus : settings.castFocusMode);
-    const useCompress = Number(rng()) < (settings.storyMode === 'daily' ? 0.7 : 0.55);
-    const cat = useCompress ? 'compress' : (f === 'solo' ? 'solo_spark' : 'world_hook');
+    let useCompress = Number(rng()) < (settings.storyMode === 'daily' ? 0.7 : 0.55);
+    const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : null;
+    if (policy?.preferDirect) useCompress = true;
+    if (policy?.preferSlowBurn) useCompress = Number(rng()) < 0.35;
+    const cat = useCompress ? 'compress' : (f === 'solo' ? 'solo_spark' : (policy?.oneOnOne || policy?.forbiddenThirdParty ? 'daily_echo' : 'world_hook'));
     const templateVars = vars || buildTemplateVars(hot, { rng });
     const tpl = drawTemplate(cat, { rng, vars: templateVars });
     if (!tpl) return { ...FALLBACK_CUE_ZERO };

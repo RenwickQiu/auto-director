@@ -51,6 +51,7 @@ export const LIMITS = Object.freeze({
     directorChat: 20,
     archivedThreads: 20,
     coldArchive: 400,
+    pastArchive: 40,
     switchGain: { slow: 4, balanced: 6, direct: 15 },
     affCaps: [35, 62, 82],
 });
@@ -467,8 +468,8 @@ function normalizeRoadmapLine(raw, index) {
 
 function normalizeRoadmapNode(raw, index, lineIds) {
     if (!isPlainObject(raw)) return null;
-    // height aliases from model outputs
-    const parentRaw = cleanString(raw.parentId ?? raw.parent ?? '', 16, '');
+    const sourceIds = Array.isArray(raw.fromNodeIds) ? raw.fromNodeIds : (Array.isArray(raw.from) ? raw.from : (raw.parentId ?? raw.parent ? [raw.parentId ?? raw.parent] : []));
+    const fromNodeIds = [...new Set(sourceIds.map((x) => cleanString(x, 16, '')).filter(Boolean))];
     const id = cleanString(raw.id, 16, '') || `st${index + 1}`;
     const title = cleanString(raw.title, ROADMAP_LIMITS.title, '');
     const spoiler = cleanString(raw.spoiler, ROADMAP_LIMITS.spoiler, '');
@@ -485,7 +486,7 @@ function normalizeRoadmapNode(raw, index, lineIds) {
         status,
         lineIds: nodeLines,
         origin: cleanString(raw.origin, 16, 'auto') || 'auto',
-        parentId: parentRaw,
+        fromNodeIds,
         locked: raw.locked === true,
         stale: raw.stale === true,
         branchSeed: cleanString(raw.branchSeed, 40, ''),
@@ -571,21 +572,6 @@ export function normalizeRoadmap(raw, { cast = {}, arc = null } = {}) {
         seenNodeIds.add(id);
         return { ...n, id, order: i + 1 };
     });
-    nodes = nodes.map((n) => {
-        if (n.parentId === n.id || (n.parentId && !seenNodeIds.has(n.parentId))) return { ...n, parentId: '' };
-        return n;
-    });
-    // Break any parent cycles by walking ancestors; cycle nodes become roots.
-    const parentById = new Map(nodes.map((n) => [n.id, n.parentId]));
-    nodes = nodes.map((n) => {
-        let cur = n.parentId;
-        let guard = 0;
-        while (cur && guard++ < 64) {
-            if (cur === n.id) return { ...n, parentId: '' };
-            cur = parentById.get(cur) || '';
-        }
-        return n;
-    });
     // At most one current.
     let currentSeen = false;
     nodes = nodes.map((n) => {
@@ -593,7 +579,9 @@ export function normalizeRoadmap(raw, { cast = {}, arc = null } = {}) {
         if (!currentSeen) { currentSeen = true; return n; }
         return { ...n, status: 'forecast' };
     });
-    const past = nodes.filter((n) => n.status === 'past').slice(-ROADMAP_LIMITS.pastHot);
+    // Keep all past nodes here so the controller can archive overflow BEFORE the
+    // hot snapshot is cropped. fitSnapshot enforces the 6-node hot ceiling.
+    const past = nodes.filter((n) => n.status === 'past');
     const openAll = nodes.filter((n) => n.status !== 'past');
     const required = [];
     for (const line of lines.filter((l) => l.type === 'char')) {
@@ -610,6 +598,13 @@ export function normalizeRoadmap(raw, { cast = {}, arc = null } = {}) {
     // stations compete for the forecast slots.
     const open = [...head, ...rest].slice(0, ROADMAP_LIMITS.forecast + 1);
     nodes = [...past, ...open].sort((a, b) => a.order - b.order).map((n, i) => ({ ...n, order: i + 1 }));
+    // DAG edges: multi-source merges are first-class. Only earlier stations can
+    // be sources, which also guarantees acyclicity and a stable topological order.
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    nodes = nodes.map((n) => ({
+        ...n,
+        fromNodeIds: [...new Set((n.fromNodeIds || []).filter((id) => id !== n.id && byId.has(id) && byId.get(id).order < n.order))],
+    }));
     return {
         lines,
         nodes,
@@ -633,7 +628,7 @@ export function ensureCharacterRoutes(roadmapRaw, castNames = []) {
             lines.push({ id: lineId, type: 'char', label: name, color: ROADMAP_PALETTE[(lines.length) % ROADMAP_PALETTE.length] });
         }
     }
-    let root = nodes.find((n) => !n.parentId) || nodes.find((n) => n.status === 'current') || nodes.find((n) => n.status === 'past') || null;
+    let root = nodes.find((n) => !(n.fromNodeIds || []).length) || nodes.find((n) => n.status === 'current') || nodes.find((n) => n.status === 'past') || null;
     if (!nodes.length && (lines.length || names.length)) {
         // A single root station, then one branch per character. The branch stations
         // are forecasts (not fabricated past facts) and will be fleshed out by
@@ -641,7 +636,7 @@ export function ensureCharacterRoutes(roadmapRaw, castNames = []) {
         const rootId = 'st1';
         nodes.push({
             id: rootId, order: 1, title: '故事起点', spoiler: '从原卡开场与已发生记录出发', status: 'current',
-            lineIds: ['main'], origin: 'extract', parentId: '', locked: false, stale: false, branchSeed: '', triggerHint: '',
+            lineIds: ['main'], origin: 'placeholder', fromNodeIds: [], locked: false, stale: false, branchSeed: '', triggerHint: '',
         });
         root = nodes[0];
         nextOrder = 2;
@@ -650,16 +645,53 @@ export function ensureCharacterRoutes(roadmapRaw, castNames = []) {
         const lineId = `char:${name}`;
         if (!lines.some((l) => l.id === lineId)) continue;
         if (nodes.some((n) => (n.lineIds || []).includes(lineId))) continue;
-        // Attach the branch to the current root/current node so the map remains a tree.
-        const parentId = root?.id || '';
+        // Attach the branch to the current root/current node so the DAG remains connected.
+        const fromNodeIds = root?.id ? [root.id] : [];
         nodes.push({
             id: `st${nextOrder}`, order: nextOrder, title: `${name}·路线起点`,
             spoiler: `等待${name}的路线在剧情中展开`, status: 'forecast', lineIds: ['main', lineId],
-            origin: 'extract', parentId, locked: false, stale: false, branchSeed: '', triggerHint: '',
+            origin: 'placeholder', fromNodeIds, locked: false, stale: false, branchSeed: '', triggerHint: '',
         });
         nextOrder++;
     }
     return normalizeRoadmap({ ...rm, lines, nodes });
+}
+
+/** Replace unlocked forecast nodes from a director/reroll plan. Past/current/
+ * locked nodes and all historical facts stay intact. */
+export function applyRoadmapForecastPlan({ roadmap, nodes, source = 'director' } = {}) {
+    const rm = normalizeRoadmap(roadmap);
+    if (!Array.isArray(nodes) || !nodes.length) return { ok: false, reason: 'empty', roadmap: rm };
+    const protectedNodes = rm.nodes.filter((n) => n.status !== 'forecast' || n.locked);
+    const oldForecast = rm.nodes.filter((n) => n.status === 'forecast' && !n.locked);
+    const protectedIds = new Set(protectedNodes.map((n) => n.id));
+    const fallbackSource = [...protectedNodes].reverse().find((n) => n.status === 'current')?.id
+        || [...protectedNodes].reverse().find((n) => n.status === 'past')?.id
+        || protectedNodes[0]?.id || '';
+    const incoming = nodes.map((rawN) => {
+        if (!isPlainObject(rawN)) return null;
+        const srcIds = (Array.isArray(rawN.fromNodeIds) ? rawN.fromNodeIds : (Array.isArray(rawN.from) ? rawN.from : []))
+            .map((x) => cleanString(x, 16, '')).filter(Boolean);
+        const kept = srcIds.filter((id) => protectedIds.has(id) || nodes.some((n) => n?.id === id));
+        return {
+            ...rawN,
+            status: 'forecast',
+            origin: source,
+            fromNodeIds: kept.length ? kept : (fallbackSource ? [fallbackSource] : []),
+            locked: false,
+        };
+    }).filter(Boolean);
+    if (!incoming.length) return { ok: false, reason: 'empty', roadmap: rm };
+    let combined = [...protectedNodes, ...incoming];
+    let next = normalizeRoadmap({ ...rm, nodes: combined });
+    // Fill the minimum horizon from old forecasts only if the plan came back too short.
+    let forecastCount = next.nodes.filter((n) => n.status === 'forecast').length;
+    if (forecastCount < 2 && oldForecast.length) {
+        const existingTitles = new Set(next.nodes.map((n) => n.title));
+        const fill = oldForecast.filter((n) => !existingTitles.has(n.title));
+        if (fill.length) next = normalizeRoadmap({ ...rm, nodes: [...next.nodes, ...fill] });
+    }
+    return { ok: true, roadmap: next, replaced: oldForecast.length, added: incoming.length };
 }
 
 /** Split old past nodes out before normalization (controller writes them to cold.pastArchive). */
@@ -703,9 +735,12 @@ function seedParts(seed, fallbackTitle) {
     if (typeof seed === 'string') return { key: cleanString(seed, 40, ''), title: cleanString(seed, ROADMAP_LIMITS.title, fallbackTitle), hint: cleanString(seed, ROADMAP_LIMITS.spoiler, fallbackTitle) };
     const s = isPlainObject(seed) ? seed : {};
     const title = cleanString(s.title ?? s.label ?? s.text, ROADMAP_LIMITS.title, fallbackTitle);
+    const lineIds = Array.isArray(s.lineIds) ? [...new Set(s.lineIds.map((x) => cleanString(x, 32, '')).filter(Boolean))] : null;
+    const fromNodeIds = Array.isArray(s.fromNodeIds) ? [...new Set(s.fromNodeIds.map((x) => cleanString(x, 16, '')).filter(Boolean))] : null;
     return {
         key: cleanString(s.key ?? s.id ?? title, 40, ''),
         title, hint: cleanString(s.hint ?? s.spoiler ?? s.note ?? title, ROADMAP_LIMITS.spoiler, title),
+        lineIds, fromNodeIds,
     };
 }
 
@@ -722,7 +757,11 @@ export function rerollRoadmapNode({ roadmap, nodeId, seed, now = Date.now() } = 
     const rejected = { id: target.id, title: target.title, spoiler: target.spoiler, at: Number(now) || Date.now() };
     const nodes = rm.nodes.map((n) => {
         if (n.id === target.id) {
-            return { ...n, title: part.title, spoiler: part.hint, branchSeed: part.key || part.title, origin: 'reroll', stale: false };
+            return {
+                ...n, title: part.title, spoiler: part.hint, branchSeed: part.key || part.title, origin: 'reroll', stale: false,
+                lineIds: part.lineIds?.length ? part.lineIds : n.lineIds,
+                fromNodeIds: part.fromNodeIds ? part.fromNodeIds : n.fromNodeIds,
+            };
         }
         if (n.order > target.order && n.status === 'forecast' && !n.locked) return { ...n, stale: true };
         return n;
@@ -749,7 +788,11 @@ export function rerollRoadmapFuture({ roadmap, seeds = [], now = Date.now() } = 
         }
         if (!picked) picked = seedParts(pool[start % pool.length], '新的变数');
         rejected.push({ id: n.id, title: n.title, spoiler: n.spoiler, at: Number(now) || Date.now() });
-        return { ...n, title: picked.title, spoiler: picked.hint, branchSeed: picked.key || picked.title, origin: 'reroll', stale: false };
+        return {
+            ...n, title: picked.title, spoiler: picked.hint, branchSeed: picked.key || picked.title, origin: 'reroll', stale: false,
+            lineIds: picked.lineIds?.length ? picked.lineIds : n.lineIds,
+            fromNodeIds: picked.fromNodeIds ? picked.fromNodeIds : n.fromNodeIds,
+        };
     });
     return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes }), rejected };
 }
@@ -1132,6 +1175,11 @@ function roadmapSqueeze(state, { title = 30, spoiler = 80, past = 6, forecast = 
 
 export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
     const state = normalizeHotState(raw);
+    // Hot ceiling: archive-before-trim is the controller's job; fit only enforces
+    // the per-message ceiling so a message can never carry unbroken history.
+    const pastNodes = state.roadmap.nodes.filter((n) => n.status === 'past').slice(-ROADMAP_LIMITS.pastHot);
+    const restNodes = state.roadmap.nodes.filter((n) => n.status !== 'past');
+    state.roadmap = normalizeRoadmap({ ...state.roadmap, nodes: [...pastNodes, ...restNodes] });
     if (snapshotBytes(state) <= budgetBytes) return state;
 
     // Tier 1 — trim secondary detail.

@@ -85,9 +85,18 @@ function extractActionWords(text) {
  * @param {string} text latest AI reply
  * @param {{previousText?: string}} [options] previous AI reply for class-5 comparison
  */
-export function diagnoseBagu(text, { previousText = '' } = {}) {
+export function diagnoseBagu(text, { previousText = '', stylePrefs = [] } = {}) {
     const current = String(text ?? '');
     const previous = String(previousText ?? '');
+    // Explicit style preferences always outrank the generic anti-bagu scan.
+    // Do not "correct" a trait the user deliberately asked for.
+    const styleText = (Array.isArray(stylePrefs) ? stylePrefs : [])
+        .map((r) => typeof r === 'string' ? r : String(r?.rule ?? r?.tag ?? '')).join('|');
+    const suppressed = new Set();
+    if (/细腻|华丽|辞藻|比喻|意象|氛围|古风|文雅|长句|文学/.test(styleText)) suppressed.add(1);
+    if (/升华|抒情|诗意|金句|短句|排比|余韵|留白|章末/.test(styleText)) suppressed.add(2);
+    if (/心理|内心|全知|第三人称|独白|沉浸|慢节奏/.test(styleText)) suppressed.add(3);
+    if (/叙事|长句|氛围|慢|描写|纯文学|少对话|沉浸/.test(styleText)) suppressed.add(4);
     const totalChars = chars(current.replace(/\s+/g, '')).length;
     const scores = {};
     const counts = {};
@@ -147,7 +156,8 @@ export function diagnoseBagu(text, { previousText = '' } = {}) {
         }
     }
 
-    const classes = Object.keys(scores).map(Number).sort((a, b) => (scores[b] - scores[a]) || (a - b)).slice(0, 2);
+    const classes = Object.keys(scores).map(Number).sort((a, b) => (scores[b] - scores[a]) || (a - b))
+        .filter((c) => !suppressed.has(c)).slice(0, 2);
     const note = buildBaguNote(classes);
     return {
         triggered: classes.length > 0,

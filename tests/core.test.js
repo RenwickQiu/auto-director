@@ -6,7 +6,7 @@ import {
     repairJson, applyDirectorPatches, undoDirectorPatches, normalizeChoice, normalizeChoices, normalizeCheck,
     SNAPSHOT_VERSION, SNAPSHOT_BUDGET_BYTES, LIMITS, ROADMAP_LIMITS,
     normalizeRoadmap, archiveRoadmapPast, roadmapForecastCount, shouldExtendRoadmap, rerollRoadmapNode, rerollRoadmapFuture,
-    makeRoadmapUndo, undoRoadmap, ensureCharacterRoutes,
+    makeRoadmapUndo, undoRoadmap, ensureCharacterRoutes, applyRoadmapForecastPlan,
 } from '../src/schema.js';
 import {
     TEMPLATES, TEMPLATE_CATEGORIES, INTIMATE_MATRIX, BASE_WEIGHTS, getTemplateWeights, drawIntimateVariation,
@@ -34,6 +34,7 @@ import {
     buildCombinedMessages, selectCombinedInputs, applyCombinedText, buildReplanMessages, applyReplanResponse,
     buildDirectorChatMessages, parseDirectorChatResponse, buildChunkExtractMessages, parseChunkExtractResponse,
     formatChunkNotes, buildL1RerollMessages, parseL1RerollResponse,
+    buildRoadmapRerollMessages, parseRoadmapRerollResponse,
 } from '../src/director.js';
 import {
     emptyTaste, normalizeTaste, appendFeedback, normalizeFeedbackQueue, makeFloorFeedback, makeDirectFeedback,
@@ -45,8 +46,8 @@ import {
     buildLocalCustomFit, mergeCustomFit, normalizeCustomFit, promoteProfileToGlobal, buildProfileReviewMessages,
     buildTasteDistillMessages, normalizeDismissedGuesses, normalizeDeckTilt, PROFILE_FIELDS, DISTILL_THRESHOLD,
     emptyPlayProfile, emptyCustomFit, flattenTasteRules, isDismissedGuess,
-    applyPreferenceUpdates, manualAddPreference, confirmPreference, deletePreference, togglePreferencePinned,
-    dismissPreference, promotePreferenceToGlobal, preferenceExclusionTerms, preferenceStyleRules,
+    applyPreferenceUpdates, manualAddPreference, editPreference, confirmPreference, deletePreference, togglePreferencePinned,
+    dismissPreference, promotePreferenceToGlobal, preferenceExclusionTerms, preferenceStyleRules, compileTastePolicy,
     PREFERENCE_CATEGORIES, PREFERENCE_LIMITS, PREFERENCE_LABELS, PERSPECTIVE_LABELS,
 } from '../src/taste.js';
 import { getTasteTilt } from '../src/templates.js';
@@ -1593,9 +1594,9 @@ test('v8 roadmap is extraction-only: no route before reading, tree branches per 
     };
     const rm = normalizeRoadmap(raw);
     assert.ok(rm.lines.length <= ROADMAP_LIMITS.lines);
-    assert.equal(rm.nodes.filter((n) => n.status === 'past').length, ROADMAP_LIMITS.pastHot);
+    assert.equal(rm.nodes.filter((n) => n.status === 'past').length, 8, 'normalization keeps overflow so the controller can archive first');
     assert.ok(rm.nodes.filter((n) => n.status === 'forecast').length <= ROADMAP_LIMITS.forecast);
-    assert.ok(rm.nodes.some((n) => n.parentId), 'extracted nodes keep tree parent links');
+    assert.ok(rm.nodes.some((n) => (n.fromNodeIds || []).length), 'extracted nodes keep DAG source links');
     assert.ok(rm.nodes.some((n) => n.lineIds.length >= 2), 'multi-line stations remain possible');
 
     const ensured = ensureCharacterRoutes(rm, ['A', 'B', 'C', 'D']);
@@ -1604,7 +1605,8 @@ test('v8 roadmap is extraction-only: no route before reading, tree branches per 
         assert.ok(ensured.lines.some((l) => l.id === lineId), `${name} has a line`);
         assert.ok(ensured.nodes.some((n) => (n.lineIds || []).includes(lineId)), `${name} has at least one station`);
     }
-    assert.ok(ensured.nodes.some((n) => !n.parentId), 'tree has a root');
+    assert.ok(ensured.nodes.some((n) => n.origin === 'placeholder'), 'fallback character stations are explicitly marked placeholder');
+    assert.ok(ensured.nodes.some((n) => !(n.fromNodeIds || []).length), 'DAG has a root');
 
     const split = archiveRoadmapPast(raw);
     assert.equal(split.archived.length, 2);
@@ -1791,7 +1793,7 @@ test('v8 spine extraction consumes worldbook/chat history and only then yields a
     assert.ok(parsed);
     assert.ok(parsed.hot.roadmap.nodes.length >= 2);
     const cur = parsed.hot.roadmap.nodes.find((n) => n.id === 'cur');
-    assert.equal(cur.parentId, 'root');
+    assert.deepEqual(cur.fromNodeIds, ['root']);
     assert.equal(parsed.hot.roadmap.lines.some((l) => l.id === 'char:守门人'), true);
 });
 
@@ -1810,8 +1812,100 @@ test('v8 extracted route tree keeps a branch station for every character even un
     hot.roadmap = ensureCharacterRoutes(hot.roadmap, names);
     const fitted = fitSnapshot({ ...hot, arc: { ...hot.arc, authorIntent: { ...hot.arc.authorIntent, premise: '长'.repeat(70) }, l1: [{ id: 'a1', act: 1, goal: '长'.repeat(90) }] } });
     assert.ok(snapshotBytes(fitted) <= SNAPSHOT_BUDGET_BYTES);
-    assert.equal(fitted.roadmap.nodes.filter((n) => !n.parentId).length >= 1, true);
+    assert.equal(fitted.roadmap.nodes.filter((n) => !(n.fromNodeIds || []).length).length >= 1, true);
     for (const n of names) {
         assert.equal(fitted.roadmap.nodes.some((x) => (x.lineIds || []).includes(`char:${n}`)), true, `${n} branch must survive`);
     }
+});
+
+test('v8 tastePolicy compiles active-steal plus victim-exclusion, and drives templates/events/intimate code', () => {
+    const card = normalizeTaste({
+        tropes: [{ tag: '主动截胡', perspective: 'protagonist_active', polarity: 'prefer', status: 'confirmed' }],
+        kinks: [{ tag: '主角被绿', perspective: 'protagonist_victim', polarity: 'avoid', status: 'confirmed' }],
+        style: [{ tag: '口语短句', polarity: 'prefer' }],
+    });
+    const policy = compileTastePolicy(card, {});
+    assert.equal(policy.activePerspective, 'protagonist_active');
+    assert.equal(policy.allowActiveSteal, true);
+    assert.equal(policy.forbiddenThirdParty, true);
+    assert.equal(policy.victimPerspectiveExcluded, true);
+    assert.ok(card.kinks[0].perspective === 'protagonist_passive', 'protagonist_victim is accepted as passive alias');
+    const plain = getTemplateWeights({ likes: [], tastePolicy: null });
+    const tilted = getTemplateWeights({ likes: [], tastePolicy: policy });
+    assert.ok(tilted.twist_plant >= plain.twist_plant);
+    assert.ok(tilted.twist_press >= plain.twist_press);
+    assert.ok(tilted.tease >= plain.tease);
+
+    const one = compileTastePolicy(normalizeTaste({
+        tropes: [{ tag: '纯爱一对一', perspective: 'mutual', polarity: 'prefer' }],
+        exclusions: [{ tag: '第三者', perspective: 'neutral', polarity: 'avoid' }],
+    }), {});
+    assert.equal(one.oneOnOne, true);
+    assert.equal(one.forbiddenThirdParty, true);
+    const deck = [
+        { id: 'w1', cat: 'world', act: [1], hook: '一场外来者搅局', tags: [], used: false },
+        { id: 'b1', cat: 'bond', act: [1], hook: '两人在旧客厅试探', tags: [], used: false },
+    ];
+    const picked = getEventCandidates(deck, { act: 1, limit: 1, rng: () => 0.1, tastePolicy: one });
+    assert.equal(picked[0].cat, 'bond');
+    const intimate = drawIntimateVariation({ rng: () => 0.2, tastePolicy: { ...policy, tropeTags: ['主导'], kinkTags: [] } });
+    assert.ok(intimate.trigger && intimate.loc && intimate.dynamic);
+});
+
+test('v8 preference editing supports tag/note edits and rejects duplicates; actor cue guard covers offscreen/triggerHint', () => {
+    const base = normalizeTaste({ tropes: [{ tag: '旧词条', perspective: 'neutral', polarity: 'prefer', note: '' }], kinks: [{ tag: '第二词条', perspective: 'neutral', polarity: 'prefer' }] });
+    const edited = editPreference(base, 'tropes', base.tropes[0].id, { tag: '新词条', note: '玩家主动选择' });
+    assert.equal(edited.ok, true);
+    assert.equal(edited.taste.tropes[0].tag, '新词条');
+    assert.equal(edited.taste.tropes[0].note, '玩家主动选择');
+    const dup = editPreference(normalizeTaste({ tropes: [{ tag: 'A' }, { tag: 'B' }] }), 'tropes', normalizeTaste({ tropes: [{ tag: 'A' }, { tag: 'B' }] }).tropes[1].id, { tag: 'A' });
+    assert.equal(dup.ok, false);
+    const hot = makeHot({ offscreen: '明天会爆炸', roadmap: { lines: [{ id: 'main', type: 'main', label: '主线' }], nodes: [{ id: 'n1', title: '未来', spoiler: '秘密', status: 'forecast', lineIds: ['main'], origin: 'extract', triggerHint: '钥匙在井里' }] } });
+    const scrubbed = sanitizeActorCue('明天会爆炸，钥匙在井里。', { hot });
+    assert.equal(scrubbed.includes('明天会爆炸'), false);
+    assert.equal(scrubbed.includes('钥匙在井里'), false);
+});
+
+test('v8 bagu scan yields to explicit style preference instead of overriding it', () => {
+    const cliche = '她眼底一丝不易察觉的凝固，指节与喉结同时发紧，像被什么按住。';
+    const bare = diagnoseBagu(cliche, { previousText: '' });
+    assert.equal(bare.classes.includes(1), true);
+    const styled = diagnoseBagu(cliche, { previousText: '', stylePrefs: ['细腻华丽的比喻与辞藻，保留氛围描写'] });
+    assert.equal(styled.classes.includes(1), false);
+});
+
+test('roadmap forecast plan replaces unlocked forecast, preserves current/locked/past, and supports multi-source DAG links', () => {
+    const raw = {
+        lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:A', type: 'char', label: 'A' }],
+        nodes: [
+            { id: 'p', order: 1, title: '过去', spoiler: '事实', status: 'past', lineIds: ['main'], fromNodeIds: [] },
+            { id: 'c', order: 2, title: '此刻', spoiler: '现在', status: 'current', lineIds: ['main'], fromNodeIds: ['p'] },
+            { id: 'l', order: 3, title: '锁定未来', spoiler: '锁定', status: 'forecast', lineIds: ['main'], fromNodeIds: ['c'], locked: true },
+            { id: 'f', order: 4, title: '旧未来', spoiler: '旧', status: 'forecast', lineIds: ['main'], fromNodeIds: ['c'] },
+        ],
+    };
+    const plan = applyRoadmapForecastPlan({ roadmap: raw, nodes: [
+        { id: 'a', order: 2.2, title: '新A', spoiler: 'A', lineIds: ['char:A'], fromNodeIds: ['c'] },
+        { id: 'm', order: 2.3, title: '汇合', spoiler: '多亲', lineIds: ['main', 'char:A'], fromNodeIds: ['c', 'a'] },
+    ], source: 'director' });
+    assert.equal(plan.ok, true);
+    assert.ok(plan.roadmap.nodes.some((n) => n.id === 'l' && n.locked));
+    assert.ok(plan.roadmap.nodes.some((n) => n.id === 'p'));
+    assert.ok(plan.roadmap.nodes.some((n) => n.id === 'c'));
+    assert.equal(plan.roadmap.nodes.some((n) => n.id === 'f'), false);
+    const merge = plan.roadmap.nodes.find((n) => n.id === 'm');
+    assert.equal(merge.fromNodeIds.length, 2);
+});
+
+test('lightweight roadmap reroll prompt carries branchSeed/rejected drafts, and parser validates seeds', () => {
+    const roadmap = normalizeRoadmap({ lines: [{ id: 'main', type: 'main', label: '主线' }], nodes: [{ id: 'c', order: 1, title: '此刻', spoiler: '', status: 'current', lineIds: ['main'], fromNodeIds: [] }, { id: 'f', order: 2, title: '未来', spoiler: '旧', status: 'forecast', lineIds: ['main'], fromNodeIds: ['c'], branchSeed: 'old' }] });
+    const built = buildRoadmapRerollMessages({ roadmap, mode: 'node', targetId: 'f', rejectedDrafts: [{ title: '被否' }], recentText: '正文', taste: { cardTaste: normalizeTaste({ tropes: [{ tag: '主动截胡', perspective: 'protagonist_active', polarity: 'prefer' }] }) } });
+    assert.match(built.prompt, /被否/);
+    assert.match(built.prompt, /old/);
+    assert.match(built.prompt, /主动截胡/);
+    const one = parseRoadmapRerollResponse('{"branchSeed":"new","title":"新未来","spoiler":"新摘要"}', 'node');
+    assert.equal(one.title, '新未来');
+    const future = parseRoadmapRerollResponse('{"seeds":[{"title":"A","spoiler":"a"},{"title":"B","spoiler":"b"}]}', 'future');
+    assert.equal(future.seeds.length, 2);
+    assert.equal(parseRoadmapRerollResponse('{"title":"","spoiler":""}', 'node'), null);
 });
