@@ -52,6 +52,7 @@ export const LIMITS = Object.freeze({
     archivedThreads: 20,
     coldArchive: 400,
     pastArchive: 40,
+    runLog: 20,
     switchGain: { slow: 4, balanced: 6, direct: 15 },
     affCaps: [35, 62, 82],
 });
@@ -72,6 +73,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
     autoExtendRoadmap: true,
     autoUpdateExtension: true,
     useBaiBaiBook: true,
+    customPromptHead: '',
+    customPromptTail: '',
+    customPromptTarget: 'actor',
     diceAnim: true,
     redlines: [],
     bannedWords: [],
@@ -978,6 +982,21 @@ function normalizeRejectedDrafts(raw) {
     } : null)).filter((d) => d && (d.title || d.spoiler)).slice(-5);
 }
 
+function normalizeRunLog(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(isPlainObject).map((r, i) => ({
+        id: cleanString(r.id, 48, '') || `log${i}`,
+        at: Number.isFinite(Number(r.at)) ? Number(r.at) : 0,
+        kind: cleanString(r.kind, 48, 'llm'),
+        channel: cleanString(r.channel, 24, ''),
+        status: ['ok', 'error', 'stale', 'info'].includes(r.status) ? r.status : 'ok',
+        durationMs: clampInt(r.durationMs, 0, 3600000, 0),
+        input: clipText(String(r.input ?? '').replace(/\r\n/g, '\n'), 8000),
+        output: clipText(String(r.output ?? '').replace(/\r\n/g, '\n'), 8000),
+        error: clipText(String(r.error ?? '').replace(/\r\n/g, '\n'), 500),
+    })).filter((r) => r.input || r.output || r.error).slice(-LIMITS.runLog);
+}
+
 export function normalizeColdState(raw) {
     const r = isPlainObject(raw) ? raw : {};
     let deck = Array.isArray(r.eventDeck) ? r.eventDeck.map(normalizeEventCard).filter(Boolean) : [];
@@ -1029,6 +1048,7 @@ export function normalizeColdState(raw) {
         dismissedGuesses: normalizeDismissedGuesses(r.dismissedGuesses),
         cardProfile: normalizePlayProfile(r.cardProfile),
         deckTilt: normalizeDeckTilt(r.deckTilt),
+        runLog: normalizeRunLog(r.runLog),
     };
 }
 
@@ -1062,6 +1082,9 @@ export function normalizeSettings(raw) {
         autoUpdateExtension: r.autoUpdateExtension !== false,
         useBaiBaiBook: r.useBaiBaiBook !== false,
         autoAnalyzeProfile: r.autoAnalyzeProfile !== false,
+        customPromptHead: cleanString(r.customPromptHead, 8000, ''),
+        customPromptTail: cleanString(r.customPromptTail, 8000, ''),
+        customPromptTarget: ['actor', 'director', 'both'].includes(r.customPromptTarget) ? r.customPromptTarget : (d.customPromptTarget || 'actor'),
         diceAnim: r.diceAnim !== false,
         redlines: lineList(r.redlines, 60, 80),
         bannedWords: textLines(r.bannedWords, 100, 40),

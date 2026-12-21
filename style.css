@@ -2502,3 +2502,149 @@ input.ad-input {
     border-color: rgba(230, 164, 112, 0.35);
     color: #f1c7a2;
 }
+
+/* ------------------------------------------------------------------ */
+/* Current card + run logs                                             */
+/* ------------------------------------------------------------------ */
+
+.ad-current-card {
+    margin: 0 0 8px;
+    padding: 6px 9px;
+    border-radius: 9px;
+    border: 1px solid var(--ad-border);
+    background: rgba(17, 26, 39, 0.48);
+    color: var(--ad-muted);
+    font-size: 12px;
+}
+
+.ad-current-card strong {
+    color: var(--ad-text);
+}
+
+.ad-log-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    order: -1;
+    margin-bottom: 4px;
+}
+
+.ad-log-head > div {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 7px;
+}
+
+.ad-log-item {
+    margin-bottom: 7px;
+    border: 1px solid var(--ad-border);
+    border-radius: 10px;
+    background: rgba(14, 22, 34, 0.52);
+    overflow: hidden;
+}
+
+.ad-log-item > summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 7px 9px;
+    cursor: pointer;
+    list-style: none;
+    color: var(--ad-text);
+    font-size: 12px;
+}
+
+.ad-log-item > summary::-webkit-details-marker {
+    display: none;
+}
+
+.ad-log-item > summary::before {
+    content: '▸';
+    color: var(--ad-muted);
+    font-size: 10px;
+}
+
+.ad-log-item[open] > summary::before {
+    content: '▾';
+}
+
+.ad-log-kind {
+    font-weight: 600;
+    color: var(--ad-accent);
+}
+
+.ad-log-channel {
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgba(122, 168, 232, 0.12);
+    color: var(--ad-muted);
+    font-size: 10px;
+}
+
+.ad-log-status {
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: 10px;
+    background: rgba(111, 227, 200, 0.1);
+    color: var(--ad-accent);
+}
+
+.ad-log-status.ad-log-error {
+    background: rgba(255, 114, 114, 0.12);
+    color: #ff9b9b;
+}
+
+.ad-log-status.ad-log-stale {
+    background: rgba(255, 190, 92, 0.12);
+    color: #f0c27a;
+}
+
+.ad-log-time,
+.ad-log-duration {
+    margin-left: auto;
+    color: var(--ad-muted);
+    font-size: 10px;
+    white-space: nowrap;
+}
+
+.ad-log-duration {
+    margin-left: 0;
+}
+
+.ad-log-body {
+    padding: 0 9px 9px;
+}
+
+.ad-log-block {
+    margin-top: 7px;
+}
+
+.ad-log-label {
+    margin-bottom: 3px;
+    color: var(--ad-muted);
+    font-size: 10px;
+}
+
+.ad-log-block pre {
+    max-height: 220px;
+    margin: 0;
+    padding: 7px 8px;
+    overflow: auto;
+    border-radius: 8px;
+    border: 1px solid var(--ad-border);
+    background: rgba(5, 10, 17, 0.6);
+    color: var(--ad-text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.ad-log-error pre {
+    border-color: rgba(255, 114, 114, 0.3);
+    color: #ffb4b4;
+}

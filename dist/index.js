@@ -1764,6 +1764,7 @@ const __ad_modules = {
         archivedThreads: 20,
         coldArchive: 400,
         pastArchive: 40,
+        runLog: 20,
         switchGain: { slow: 4, balanced: 6, direct: 15 },
         affCaps: [35, 62, 82],
     });
@@ -1784,6 +1785,9 @@ const __ad_modules = {
         autoExtendRoadmap: true,
         autoUpdateExtension: true,
         useBaiBaiBook: true,
+        customPromptHead: '',
+        customPromptTail: '',
+        customPromptTarget: 'actor',
         diceAnim: true,
         redlines: [],
         bannedWords: [],
@@ -2690,6 +2694,21 @@ const __ad_modules = {
         } : null)).filter((d) => d && (d.title || d.spoiler)).slice(-5);
     }
     
+    function normalizeRunLog(raw) {
+        if (!Array.isArray(raw)) return [];
+        return raw.filter(isPlainObject).map((r, i) => ({
+            id: cleanString(r.id, 48, '') || `log${i}`,
+            at: Number.isFinite(Number(r.at)) ? Number(r.at) : 0,
+            kind: cleanString(r.kind, 48, 'llm'),
+            channel: cleanString(r.channel, 24, ''),
+            status: ['ok', 'error', 'stale', 'info'].includes(r.status) ? r.status : 'ok',
+            durationMs: clampInt(r.durationMs, 0, 3600000, 0),
+            input: clipText(String(r.input ?? '').replace(/\r\n/g, '\n'), 8000),
+            output: clipText(String(r.output ?? '').replace(/\r\n/g, '\n'), 8000),
+            error: clipText(String(r.error ?? '').replace(/\r\n/g, '\n'), 500),
+        })).filter((r) => r.input || r.output || r.error).slice(-LIMITS.runLog);
+    }
+    
     function normalizeColdState(raw) {
         const r = isPlainObject(raw) ? raw : {};
         let deck = Array.isArray(r.eventDeck) ? r.eventDeck.map(normalizeEventCard).filter(Boolean) : [];
@@ -2741,6 +2760,7 @@ const __ad_modules = {
             dismissedGuesses: normalizeDismissedGuesses(r.dismissedGuesses),
             cardProfile: normalizePlayProfile(r.cardProfile),
             deckTilt: normalizeDeckTilt(r.deckTilt),
+            runLog: normalizeRunLog(r.runLog),
         };
     }
     
@@ -2774,6 +2794,9 @@ const __ad_modules = {
             autoUpdateExtension: r.autoUpdateExtension !== false,
             useBaiBaiBook: r.useBaiBaiBook !== false,
             autoAnalyzeProfile: r.autoAnalyzeProfile !== false,
+            customPromptHead: cleanString(r.customPromptHead, 8000, ''),
+            customPromptTail: cleanString(r.customPromptTail, 8000, ''),
+            customPromptTarget: ['actor', 'director', 'both'].includes(r.customPromptTarget) ? r.customPromptTarget : (d.customPromptTarget || 'actor'),
             diceAnim: r.diceAnim !== false,
             redlines: lineList(r.redlines, 60, 80),
             bannedWords: textLines(r.bannedWords, 100, 40),
@@ -9487,6 +9510,16 @@ const __ad_modules = {
             return Object.prototype.hasOwnProperty.call(this.drafts, key) ? this.drafts[key] : (base ?? '');
         }
 
+        _currentCardLabel() {
+            const info = this.view.characters;
+            if (!info) return '未读取（切换聊天后自动刷新）';
+            const names = (Array.isArray(info.characters) ? info.characters : [])
+                .map((c) => c?.name).filter(Boolean);
+            if (info.isGroup) return names.length ? `群聊 · ${names.join('、')}` : '群聊';
+            const single = info.primary?.name || names[0];
+            return single || '未读取';
+        }
+
         _apiErrorHtml() {
             const api = this.view.settings?.api || {};
             const e = this.view.apiError || ((!api.baseUrl || !api.model)
@@ -9519,13 +9552,14 @@ const __ad_modules = {
             </header>`;
 
             const tabs = `<nav class="ad-tabs" role="tablist" aria-label="AutoDirector 面板">
-                ${[['roadmap', '路线图'], ['director', '导演对话'], ['taste', '偏好学习'], ['settings', '设置']].map(([id, label]) => `<button type="button" role="tab" class="ad-tab ${this.local.tab === id ? 'ad-is-active' : ''}" aria-selected="${this.local.tab === id ? 'true' : 'false'}" data-ad-action="set-tab" data-tab="${id}">${label}</button>`).join('')}
+                ${[['roadmap', '路线图'], ['director', '导演对话'], ['taste', '偏好学习'], ['settings', '设置'], ['logs', '运行日志']].map(([id, label]) => `<button type="button" role="tab" class="ad-tab ${this.local.tab === id ? 'ad-is-active' : ''}" aria-selected="${this.local.tab === id ? 'true' : 'false'}" data-ad-action="set-tab" data-tab="${id}">${label}</button>`).join('')}
             </nav>`;
 
             let pane;
             if (this.local.tab === 'director') pane = this._directorHtml();
             else if (this.local.tab === 'taste') pane = this._preferenceHtml();
             else if (this.local.tab === 'settings') pane = this._settingsHtml();
+            else if (this.local.tab === 'logs') pane = this._logsHtml();
             else pane = this._roadmapHtml();
 
             return `${header}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
@@ -9615,6 +9649,7 @@ const __ad_modules = {
                 </div>
             </details>`;
             return `<section class="ad-pane ad-pane-roadmap">
+                <div class="ad-current-card">当前角色卡：<strong>${esc(this._currentCardLabel())}</strong></div>
                 <div class="ad-roadmap-head">
                     <div class="ad-roadmap-filters">${legend}</div>
                     <label class="ad-check"><input type="checkbox" data-ad-toggle="spoilerBlur" ${settings.spoilerBlur ? 'checked' : ''}><span>隐藏未来剧透</span></label>
@@ -9724,6 +9759,10 @@ const __ad_modules = {
             </div>`;
             return `<section class="ad-pane ad-pane-settings">
                 <section class="ad-card">
+                    <div class="ad-card-head"><span class="ad-card-title">当前角色卡</span><span class="ad-card-sub">随聊天/角色切换刷新</span></div>
+                    <div class="ad-current-card"><strong>${esc(this._currentCardLabel())}</strong></div>
+                </section>
+                <section class="ad-card">
                     <div class="ad-card-head"><span class="ad-card-title">核心开关</span></div>
                     <label class="ad-check"><input type="checkbox" data-ad-toggle="enabled" ${settings.enabled ? 'checked' : ''}><span>启用 AutoDirector</span></label>
                     <label class="ad-check"><input type="checkbox" data-ad-toggle="autoLearnTaste" ${settings.autoLearnTaste ? 'checked' : ''}><span>自动学习偏好（仅本地存储）</span></label>
@@ -9737,6 +9776,21 @@ const __ad_modules = {
                     <div class="ad-card-head"><span class="ad-card-title">插件 API（OpenAI 兼容）</span><span class="ad-card-sub">必须自己设置 · 不使用酒馆主 API</span></div>
                     ${apiForm}
                     ${this._apiErrorHtml()}
+                </section>
+                <section class="ad-card">
+                    <div class="ad-card-head"><span class="ad-card-title">自定义提示词</span><span class="ad-card-sub">头部 / 尾部</span></div>
+                    <label class="ad-label">应用目标</label>
+                    <select class="ad-select" data-ad-select="customPromptTarget">
+                        <option value="actor" ${settings.customPromptTarget === 'actor' ? 'selected' : ''}>演员提示词（主流式临时注入）</option>
+                        <option value="director" ${settings.customPromptTarget === 'director' ? 'selected' : ''}>导演后台 LLM（精读/合编/重骰等）</option>
+                        <option value="both" ${settings.customPromptTarget === 'both' ? 'selected' : ''}>两者都加</option>
+                    </select>
+                    <label class="ad-label">头部提示词（放在最前）</label>
+                    <textarea class="ad-input" data-ad-field="customPromptHead" data-ad-focus="customPromptHead" rows="3" maxlength="8000" placeholder="例如：本轮严格遵守以下规则…">${esc(this._fieldValue('customPromptHead', settings.customPromptHead || ''))}</textarea>
+                    <label class="ad-label">尾部提示词（追加在最后）</label>
+                    <textarea class="ad-input" data-ad-field="customPromptTail" data-ad-focus="customPromptTail" rows="3" maxlength="8000" placeholder="例如：输出前自检以上规则…">${esc(this._fieldValue('customPromptTail', settings.customPromptTail || ''))}</textarea>
+                    <div class="ad-inline-actions"><button type="button" class="ad-btn" data-ad-action="save-custom-prompts">保存自定义提示词</button></div>
+                    <p class="ad-hint">头部插在目标提示词最前，尾部追加在最后。目标=导演时，建议只写对编排/JSON 不产生冲突的补充要求；目标=演员时，内容会进入主聊天的临时提示词。</p>
                 </section>
                 <section class="ad-card">
                     <div class="ad-card-head"><span class="ad-card-title">扩展更新</span><span class="ad-card-sub">GitHub 公开仓库</span></div>
@@ -9763,6 +9817,62 @@ const __ad_modules = {
                     <p class="ad-hint">AutoDirector 使用上方独立 API；不填写时后台编排静默停用。所有学习数据保存在本地酒馆存储。</p>
                     <p class="ad-hint">存储监控：热快照 ${Number(this.view.storage?.hotFloors || 0)} 楼 / ${Number(this.view.storage?.hotCopies || 0)} 份 / ${Math.round(Number(this.view.storage?.hotBytes || 0) / 1024)} KB；冷数据 ${Math.round(Number(this.view.storage?.coldBytes || 0) / 1024)} KB。单楼热快照上限 4KB，超出会自动压缩；每楼默认只保留当前与最近 4 个 swipe 的副本。</p>
                 </details>
+            </section>`;
+        }
+
+        _readCustomPrompts() {
+            const settings = this.view.settings || {};
+            const read = (key, fallback) => {
+                if (Object.prototype.hasOwnProperty.call(this.drafts, key)) return this.drafts[key];
+                const el = this.drawer?.querySelector(`[data-ad-focus="${key}"]`);
+                return el ? el.value : (fallback || '');
+            };
+            const targetEl = this.drawer?.querySelector('[data-ad-select="customPromptTarget"]');
+            return {
+                head: read('customPromptHead', settings.customPromptHead),
+                tail: read('customPromptTail', settings.customPromptTail),
+                target: targetEl ? targetEl.value : (settings.customPromptTarget || 'actor'),
+            };
+        }
+
+        _saveCustomPrompts() {
+            const form = this._readCustomPrompts();
+            this.controller.saveCustomPrompts(form);
+            delete this.drafts.customPromptHead;
+            delete this.drafts.customPromptTail;
+            this.applyView(this.controller.getView());
+        }
+
+        _logsHtml() {
+            const logs = Array.isArray(this.view.logs) ? this.view.logs.slice().reverse() : [];
+            const rows = logs.map((l) => {
+                const status = ['ok', 'error', 'stale', 'info'].includes(l.status) ? l.status : 'ok';
+                const time = l.at ? new Date(l.at).toLocaleString() : '';
+                const input = String(l.input || '');
+                const output = String(l.output || '');
+                const error = String(l.error || '');
+                return `<details class="ad-log-item">
+                    <summary>
+                        <span class="ad-log-kind">${esc(l.kind || 'llm')}</span>
+                        ${l.channel ? `<span class="ad-log-channel">${esc(l.channel)}</span>` : ''}
+                        <span class="ad-log-status ad-log-${status}">${status === 'ok' ? '成功' : status === 'error' ? '失败' : status === 'stale' ? '已过期' : '信息'}</span>
+                        <span class="ad-log-time">${esc(time)}</span>
+                        <span class="ad-log-duration">${Number(l.durationMs || 0)}ms</span>
+                    </summary>
+                    <div class="ad-log-body">
+                        <div class="ad-log-block"><div class="ad-log-label">输入</div><pre>${esc(input || '（无）')}</pre></div>
+                        <div class="ad-log-block"><div class="ad-log-label">输出</div><pre>${esc(output || '（无）')}</pre></div>
+                        ${error ? `<div class="ad-log-block ad-log-error"><div class="ad-log-label">错误</div><pre>${esc(error)}</pre></div>` : ''}
+                    </div>
+                </details>`;
+            }).join('');
+            return `<section class="ad-pane ad-pane-logs">
+                <div class="ad-log-head">
+                    <div><strong>运行日志</strong><span class="ad-card-sub">最近 ${logs.length} 条 · 每步输入/输出</span></div>
+                    <button type="button" class="ad-btn ad-btn-quiet ad-btn-small" data-ad-action="clear-logs" ${logs.length ? '' : 'disabled'}>清空日志</button>
+                </div>
+                <p class="ad-hint">记录演员临时提示词、精读/合编/重骰/补牌/导演私聊/连通性测试的请求与输出；可能包含世界书、路线图和隐藏剧情。日志随本聊天保存，单条过长会截断。</p>
+                ${rows || '<div class="ad-empty"><p>暂无运行日志。准备回合、精读路线图、测试连通性或运行后台编排后会出现在这里。</p></div>'}
             </section>`;
         }
 
@@ -9860,7 +9970,7 @@ const __ad_modules = {
                 case 'close-drawer': this.setOpen(false); break;
                 case 'toggle-enabled': c.patchSettings({ enabled: !this.view.settings.enabled }); break;
                 case 'set-tab':
-                    this.local.tab = ['roadmap', 'director', 'taste', 'settings'].includes(tab) ? tab : 'roadmap';
+                    this.local.tab = ['roadmap', 'director', 'taste', 'settings', 'logs'].includes(tab) ? tab : 'roadmap';
                     this._renderDrawer();
                     break;
                 case 'reread-card': this._run(c.rereadCardAndLore()); break;
@@ -9872,6 +9982,8 @@ const __ad_modules = {
                 case 'clear-director-chat': c.clearDirectorChat(); break;
                 case 'test-api': this._testApi(); break;
                 case 'save-api': this._saveApi(); break;
+                case 'save-custom-prompts': this._saveCustomPrompts(); break;
+                case 'clear-logs': c.clearRunLog(); this._renderDrawer(); break;
                 case 'check-update': this._run(c.checkExtensionUpdate({ auto: false })); break;
                 case 'set-taste-scope':
                     this.local.tasteScope = btn.getAttribute('data-scope') === 'global' ? 'global' : 'card';
@@ -10094,6 +10206,7 @@ const __ad_modules = {
             else if (name === 'storyTone') this.controller.patchSettings({ storyTone: t.value });
             else if (name === 'romancePace') this.controller.patchSettings({ romancePace: t.value });
             else if (name === 'castFocusMode') this.controller.patchSettings({ castFocusMode: t.value });
+            else if (name === 'customPromptTarget') this.controller.patchSettings({ customPromptTarget: t.value });
             this.applyView(this.controller.getView());
         }
 
@@ -10115,6 +10228,10 @@ const __ad_modules = {
                 c.editRoadmapNode(el.getAttribute('data-ad-id'), { title: value });
             } else if (field === 'roadmap-spoiler') {
                 c.editRoadmapNode(el.getAttribute('data-ad-id'), { spoiler: value });
+            } else if (field === 'customPromptHead') {
+                c.patchSettings({ customPromptHead: value });
+            } else if (field === 'customPromptTail') {
+                c.patchSettings({ customPromptTail: value });
             } else if (field.startsWith('api.')) {
                 const key = field.slice(4);
                 const numeric = ['maxTokens', 'timeoutMs'].includes(key);
@@ -10198,6 +10315,25 @@ const __ad_modules = {
         console.warn(`[AutoDirector] ${context}`, e);
     }
     
+    function withCustomHead(text, head) {
+        const h = String(head ?? '').trim();
+        const body = String(text ?? '');
+        return h ? `${h}${body ? `\n\n${body}` : ''}` : body;
+    }
+    
+    function withCustomTail(text, tail) {
+        const t = String(tail ?? '').trim();
+        const body = String(text ?? '');
+        return t ? `${body}${body ? '\n\n' : ''}${t}` : body;
+    }
+    
+    function formatLlmLogInput(systemPrompt, prompt) {
+        const parts = [];
+        if (String(systemPrompt || '').trim()) parts.push(`【systemPrompt】\n${systemPrompt}`);
+        parts.push(`【prompt】\n${prompt}`);
+        return parts.join('\n\n');
+    }
+    
     function tasteErrorText(reason) {
         if (reason === 'duplicate') return '已有相同规则，未覆盖。';
         if (reason === 'empty-rule') return '规则不能为空。';
@@ -10216,17 +10352,18 @@ const __ad_modules = {
             this.directorLock = createDirectorLock();
             this.privateLock = createDirectorLock();
             this.tasteLock = createDirectorLock();
+            this.logSeq = 0;
             this.dailyRunner = createDirectorRunner({
                 lock: this.directorLock,
-                callLLM: (req) => adapter.callLLM({ ...req, settings: this.settings }),
+                callLLM: (req) => this.invokeLLM(req, 'daily'),
             });
             this.privateRunner = createDirectorRunner({
                 lock: this.privateLock,
-                callLLM: (req) => adapter.callLLM({ ...req, settings: this.settings }),
+                callLLM: (req) => this.invokeLLM(req, 'private'),
             });
             this.tasteRunner = createDirectorRunner({
                 lock: this.tasteLock,
-                callLLM: (req) => adapter.callLLM({ ...req, settings: this.settings }),
+                callLLM: (req) => this.invokeLLM(req, 'taste'),
             });
     
             this.cardTaste = normalizeTaste({});
@@ -10319,6 +10456,7 @@ const __ad_modules = {
                 apiError: this.apiError,
                 updateNotice: this.updateNotice,
                 updateBusy: this.updateBusy,
+                logs: this.cold?.runLog || [],
                 baiBaiAvailable: (() => {
                     try { return !!(globalThis.STBaiBaiBook && globalThis.STBaiBaiBook.apiVersion === 1); } catch { return false; }
                 })(),
@@ -10825,14 +10963,24 @@ const __ad_modules = {
                 ...positiveStyleRules(this.cardTaste, this.settings.globalTaste, 2),
                 ...tastePolicy.styleTags,
             ])].slice(0, 2);
-            const prompt = buildActorPrompt({
+            let prompt = buildActorPrompt({
                 cue: cue?.cue || '', hot: hotForTurn, settings: this.settings, actorName: actor?.name || null,
                 futureQueue: hotForTurn.queue, baguNote: this.baguNote, roll: decision.roll,
                 shortInput: shortInput || autoRound, autoRound, intimateRest: restEval.active,
                 stylePrefs, dislikes, tastePolicy,
             });
+            prompt = this.applyActorCustomPrompt(prompt);
             if (prompt) adapter.setActorPrompt(prompt);
             else adapter.clearActorPrompt();
+            this.appendRunLog({
+                kind: 'actor', channel: 'actor', status: 'ok',
+                input: JSON.stringify({
+                    type, actor: actor?.name || null, cue: cue?.cue || '',
+                    roll: decision.roll ? { outcome: decision.roll.outcome, domain: decision.roll.domain, dc: decision.roll.dc } : null,
+                    shortInput, autoRound,
+                }),
+                output: prompt,
+            });
     
             // High-signal behaviour record (0 token). Pure continue/empty/auto-play
             // turns are not recorded and do not advance the profile counter.
@@ -11864,6 +12012,67 @@ const __ad_modules = {
                     this.emit();
                 }
             }
+        }
+    
+        appendRunLog({ kind = 'llm', channel = '', status = 'ok', durationMs = 0, input = '', output = '', error = '' } = {}) {
+            const now = Date.now();
+            this.logSeq = (this.logSeq || 0) + 1;
+            const row = {
+                id: `log_${now.toString(36)}_${this.logSeq}`,
+                at: now,
+                kind: String(kind || 'llm').slice(0, 48),
+                channel: String(channel || '').slice(0, 24),
+                status: ['ok', 'error', 'stale', 'info'].includes(status) ? status : 'ok',
+                durationMs: Math.max(0, Math.round(Number(durationMs) || 0)),
+                input: String(input ?? '').slice(0, 8000),
+                output: String(output ?? '').slice(0, 8000),
+                error: String(error ?? '').slice(0, 500),
+            };
+            if (!Array.isArray(this.cold.runLog)) this.cold.runLog = [];
+            this.cold.runLog.push(row);
+            if (this.cold.runLog.length > LIMITS.runLog) this.cold.runLog = this.cold.runLog.slice(-LIMITS.runLog);
+            adapter.writeChatCold(this.cold);
+            void adapter.persistChat();
+            this.emit();
+        }
+    
+        clearRunLog() {
+            this.cold.runLog = [];
+            adapter.writeChatCold(this.cold);
+            void adapter.persistChat();
+            this.emit();
+        }
+    
+        async invokeLLM(req = {}, channel = 'daily') {
+            let systemPrompt = String(req.systemPrompt || '');
+            let prompt = String(req.prompt || '');
+            const target = this.settings.customPromptTarget || 'actor';
+            if (target === 'director' || target === 'both') {
+                systemPrompt = withCustomHead(systemPrompt, this.settings.customPromptHead);
+                prompt = withCustomTail(prompt, this.settings.customPromptTail);
+            }
+            const started = Date.now();
+            const input = formatLlmLogInput(systemPrompt, prompt);
+            try {
+                const result = await adapter.callLLM({ ...req, systemPrompt, prompt, settings: this.settings });
+                this.appendRunLog({ kind: req.purpose || 'llm', channel, status: 'ok', durationMs: Date.now() - started, input, output: result });
+                return result;
+            } catch (e) {
+                this.appendRunLog({ kind: req.purpose || 'llm', channel, status: 'error', durationMs: Date.now() - started, input, error: e?.message || String(e) });
+                throw e;
+            }
+        }
+    
+        applyActorCustomPrompt(prompt) {
+            const target = this.settings.customPromptTarget || 'actor';
+            if (target !== 'actor' && target !== 'both') return prompt;
+            return withCustomTail(withCustomHead(prompt, this.settings.customPromptHead), this.settings.customPromptTail);
+        }
+    
+        saveCustomPrompts({ head = '', tail = '', target = 'actor' } = {}) {
+            this.patchSettings({ customPromptHead: head, customPromptTail: tail, customPromptTarget: target });
+            this.setStatus('自定义提示词已保存', 'ok');
+            return true;
         }
     
         /* ------------------------------------------------------------ */
@@ -13003,8 +13212,18 @@ const __ad_modules = {
         async testSecondary(api) {
             this.apiTest = { kind: 'testing', message: '正在检测连通性…' };
             this.emit();
-            const result = await adapter.testSecondaryConnection(api || this.settings.api);
+            const tested = api || this.settings.api;
+            const started = Date.now();
+            const result = await adapter.testSecondaryConnection(tested);
             this.apiTest = result;
+            this.appendRunLog({
+                kind: 'api-test', channel: 'test', status: result.ok ? 'ok' : 'error', durationMs: Date.now() - started,
+                input: JSON.stringify({
+                    baseUrl: tested?.baseUrl || '', model: tested?.model || '',
+                    maxTokens: tested?.maxTokens ?? '', disableThinking: tested?.disableThinking !== false, streaming: false,
+                }),
+                output: result.message || '', error: result.ok ? '' : (result.message || ''),
+            });
             if (result.ok) this.apiError = null;
             else {
                 const map = {

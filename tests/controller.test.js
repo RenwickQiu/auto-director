@@ -442,3 +442,36 @@ test('controller mock: explicit API save persists base/model/key and clears conf
     assert.equal(app.apiError, null);
     assert.match(app.status.text, /已保存/);
 });
+
+test('controller mock: custom head/tail prompts apply to director and actor, and run logs capture input/output', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        chat: baseChat(),
+    });
+    mock.llmHandler = (req) => `OUT:${req.purpose}`;
+    const app = new AutoDirectorApp();
+    app.start();
+    app.saveCustomPrompts({ head: 'HEAD_RULE', tail: 'TAIL_RULE', target: 'director' });
+    const out = await app.invokeLLM({ systemPrompt: 'SYS', prompt: 'USER', purpose: 'unit' }, 'daily');
+    assert.equal(out, 'OUT:unit');
+    const call = mock.calls.at(-1);
+    assert.match(call.systemPrompt, /^HEAD_RULE\n\nSYS/);
+    assert.match(call.prompt, /^USER\n\nTAIL_RULE$/);
+    const llmLog = app.cold.runLog.at(-1);
+    assert.equal(llmLog.kind, 'unit');
+    assert.match(llmLog.input, /HEAD_RULE/);
+    assert.match(llmLog.input, /TAIL_RULE/);
+    assert.equal(llmLog.output, 'OUT:unit');
+
+    app.saveCustomPrompts({ head: 'AHEAD', tail: 'ATAIL', target: 'actor' });
+    app.prepareTurn('normal');
+    assert.match(mock.actorPrompt, /^AHEAD/);
+    assert.match(mock.actorPrompt, /ATAIL$/);
+    const actorLog = app.cold.runLog.at(-1);
+    assert.equal(actorLog.kind, 'actor');
+    assert.equal(actorLog.output, mock.actorPrompt);
+    assert.ok(app.cold.runLog.length >= 2);
+    app.clearRunLog();
+    assert.equal(app.cold.runLog.length, 0);
+});

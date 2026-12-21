@@ -56,6 +56,25 @@ function logUnexpected(context, e) {
     console.warn(`[AutoDirector] ${context}`, e);
 }
 
+function withCustomHead(text, head) {
+    const h = String(head ?? '').trim();
+    const body = String(text ?? '');
+    return h ? `${h}${body ? `\n\n${body}` : ''}` : body;
+}
+
+function withCustomTail(text, tail) {
+    const t = String(tail ?? '').trim();
+    const body = String(text ?? '');
+    return t ? `${body}${body ? '\n\n' : ''}${t}` : body;
+}
+
+function formatLlmLogInput(systemPrompt, prompt) {
+    const parts = [];
+    if (String(systemPrompt || '').trim()) parts.push(`【systemPrompt】\n${systemPrompt}`);
+    parts.push(`【prompt】\n${prompt}`);
+    return parts.join('\n\n');
+}
+
 function tasteErrorText(reason) {
     if (reason === 'duplicate') return '已有相同规则，未覆盖。';
     if (reason === 'empty-rule') return '规则不能为空。';
@@ -74,17 +93,18 @@ export class AutoDirectorApp {
         this.directorLock = createDirectorLock();
         this.privateLock = createDirectorLock();
         this.tasteLock = createDirectorLock();
+        this.logSeq = 0;
         this.dailyRunner = createDirectorRunner({
             lock: this.directorLock,
-            callLLM: (req) => adapter.callLLM({ ...req, settings: this.settings }),
+            callLLM: (req) => this.invokeLLM(req, 'daily'),
         });
         this.privateRunner = createDirectorRunner({
             lock: this.privateLock,
-            callLLM: (req) => adapter.callLLM({ ...req, settings: this.settings }),
+            callLLM: (req) => this.invokeLLM(req, 'private'),
         });
         this.tasteRunner = createDirectorRunner({
             lock: this.tasteLock,
-            callLLM: (req) => adapter.callLLM({ ...req, settings: this.settings }),
+            callLLM: (req) => this.invokeLLM(req, 'taste'),
         });
 
         this.cardTaste = normalizeTaste({});
@@ -177,6 +197,7 @@ export class AutoDirectorApp {
             apiError: this.apiError,
             updateNotice: this.updateNotice,
             updateBusy: this.updateBusy,
+            logs: this.cold?.runLog || [],
             baiBaiAvailable: (() => {
                 try { return !!(globalThis.STBaiBaiBook && globalThis.STBaiBaiBook.apiVersion === 1); } catch { return false; }
             })(),
@@ -683,14 +704,24 @@ export class AutoDirectorApp {
             ...positiveStyleRules(this.cardTaste, this.settings.globalTaste, 2),
             ...tastePolicy.styleTags,
         ])].slice(0, 2);
-        const prompt = buildActorPrompt({
+        let prompt = buildActorPrompt({
             cue: cue?.cue || '', hot: hotForTurn, settings: this.settings, actorName: actor?.name || null,
             futureQueue: hotForTurn.queue, baguNote: this.baguNote, roll: decision.roll,
             shortInput: shortInput || autoRound, autoRound, intimateRest: restEval.active,
             stylePrefs, dislikes, tastePolicy,
         });
+        prompt = this.applyActorCustomPrompt(prompt);
         if (prompt) adapter.setActorPrompt(prompt);
         else adapter.clearActorPrompt();
+        this.appendRunLog({
+            kind: 'actor', channel: 'actor', status: 'ok',
+            input: JSON.stringify({
+                type, actor: actor?.name || null, cue: cue?.cue || '',
+                roll: decision.roll ? { outcome: decision.roll.outcome, domain: decision.roll.domain, dc: decision.roll.dc } : null,
+                shortInput, autoRound,
+            }),
+            output: prompt,
+        });
 
         // High-signal behaviour record (0 token). Pure continue/empty/auto-play
         // turns are not recorded and do not advance the profile counter.
@@ -1722,6 +1753,67 @@ export class AutoDirectorApp {
                 this.emit();
             }
         }
+    }
+
+    appendRunLog({ kind = 'llm', channel = '', status = 'ok', durationMs = 0, input = '', output = '', error = '' } = {}) {
+        const now = Date.now();
+        this.logSeq = (this.logSeq || 0) + 1;
+        const row = {
+            id: `log_${now.toString(36)}_${this.logSeq}`,
+            at: now,
+            kind: String(kind || 'llm').slice(0, 48),
+            channel: String(channel || '').slice(0, 24),
+            status: ['ok', 'error', 'stale', 'info'].includes(status) ? status : 'ok',
+            durationMs: Math.max(0, Math.round(Number(durationMs) || 0)),
+            input: String(input ?? '').slice(0, 8000),
+            output: String(output ?? '').slice(0, 8000),
+            error: String(error ?? '').slice(0, 500),
+        };
+        if (!Array.isArray(this.cold.runLog)) this.cold.runLog = [];
+        this.cold.runLog.push(row);
+        if (this.cold.runLog.length > LIMITS.runLog) this.cold.runLog = this.cold.runLog.slice(-LIMITS.runLog);
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.emit();
+    }
+
+    clearRunLog() {
+        this.cold.runLog = [];
+        adapter.writeChatCold(this.cold);
+        void adapter.persistChat();
+        this.emit();
+    }
+
+    async invokeLLM(req = {}, channel = 'daily') {
+        let systemPrompt = String(req.systemPrompt || '');
+        let prompt = String(req.prompt || '');
+        const target = this.settings.customPromptTarget || 'actor';
+        if (target === 'director' || target === 'both') {
+            systemPrompt = withCustomHead(systemPrompt, this.settings.customPromptHead);
+            prompt = withCustomTail(prompt, this.settings.customPromptTail);
+        }
+        const started = Date.now();
+        const input = formatLlmLogInput(systemPrompt, prompt);
+        try {
+            const result = await adapter.callLLM({ ...req, systemPrompt, prompt, settings: this.settings });
+            this.appendRunLog({ kind: req.purpose || 'llm', channel, status: 'ok', durationMs: Date.now() - started, input, output: result });
+            return result;
+        } catch (e) {
+            this.appendRunLog({ kind: req.purpose || 'llm', channel, status: 'error', durationMs: Date.now() - started, input, error: e?.message || String(e) });
+            throw e;
+        }
+    }
+
+    applyActorCustomPrompt(prompt) {
+        const target = this.settings.customPromptTarget || 'actor';
+        if (target !== 'actor' && target !== 'both') return prompt;
+        return withCustomTail(withCustomHead(prompt, this.settings.customPromptHead), this.settings.customPromptTail);
+    }
+
+    saveCustomPrompts({ head = '', tail = '', target = 'actor' } = {}) {
+        this.patchSettings({ customPromptHead: head, customPromptTail: tail, customPromptTarget: target });
+        this.setStatus('自定义提示词已保存', 'ok');
+        return true;
     }
 
     /* ------------------------------------------------------------ */
@@ -2861,8 +2953,18 @@ export class AutoDirectorApp {
     async testSecondary(api) {
         this.apiTest = { kind: 'testing', message: '正在检测连通性…' };
         this.emit();
-        const result = await adapter.testSecondaryConnection(api || this.settings.api);
+        const tested = api || this.settings.api;
+        const started = Date.now();
+        const result = await adapter.testSecondaryConnection(tested);
         this.apiTest = result;
+        this.appendRunLog({
+            kind: 'api-test', channel: 'test', status: result.ok ? 'ok' : 'error', durationMs: Date.now() - started,
+            input: JSON.stringify({
+                baseUrl: tested?.baseUrl || '', model: tested?.model || '',
+                maxTokens: tested?.maxTokens ?? '', disableThinking: tested?.disableThinking !== false, streaming: false,
+            }),
+            output: result.message || '', error: result.ok ? '' : (result.message || ''),
+        });
         if (result.ok) this.apiError = null;
         else {
             const map = {
