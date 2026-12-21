@@ -48,7 +48,7 @@ auto-director/
     index.js                    # 入口、事件绑定、安全自动连播、后台编排、反馈/蒸馏/复盘控制器
   tests/core.test.js            # node --test 纯 JS 核心测试（50 个 test）
   scripts/build.js              # 零依赖打包器（ESM → 单文件 dist/index.js）
-  dist/index.js                 # 最终单文件产物（577,414 bytes，gzip 142,292 bytes）
+  dist/index.js                 # 最终单文件产物（577,924 bytes，gzip 142,458 bytes）
 ```
 
 ## 安装方式
@@ -70,6 +70,16 @@ auto-director/
 4. 更新：Extensions 面板对已安装的扩展点更新（本质是 `git pull`），或重新安装。仓库根就是扩展根，`manifest.json` 必须位于根目录。
 
 > URL 安装需要酒馆宿主能访问你的 Git 远程；GitHub 私有仓库需要在宿主机侧配好凭据。扩展本身不提交任何 API Key。
+
+### ③ TauriTavern（本机实测路径）
+
+TauriTavern 的用户扩展目录是：
+
+```text
+%APPDATA%\com.tauritavern.client\data\default-user\extensions\auto-director
+```
+
+把整个 `auto-director/` 放进去后重启/刷新 TauriTavern 即可。TauriTavern 2.5.0 会把它按宿主同源路径 `http://tauri.localhost/scripts/extensions/third-party/auto-director/dist/index.js` 提供，因此 `src/adapter.js` 里按 `dist/` 层级写的五个 `../` 宿主导入无需特殊修改。实测时 TauriTavern 打开已有聊天后消息 DOM 可能晚于 `CHAT_CHANGED` 才绘制，所以 1.1.1 在聊天 hydrate 后增加了 700ms / 1800ms 的只读楼层重装饰，确保 👍/👎 与骰点微标签最终出现。
 
 ## 主 API（零成本）与副 API
 
@@ -141,5 +151,5 @@ node --check dist/index.js
 ```
 
 - 当前环境（Node 22.17）若受沙箱限制导致 `node --test` 启动子进程 `spawn EPERM`，可用同进程模式：`node --test --experimental-test-isolation=none tests/core.test.js`。
-- 本次交付的验证结果：**50 个核心测试全部通过**（含口味队列与 Swipe 隔离、蒸馏合并/上限/pinned/isNew/origin、双层作用域与升格、导入导出、behaviorDigest 计数与删楼/重摇回滚、两轮证据门槛、dismissedGuesses、画像/行为防泄露、customFit 锁定与融合、失败静默降级）；单文件 `dist/index.js` 为 **577,414 bytes**（约 564 KB；gzip **142,292 bytes**），`node --check dist/index.js` 通过。此前（口味/画像升级前）的 linkedom + 宿主桩完整 DOM 冒烟测试已通过（boot/mount、精读、18 张牌、选项填草稿不自动发送、滚骰条、演员提示词防泄露、合体编剧、私聊 Patch 应用/撤回、快进模具、最终 mount 不自动开抽屉等）；本轮另用 Node ESM 宿主桩对抽屉/档案/口味本/画像/customFit 模板做了渲染冒烟（通过），但未在本环境重跑完整 linkedom DOM 冒烟与宿主内楼层反馈点击。
+- 本次交付的验证结果：**50 个核心测试全部通过**（含口味队列与 Swipe 隔离、蒸馏合并/上限/pinned/isNew/origin、双层作用域与升格、导入导出、behaviorDigest 计数与删楼/重摇回滚、两轮证据门槛、dismissedGuesses、画像/行为防泄露、customFit 锁定与融合、失败静默降级）；单文件 `dist/index.js` 为 **577,924 bytes**（约 564 KB；gzip **142,458 bytes**），`node --check dist/index.js` 通过。此前（口味/画像升级前）的 linkedom + 宿主桩完整 DOM 冒烟测试已通过（boot/mount、精读、18 张牌、选项填草稿不自动发送、滚骰条、演员提示词防泄露、合体编剧、私聊 Patch 应用/撤回、快进模具、最终 mount 不自动开抽屉等）；**TauriTavern 2.5.0 实机**通过 WebView 远程调试验证了：扩展脚本加载、`__autoDirectorApp` 启动、`AutoDirectorGenerateInterceptor` 注册、浮标/输入区挂载、抽屉三标签、档案页口味本/画像/customFit、3 个 AI 楼层的反馈控件、点击 👍→填写理由→写入 `feedbackQueue`，并清理了测试反馈；控制台无扩展错误。另用 Node ESM 宿主桩对抽屉/档案/口味本/画像/customFit 模板做了渲染冒烟（通过）。未在本环境重跑完整 linkedom DOM 冒烟。
 - 测试工具（linkedom、DOM/宿主桩）仅是本地开发脚手架，不在交付产物与运行时依赖中。

@@ -9070,6 +9070,16 @@ const __ad_modules = {
             if (chat.length > 0 && this.settings.showChoicesBar) this.seedChoicesInMemory();
             this.alignLocks();
             adapter.decorateRollTags();
+            // Some WebView hosts (TauriTavern) finish painting an opened chat after
+            // CHAT_CHANGED/CHAT_LOADED; retry once the message DOM is actually there.
+            const decoratedChatId = this.chatId;
+            const redecorate = () => {
+                if (this.chatId === decoratedChatId) {
+                    try { adapter.decorateRollTags(); } catch { /* silent */ }
+                }
+            };
+            setTimeout(redecorate, 700);
+            setTimeout(redecorate, 1800);
             if (!silent) this.emit();
         }
 
