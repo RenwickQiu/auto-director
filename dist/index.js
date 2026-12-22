@@ -10076,6 +10076,27 @@ const __ad_modules = {
     /* Optional ST-BaiBai-Book public API v1 (read-only integration)       */
     /* ------------------------------------------------------------------ */
 
+    /** Subscribe to BaiBaiBook public change notifications (read-only). */
+    function subscribeBaiBaiBook(onChange) {
+        const notify = () => { try { onChange?.(); } catch { /* optional */ } };
+        try {
+            const api = globalThis.STBaiBaiBook;
+            if (api && api.apiVersion === 1 && typeof api.subscribe === 'function') {
+                const off = api.subscribe(notify);
+                return typeof off === 'function' ? off : () => {};
+            }
+            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+                window.addEventListener('st-baibai-book:changed', notify);
+                window.addEventListener('st-baibai-book:ready', notify);
+                return () => {
+                    window.removeEventListener('st-baibai-book:changed', notify);
+                    window.removeEventListener('st-baibai-book:ready', notify);
+                };
+            }
+        } catch { /* optional plugin */ }
+        return () => {};
+    }
+
     function getBaiBaiBookContext({ before = null, withHistory = true } = {}) {
         try {
             const api = globalThis.STBaiBaiBook;
@@ -10338,6 +10359,7 @@ const __ad_modules = {
     exports.readWorldEntries = readWorldEntries;
     exports.getExtensionPrompts = getExtensionPrompts;
     exports.normalizeChatCompletionsUrl = normalizeChatCompletionsUrl;
+    exports.subscribeBaiBaiBook = subscribeBaiBaiBook;
     exports.getBaiBaiBookContext = getBaiBaiBookContext;
     exports.getExtensionGitState = getExtensionGitState;
     exports.updateExtensionViaHost = updateExtensionViaHost;
@@ -11020,6 +11042,29 @@ const __ad_modules = {
                 .filter((n) => filter === 'all' || (n.lineIds || []).includes(filter))
                 .sort((a, b) => a.order - b.order);
             const mergeCount = visibleNodes.filter((n) => this._roadmapIsMerge(n, rm.crossLinks || [])).length;
+            const liveNode = allNodes.find((n) => n.status === 'current')
+                || allNodes.filter((n) => n.status === 'past').sort((a, b) => a.order - b.order).at(-1)
+                || null;
+            const bai = this.view.baiBaiProgress || null;
+            const liveTitle = liveNode ? (this._roadmapText(liveNode, 'title') || liveNode.title) : '';
+            const liveSpoiler = liveNode ? this._roadmapText(liveNode, 'spoiler') : '';
+            const liveDoneWhen = liveNode ? this._roadmapText(liveNode, 'doneWhen') : '';
+            const baiMeta = bai ? [
+                bai.time ? `柏宝书时间：${bai.time}` : '',
+                bai.location ? `地点：${bai.location}` : '',
+                bai.participants?.length ? `在场：${bai.participants.join('、')}` : '',
+                bai.situation ? `当前情境：${bai.situation}` : '',
+            ].filter(Boolean) : [];
+            const progressHtml = `<div class="ad-story-progress">
+                <div class="ad-story-progress-head"><span>当前剧情进度</span><span class="ad-pill">${liveNode ? esc(statusLabel[liveNode.status] || liveNode.status) : '路线图尚未建立'}</span></div>
+                ${liveNode ? `<div class="ad-progress-title"><strong>${esc(liveTitle)}</strong>${liveNode.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}</div>
+                    <div class="ad-progress-situation">${esc(liveSpoiler || '待补充摘要')}</div>
+                    ${liveDoneWhen ? `<div class="ad-progress-condition">节点条件：${esc(liveDoneWhen)}</div>` : ''}` : ''}
+                ${bai ? `${baiMeta.length ? `<div class="ad-progress-bai">${baiMeta.map((x) => `<div>${esc(x)}</div>`).join('')}</div>` : ''}
+                    ${bai.plans?.length ? `<div class="ad-progress-plans">柏宝书计划：${bai.plans.map((p) => `${esc(p.content)}${p.targetTime ? `（${esc(p.targetTime)}）` : ''}`).join('；')}</div>` : ''}
+                    ${bai.recent ? `<details class="ad-progress-memory" open><summary>柏宝书最近记忆</summary><p>${esc(bai.recent)}</p></details>` : ''}
+                    ${bai.coverage?.complete === false ? `<div class="ad-progress-warn">柏宝书记忆有缺口：${esc((bai.coverage.missingAiFloors || []).join('、') || '未知楼层')}</div>` : ''}` : '<div class="ad-progress-note">柏宝书未连接或未启用，当前仅显示路线节点进度。</div>'}
+            </div>`;
             const currentVisible = visibleNodes.find((n) => n.status === 'current')
                 || (filter === 'all' ? allNodes.find((n) => n.status === 'current') : null)
                 || visibleNodes[0] || allNodes[0] || null;
@@ -11056,8 +11101,9 @@ const __ad_modules = {
                         <button type="button" class="ad-mini" data-ad-action="roadmap-discuss" data-id="${esc(n.id)}">讨论调整</button>
                     `}
                 </div>`;
+                const statusExplain = n.status === 'past' ? '已经发生' : (n.status === 'current' ? '当前正在发生' : '接下来预计会发生');
                 return `<article class="ad-rm-node ad-rm-dag-node ad-rm-${esc(n.status)} ${n.stale ? 'ad-is-stale' : ''} ${n.locked ? 'ad-is-locked' : ''}" data-order="${n.order}" data-id="${esc(n.id)}">
-                    <div class="ad-rm-detail-label">节点详情 · 点击树中任意节点切换</div>
+                    <div class="ad-rm-detail-label">节点详情 · ${statusExplain} · 点击树中任意节点切换</div>
                     <div class="ad-rm-marker">${dots}</div>
                     <div class="ad-rm-body">
                         <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="true">
@@ -11065,6 +11111,7 @@ const __ad_modules = {
                             <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${this._roadmapIsMerge(n, rm.crossLinks || []) ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.fateSuspended ? '<span class="ad-pill ad-is-warn">命运待重绑</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                         </button>
                         ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
+                        <div class="ad-rm-section-label">${statusExplain}的内容</div>
                         <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(this._roadmapText(n, 'spoiler') || '待补充摘要')}</p>
                         ${this._roadmapText(n, 'triggerHint') ? `<p class="ad-rm-condition">触发提示：${esc(this._roadmapText(n, 'triggerHint'))}</p>` : ''}
                         ${this._roadmapText(n, 'doneWhen') ? `<p class="ad-rm-condition">节点条件：${esc(this._roadmapText(n, 'doneWhen'))}</p>` : ''}
@@ -11126,6 +11173,7 @@ const __ad_modules = {
                     ${(hot.directorNotes || []).length ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="clear-director-notes">清空纸条</button>' : ''}
                 </div>
                 ${(hot.directorNotes || []).length ? `<div class="ad-hint">当前纸条：${(hot.directorNotes || []).map((n) => `「${esc(n.text)}」(${esc(n.ttl)}轮)`).join(' ')}</div>` : ''}
+                ${progressHtml}
                 ${treeHtml}
                 <div class="ad-metro">${nodeHtml}</div>
                 ${theme}
@@ -11969,6 +12017,7 @@ const __ad_modules = {
                 baiBaiAvailable: (() => {
                     try { return !!(globalThis.STBaiBaiBook && globalThis.STBaiBaiBook.apiVersion === 1); } catch { return false; }
                 })(),
+                baiBaiProgress: this.baiBaiProgress(),
                 pendingChoiceId: this.pendingChoiceId,
                 skipNextRoll: this.skipNextRoll,
                 autoTurns: this.autoTurns,
@@ -12006,6 +12055,9 @@ const __ad_modules = {
                 },
             });
             this.hydrateFromChat({ silent: true });
+            if (typeof adapter.subscribeBaiBaiBook === 'function') {
+                try { this.baiBaiUnsubscribe = adapter.subscribeBaiBaiBook(() => this.emit()); } catch { this.baiBaiUnsubscribe = null; }
+            }
             this.ui = createUI(this);
             this.ui.mount();
             this.bindEvents();
@@ -12930,6 +12982,41 @@ const __ad_modules = {
             const ctx = adapter.getBaiBaiBookContext({ before, withHistory });
             if (!baiBaiComplete(ctx, { requireHistory: withHistory })) return '';
             return formatBaiBaiContext(ctx, { includeHistory: withHistory, maxChars });
+        }
+    
+        /**
+         * Compact live progress for the roadmap UI. Snapshot gives time/location/
+         * present characters; compressed history gives the latest narrative
+         * context, so the user can see where the story currently is.
+         */
+        baiBaiProgress() {
+            if (this.settings.useBaiBaiBook === false) return null;
+            if (typeof adapter.getBaiBaiBookContext !== 'function') return null;
+            let ctx = null;
+            try { ctx = adapter.getBaiBaiBookContext({ withHistory: true }); } catch { return null; }
+            if (!ctx?.snapshot) return null;
+            const snap = ctx.snapshot;
+            const state = isPlainObject(snap.state) ? snap.state : {};
+            const focus = snap.sceneFocus || state.sceneFocus || null;
+            const participants = Array.isArray(focus?.participants) ? focus.participants
+                : (Array.isArray(state.participants) ? state.participants : []);
+            const recentText = String(ctx.history?.relativeText || ctx.history?.text || '').replace(/\s+/g, ' ').trim();
+            const recent = Array.from(recentText).slice(-800).join('');
+            const plans = Array.isArray(snap.plans) ? snap.plans.slice(-2).map((p) => ({
+                content: cleanString(p?.content, 100, ''),
+                targetTime: cleanString(p?.targetTime || p?.time, 60, ''),
+            })).filter((p) => p.content) : [];
+            return {
+                revision: snap.revision ?? null,
+                time: cleanString(state.time, 80, ''),
+                location: cleanString(state.location, 100, ''),
+                locationPath: Array.isArray(state.locationPath) ? state.locationPath.map((x) => cleanString(x, 40, '')).filter(Boolean) : [],
+                participants: participants.map((x) => cleanString(x, 24, '')).filter(Boolean).slice(0, 12),
+                situation: cleanString(focus?.situation || '', 180, ''),
+                plans,
+                recent,
+                coverage: snap.coverage || null,
+            };
         }
     
         /**

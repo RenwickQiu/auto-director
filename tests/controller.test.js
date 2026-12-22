@@ -692,6 +692,12 @@ test('UI regression: five-character card renders full titles/theme, one detail c
         cold: { storyBible: { authorIntent: { premise, tone, hookSeeds: hooks, locked: false } }, roadmapTexts: textFields, lastRoadmapUndo: null },
         settings: { spoilerBlur: false, enabled: true, globalTaste: {}, narrativePace: 'standard', pauseRoadmap: false },
         cardTaste: {}, roadmapTexts: textFields, busyKind: null, apiError: null,
+        baiBaiProgress: {
+            time: '2024/6/15 16:35', location: '顾家主宅-顾宁专属楼层客厅',
+            participants: ['顾宁', '顾语汐'], situation: '两人盘坐在沙发上打双人闯关游戏。',
+            plans: [{ content: '父母赴慈善晚宴，十点后回来', targetTime: '当晚十点后' }],
+            recent: '顾语汐把游戏手柄塞进顾宁手里，约定输者受罚。', coverage: { complete: true, missingAiFloors: [] },
+        },
         characters: { characters: [{ name: '顾语汐' }], primary: { name: '顾语汐' }, isGroup: false, hasActiveChat: true },
     };
     const ui = createUI({ getView: () => view });
@@ -705,6 +711,12 @@ test('UI regression: five-character card renders full titles/theme, one detail c
     assert.match(html, /开场午茶中顾婉婷/);
     assert.doesNotMatch(html, /题材融合|节奏取舍|角色魅力|意外留白/);
     assert.doesNotMatch(html, /来自：/);
+    assert.match(html, /当前剧情进度/);
+    assert.match(html, /顾家主宅-顾宁专属楼层客厅/);
+    assert.match(html, /在场：顾宁、顾语汐/);
+    assert.match(html, /柏宝书最近记忆/);
+    assert.match(html, /节点详情 · 当前正在发生/);
+    assert.match(html, /当前正在发生的内容/);
     assert.match(html, /data-ad-action="regenerate-roadmap"/);
     assert.match(html, /重新生成路线图/);
     const clickTarget = (attrs) => ({ target: { closest: (sel) => sel === '[data-ad-action]' ? { getAttribute: (key) => attrs[key] ?? null } : null } });
@@ -839,7 +851,10 @@ test('BaiBaiBook dynamic sync turns newly appearing npcs into cast + personal li
                     { name: '顾思蕊', relation: '顾家下一代', title: '被培养的下一代', personality: '听话', important: true },
                     { name: '顾宁', relation: '主角' },
                 ],
+                state: { time: '2024/6/15 16:35', location: '顾家主宅-顾宁专属楼层客厅', sceneFocus: { participants: ['顾宁', '顾语汐'], situation: '两人盘坐在沙发上打双人闯关游戏。' } },
+                plans: [{ content: '父母赴慈善晚宴，十点后回来', targetTime: '当晚十点后' }],
             },
+            history: { relativeText: '顾语汐把游戏手柄塞进顾宁手里，约定输者受罚。' },
         },
         chat: baseChat(),
     });
@@ -863,6 +878,11 @@ test('BaiBaiBook dynamic sync turns newly appearing npcs into cast + personal li
     assert.ok(synced.hot.roadmap.lines.some((l) => l.id === 'char:顾思蕊'));
     assert.ok(synced.hot.roadmap.nodes.some((n) => (n.lineIds || []).includes('char:陈子昂')));
     assert.ok(!synced.hot.cast['顾宁'], 'player must not become a cast lane');
+    const live = app.baiBaiProgress();
+    assert.equal(live.location, '顾家主宅-顾宁专属楼层客厅');
+    assert.deepEqual(live.participants, ['顾宁', '顾语汐']);
+    assert.match(live.recent, /输者受罚/);
+    assert.match(live.plans[0].content, /慈善晚宴/);
 
     app.settings.castFocusMode = 'solo';
     const strictSolo = app.syncKnownCharactersFromBaiBai(app.hot);

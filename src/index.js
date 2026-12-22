@@ -205,6 +205,7 @@ export class AutoDirectorApp {
             baiBaiAvailable: (() => {
                 try { return !!(globalThis.STBaiBaiBook && globalThis.STBaiBaiBook.apiVersion === 1); } catch { return false; }
             })(),
+            baiBaiProgress: this.baiBaiProgress(),
             pendingChoiceId: this.pendingChoiceId,
             skipNextRoll: this.skipNextRoll,
             autoTurns: this.autoTurns,
@@ -242,6 +243,9 @@ export class AutoDirectorApp {
             },
         });
         this.hydrateFromChat({ silent: true });
+        if (typeof adapter.subscribeBaiBaiBook === 'function') {
+            try { this.baiBaiUnsubscribe = adapter.subscribeBaiBaiBook(() => this.emit()); } catch { this.baiBaiUnsubscribe = null; }
+        }
         this.ui = createUI(this);
         this.ui.mount();
         this.bindEvents();
@@ -1166,6 +1170,41 @@ export class AutoDirectorApp {
         const ctx = adapter.getBaiBaiBookContext({ before, withHistory });
         if (!baiBaiComplete(ctx, { requireHistory: withHistory })) return '';
         return formatBaiBaiContext(ctx, { includeHistory: withHistory, maxChars });
+    }
+
+    /**
+     * Compact live progress for the roadmap UI. Snapshot gives time/location/
+     * present characters; compressed history gives the latest narrative
+     * context, so the user can see where the story currently is.
+     */
+    baiBaiProgress() {
+        if (this.settings.useBaiBaiBook === false) return null;
+        if (typeof adapter.getBaiBaiBookContext !== 'function') return null;
+        let ctx = null;
+        try { ctx = adapter.getBaiBaiBookContext({ withHistory: true }); } catch { return null; }
+        if (!ctx?.snapshot) return null;
+        const snap = ctx.snapshot;
+        const state = isPlainObject(snap.state) ? snap.state : {};
+        const focus = snap.sceneFocus || state.sceneFocus || null;
+        const participants = Array.isArray(focus?.participants) ? focus.participants
+            : (Array.isArray(state.participants) ? state.participants : []);
+        const recentText = String(ctx.history?.relativeText || ctx.history?.text || '').replace(/\s+/g, ' ').trim();
+        const recent = Array.from(recentText).slice(-800).join('');
+        const plans = Array.isArray(snap.plans) ? snap.plans.slice(-2).map((p) => ({
+            content: cleanString(p?.content, 100, ''),
+            targetTime: cleanString(p?.targetTime || p?.time, 60, ''),
+        })).filter((p) => p.content) : [];
+        return {
+            revision: snap.revision ?? null,
+            time: cleanString(state.time, 80, ''),
+            location: cleanString(state.location, 100, ''),
+            locationPath: Array.isArray(state.locationPath) ? state.locationPath.map((x) => cleanString(x, 40, '')).filter(Boolean) : [],
+            participants: participants.map((x) => cleanString(x, 24, '')).filter(Boolean).slice(0, 12),
+            situation: cleanString(focus?.situation || '', 180, ''),
+            plans,
+            recent,
+            coverage: snap.coverage || null,
+        };
     }
 
     /**

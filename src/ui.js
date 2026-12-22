@@ -667,6 +667,29 @@ class AutoDirectorUI {
             .filter((n) => filter === 'all' || (n.lineIds || []).includes(filter))
             .sort((a, b) => a.order - b.order);
         const mergeCount = visibleNodes.filter((n) => this._roadmapIsMerge(n, rm.crossLinks || [])).length;
+        const liveNode = allNodes.find((n) => n.status === 'current')
+            || allNodes.filter((n) => n.status === 'past').sort((a, b) => a.order - b.order).at(-1)
+            || null;
+        const bai = this.view.baiBaiProgress || null;
+        const liveTitle = liveNode ? (this._roadmapText(liveNode, 'title') || liveNode.title) : '';
+        const liveSpoiler = liveNode ? this._roadmapText(liveNode, 'spoiler') : '';
+        const liveDoneWhen = liveNode ? this._roadmapText(liveNode, 'doneWhen') : '';
+        const baiMeta = bai ? [
+            bai.time ? `柏宝书时间：${bai.time}` : '',
+            bai.location ? `地点：${bai.location}` : '',
+            bai.participants?.length ? `在场：${bai.participants.join('、')}` : '',
+            bai.situation ? `当前情境：${bai.situation}` : '',
+        ].filter(Boolean) : [];
+        const progressHtml = `<div class="ad-story-progress">
+            <div class="ad-story-progress-head"><span>当前剧情进度</span><span class="ad-pill">${liveNode ? esc(statusLabel[liveNode.status] || liveNode.status) : '路线图尚未建立'}</span></div>
+            ${liveNode ? `<div class="ad-progress-title"><strong>${esc(liveTitle)}</strong>${liveNode.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}</div>
+                <div class="ad-progress-situation">${esc(liveSpoiler || '待补充摘要')}</div>
+                ${liveDoneWhen ? `<div class="ad-progress-condition">节点条件：${esc(liveDoneWhen)}</div>` : ''}` : ''}
+            ${bai ? `${baiMeta.length ? `<div class="ad-progress-bai">${baiMeta.map((x) => `<div>${esc(x)}</div>`).join('')}</div>` : ''}
+                ${bai.plans?.length ? `<div class="ad-progress-plans">柏宝书计划：${bai.plans.map((p) => `${esc(p.content)}${p.targetTime ? `（${esc(p.targetTime)}）` : ''}`).join('；')}</div>` : ''}
+                ${bai.recent ? `<details class="ad-progress-memory" open><summary>柏宝书最近记忆</summary><p>${esc(bai.recent)}</p></details>` : ''}
+                ${bai.coverage?.complete === false ? `<div class="ad-progress-warn">柏宝书记忆有缺口：${esc((bai.coverage.missingAiFloors || []).join('、') || '未知楼层')}</div>` : ''}` : '<div class="ad-progress-note">柏宝书未连接或未启用，当前仅显示路线节点进度。</div>'}
+        </div>`;
         const currentVisible = visibleNodes.find((n) => n.status === 'current')
             || (filter === 'all' ? allNodes.find((n) => n.status === 'current') : null)
             || visibleNodes[0] || allNodes[0] || null;
@@ -703,8 +726,9 @@ class AutoDirectorUI {
                     <button type="button" class="ad-mini" data-ad-action="roadmap-discuss" data-id="${esc(n.id)}">讨论调整</button>
                 `}
             </div>`;
+            const statusExplain = n.status === 'past' ? '已经发生' : (n.status === 'current' ? '当前正在发生' : '接下来预计会发生');
             return `<article class="ad-rm-node ad-rm-dag-node ad-rm-${esc(n.status)} ${n.stale ? 'ad-is-stale' : ''} ${n.locked ? 'ad-is-locked' : ''}" data-order="${n.order}" data-id="${esc(n.id)}">
-                <div class="ad-rm-detail-label">节点详情 · 点击树中任意节点切换</div>
+                <div class="ad-rm-detail-label">节点详情 · ${statusExplain} · 点击树中任意节点切换</div>
                 <div class="ad-rm-marker">${dots}</div>
                 <div class="ad-rm-body">
                     <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="true">
@@ -712,6 +736,7 @@ class AutoDirectorUI {
                         <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${this._roadmapIsMerge(n, rm.crossLinks || []) ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.fateSuspended ? '<span class="ad-pill ad-is-warn">命运待重绑</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                     </button>
                     ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
+                    <div class="ad-rm-section-label">${statusExplain}的内容</div>
                     <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(this._roadmapText(n, 'spoiler') || '待补充摘要')}</p>
                     ${this._roadmapText(n, 'triggerHint') ? `<p class="ad-rm-condition">触发提示：${esc(this._roadmapText(n, 'triggerHint'))}</p>` : ''}
                     ${this._roadmapText(n, 'doneWhen') ? `<p class="ad-rm-condition">节点条件：${esc(this._roadmapText(n, 'doneWhen'))}</p>` : ''}
@@ -773,6 +798,7 @@ class AutoDirectorUI {
                 ${(hot.directorNotes || []).length ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="clear-director-notes">清空纸条</button>' : ''}
             </div>
             ${(hot.directorNotes || []).length ? `<div class="ad-hint">当前纸条：${(hot.directorNotes || []).map((n) => `「${esc(n.text)}」(${esc(n.ttl)}轮)`).join(' ')}</div>` : ''}
+            ${progressHtml}
             ${treeHtml}
             <div class="ad-metro">${nodeHtml}</div>
             ${theme}

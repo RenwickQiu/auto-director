@@ -1149,6 +1149,27 @@ function raceWithAbort(promise, signal) {
 /* Optional ST-BaiBai-Book public API v1 (read-only integration)       */
 /* ------------------------------------------------------------------ */
 
+/** Subscribe to BaiBaiBook public change notifications (read-only). */
+export function subscribeBaiBaiBook(onChange) {
+    const notify = () => { try { onChange?.(); } catch { /* optional */ } };
+    try {
+        const api = globalThis.STBaiBaiBook;
+        if (api && api.apiVersion === 1 && typeof api.subscribe === 'function') {
+            const off = api.subscribe(notify);
+            return typeof off === 'function' ? off : () => {};
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('st-baibai-book:changed', notify);
+            window.addEventListener('st-baibai-book:ready', notify);
+            return () => {
+                window.removeEventListener('st-baibai-book:changed', notify);
+                window.removeEventListener('st-baibai-book:ready', notify);
+            };
+        }
+    } catch { /* optional plugin */ }
+    return () => {};
+}
+
 export function getBaiBaiBookContext({ before = null, withHistory = true } = {}) {
     try {
         const api = globalThis.STBaiBaiBook;

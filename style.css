@@ -2902,3 +2902,22 @@ input.ad-input {
 .ad-fate-vibe-badge { display:inline-flex; align-items:center; padding:1px 7px; border-radius:999px; border:1px solid rgba(122,168,232,.4); color:#bcd7ff; font-size:10px; white-space:nowrap; }
 
 .ad-rm-detail-label { margin: 0 0 4px; font-size: 10px; letter-spacing: .08em; opacity: .55; }
+
+/* Live story progress */
+.ad-story-progress { margin:8px 0 8px; padding:8px 10px; border:1px solid rgba(111,227,200,.22); border-radius:12px; background:linear-gradient(155deg, rgba(20,34,44,.72), rgba(10,17,26,.58)); }
+.ad-story-progress-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px; font-size:11px; letter-spacing:.08em; color:var(--ad-muted,#a9b8c8); }
+.ad-progress-title { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:2px 0 3px; font-size:13px; }
+.ad-progress-situation { margin:2px 0; color:var(--ad-text,#e8e4dc); white-space:pre-wrap; overflow-wrap:anywhere; }
+.ad-progress-condition { margin-top:3px; font-size:11px; opacity:.75; }
+.ad-progress-bai { margin-top:6px; padding-top:6px; border-top:1px dashed rgba(255,255,255,.1); font-size:11px; line-height:1.45; opacity:.9; }
+.ad-progress-bai > div { margin:1px 0; overflow-wrap:anywhere; }
+.ad-progress-plans { margin-top:4px; font-size:11px; opacity:.82; overflow-wrap:anywhere; }
+.ad-progress-memory { margin-top:6px; font-size:11px; opacity:.88; }
+.ad-progress-memory summary { cursor:pointer; color:var(--ad-accent,#e2a856); }
+.ad-progress-memory p { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.5; }
+.ad-progress-note { margin-top:5px; font-size:11px; opacity:.68; }
+.ad-progress-warn { margin-top:5px; font-size:11px; color:#f0bb68; }
+.ad-rm-section-label { margin:4px 0 1px; font-size:10px; letter-spacing:.06em; opacity:.58; }
+
+.ad-git-card.ad-git-current { border-color: rgba(111,227,200,.55); background: rgba(111,227,200,.08); }
+.ad-git-card.ad-git-current .ad-git-card-title { font-weight: 700; }
