@@ -514,6 +514,7 @@ test('controller mock: deep read → random event graph → cue used on finalize
     const app = new AutoDirectorApp();
     app.start();
     assert.equal(await app.runDeepRead({ reread: false }), true);
+    assert.ok(app.hot.roadmap.nodes.some((n) => n.fateRoll && n.isPivot), 'bootstrap must pre-roll one fate die for each expanded character line');
     const rm = app.hot.roadmap;
     const nextRoadmap = normalizeHotState({
         ...app.hot,
@@ -576,4 +577,34 @@ test('controller mock: deep read → random event graph → cue used on finalize
     assert.ok(auto);
     assert.equal(auto.graphAdded, true);
     assert.ok(app.hot.roadmap.nodes.some((n) => n.origin === 'random_event' && n.title.includes('林晚')));
+});
+
+test('controller mock: rerolling a fate die replaces its cross link and marks downstream nodes stale', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        worldEntries: [{ uid: 'w1', world: '旧钟楼', key: ['钟楼', '钥匙'], content: '旧钟楼在午夜停摆，钥匙被调换。', comment: '', constant: false, disable: false, order: 1, position: 0 }],
+        chat: baseChat(),
+    });
+    mock.llmHandler = (req) => {
+        if (req.purpose === 'spine') return JSON.stringify(spineFixture());
+        if (req.purpose === 'events') return JSON.stringify({ newEvents: [] });
+        throw new Error('unexpected purpose ' + req.purpose);
+    };
+    const app = new AutoDirectorApp();
+    app.start();
+    assert.equal(await app.runDeepRead({ reread: false }), true);
+    const source = app.hot.roadmap.nodes.find((n) => n.fateRoll && n.isPivot);
+    assert.ok(source);
+    const before = source.fateRoll;
+    const seq = [0.1, 0.2, 0.2];
+    let i = 0;
+    const ok = app.rerollFateDie(source.id, { rng: () => seq[i++ % seq.length] });
+    assert.equal(ok, true);
+    const after = app.hot.roadmap.nodes.find((n) => n.id === source.id);
+    assert.equal(after.fateRoll.d6, 2);
+    assert.equal(after.fateRoll.mode, 'main');
+    assert.notDeepEqual(after.fateRoll, before);
+    assert.ok(app.hot.roadmap.crossLinks.some((l) => l.id === `fd_${source.id}`));
+    assert.ok(app.hot.roadmap.nodes.some((n) => n.status === 'forecast' && n.stale === true), 'rerolled fate must stale its downstream');
 });

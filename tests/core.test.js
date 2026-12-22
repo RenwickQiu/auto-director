@@ -51,6 +51,9 @@ import {
     PREFERENCE_CATEGORIES, PREFERENCE_LIMITS, PREFERENCE_LABELS, PERSPECTIVE_LABELS,
 } from '../src/taste.js';
 import { getTasteTilt } from '../src/templates.js';
+import {
+    advanceFateDice, findFateTargetNode, rerollFateForNode, rollFateForNode,
+} from '../src/fate.js';
 
 /* ------------------------------------------------------------------ */
 /* Fixtures                                                            */
@@ -961,7 +964,7 @@ test('event deck: candidates by act are unique, deficits trigger refill, solo su
     const def = getEventDeficits(lowMain, { act: 1, threshold: 5, focus: 'ensemble' });
     assert.equal(def.main, 5);
     assert.ok(needsEventRefill(lowMain, { act: 1, threshold: 5, focus: 'ensemble' }));
-    const full = { eventDeck: deck.concat(Array.from({ length: 5 }, (_, i) => ({ id: `x${i}`, cat: 'main', act: [1], hook: `X${i}`, used: false }))) };
+    const full = { eventDeck: deck.concat(Array.from({ length: 5 }, (_, i) => ({ id: `x${i}`, cat: 'main', act: [1], hook: `X${i}`, used: false })), Array.from({ length: 5 }, (_, i) => ({ id: `cx${i}`, cat: 'cross', act: [1], hook: `C${i}`, used: false }))) };
     assert.equal(needsEventRefill(full.eventDeck, { act: 1, threshold: 5, focus: 'ensemble' }), false);
 
     const appended = appendEventCards(baseCold(), [
@@ -2142,4 +2145,218 @@ test('rerollRoadmapNode BFS propagates only through fromNodeIds + crossLinks wit
     assert.ok(byId.c.rippleReason);
     assert.equal(res.roadmap.crossLinks.find((l) => l.id === 'xa').fromId, res.nodeId);
     assert.notEqual(res.nodeId, 'a');
+});
+
+function fateRoadmap({ lockedFirst = false } = {}) {
+    return normalizeRoadmap({
+        lines: [
+            { id: 'main', type: 'main', label: '主线' },
+            { id: 'char:A', type: 'char', label: 'A' },
+            { id: 'char:B', type: 'char', label: 'B' },
+            { id: 'char:C', type: 'char', label: 'C' },
+        ],
+        nodes: [
+            { id: 'm0', order: 1, title: '主线当前', status: 'current', lineIds: ['main'], fromNodeIds: [] },
+            { id: 'a0', order: 2, title: 'A当前', status: 'current', lineIds: ['char:A'], fromNodeIds: ['m0'] },
+            { id: 'a1', order: 3, title: 'A未来一', status: 'forecast', lineIds: ['char:A'], fromNodeIds: ['a0'], locked: lockedFirst },
+            { id: 'a2', order: 4, title: 'A未来二', status: 'forecast', lineIds: ['char:A'], fromNodeIds: ['a1'] },
+            { id: 'a3', order: 5, title: 'A未来三', status: 'forecast', lineIds: ['char:A'], fromNodeIds: ['a2'] },
+            { id: 'b0', order: 6, title: 'B当前', status: 'current', lineIds: ['char:B'], fromNodeIds: ['m0'] },
+            { id: 'b1', order: 7, title: 'B未来', status: 'forecast', lineIds: ['char:B'], fromNodeIds: ['b0'] },
+            { id: 'c0', order: 8, title: 'C当前', status: 'current', lineIds: ['char:C'], fromNodeIds: ['m0'] },
+            { id: 'c1', order: 9, title: 'C未来', status: 'forecast', lineIds: ['char:C'], fromNodeIds: ['c0'] },
+        ],
+    });
+}
+
+const fixedRng = (...values) => {
+    let i = 0;
+    return () => values[i++ % values.length];
+};
+
+test('fate dice: span skips locked stations, leftmost goes to main, rightmost wraps, chaos picks least-recent line', () => {
+    const base = fateRoadmap({ lockedFirst: true });
+    const a0 = base.nodes.find((n) => n.id === 'a0');
+    const target = findFateTargetNode(base, a0, 1);
+    assert.equal(target.id, 'a2', 'span 1 landing on a locked station must continue to the next unlocked forecast');
+
+    // span=1, d6=1, kind=conflict. char:A is the leftmost character lane -> main.
+    const left = rollFateForNode(base, 'a0', { rng: fixedRng(0.1, 0.1, 0.2), storyTone: 'auto', trueSolo: false });
+    assert.equal(left.ok, true);
+    assert.equal(left.roll.span, 1);
+    assert.equal(left.roll.d6, 1);
+    assert.equal(left.roll.mode, 'left');
+    assert.equal(left.roll.targetLineId, 'main');
+    assert.ok(left.roadmap.crossLinks.some((l) => l.id === 'fd_a0' && l.boundary === undefined));
+
+    // char:C is rightmost; d6=5 wraps to the farthest other character lane (A), never out of bounds.
+    const right = rollFateForNode(base, 'c0', { rng: fixedRng(0.1, (5 - 0.5) / 6, 0.2), storyTone: 'auto', trueSolo: false });
+    assert.equal(right.ok, true);
+    assert.equal(right.roll.mode, 'right');
+    assert.equal(right.roll.targetLineId, 'char:A');
+
+    // Give A a recent cross with B; C has no history -> d6=6 must choose C.
+    const withHistory = normalizeRoadmap({
+        ...base,
+        nodes: base.nodes.map((n) => (n.id === 'a0' ? { ...n, fateRoll: { span: 1, d6: 1, mode: 'left', targetLineId: 'char:B', kind: 'merge' } } : n)),
+        crossLinks: [{ id: 'hist', fromId: 'a0', toId: 'b0', kind: 'merge', label: '旧交汇' }],
+    });
+    const chaos = rollFateForNode(withHistory, 'a0', { rng: fixedRng(0.1, (6 - 0.5) / 6, 0.2), storyTone: 'auto', trueSolo: false });
+    assert.equal(chaos.roll.mode, 'chaos');
+    assert.equal(chaos.roll.targetLineId, 'char:C');
+});
+
+test('fate dice: soft pity boosts solo after two crossovers and boosts crossover after two solos', () => {
+    const base = fateRoadmap();
+    const mk = (modes) => normalizeRoadmap({
+        ...base,
+        nodes: base.nodes.map((n) => {
+            if (n.id === 'a0') return n;
+            if (n.id === 'm0') return n;
+            return n;
+        }).concat([]),
+    });
+    const historyNodes = (modes) => modes.map((mode, i) => ({
+        id: i === 0 ? 'a0' : 'a1', order: 2 + i, title: `历史${i}`, status: i === 0 ? 'current' : 'forecast', lineIds: ['char:A'],
+        origin: 'extract', fromNodeIds: [], locked: false, stale: false,
+        fateRoll: { span: 1, d6: 1, mode, targetLineId: mode === 'solo' ? '' : 'char:B', kind: mode === 'solo' ? '' : 'merge' },
+    }));
+    const withHistory = (modes) => normalizeRoadmap({
+        ...base,
+        nodes: base.nodes.map((n) => historyNodes(modes).find((h) => h.id === n.id) || n),
+    });
+    const crossBase = withHistory(['left', 'left']);
+    // With 2 previous crossovers, solo weights rise; rng 0.3 now lands on 3 (solo) instead of 2.
+    const crossBoost = rollFateForNode(crossBase, 'a2', { rng: fixedRng(0.1, 0.3, 0.2), storyTone: 'auto', trueSolo: false });
+    assert.ok([3, 4].includes(crossBoost.roll.d6), `expected boosted solo die, got ${crossBoost.roll.d6}`);
+    assert.equal(crossBoost.roll.mode, 'solo');
+
+    const soloBase = withHistory(['solo', 'solo']);
+    // With 2 previous solos, crossing weights rise; rng 0.35 now lands on 2 (main) instead of 3 (solo).
+    const soloBoost = rollFateForNode(soloBase, 'a2', { rng: fixedRng(0.1, 0.35, 0.2), storyTone: 'auto', trueSolo: false });
+    assert.equal(soloBoost.roll.d6, 2);
+    assert.equal(soloBoost.roll.mode, 'main');
+    assert.equal(soloBoost.roll.targetLineId, 'main');
+});
+
+test('fate dice: true solo downgrades others to main/old-debt/contrast; pure love keeps crossLinks with boundary', () => {
+    const base = fateRoadmap();
+    const trueSolo = rollFateForNode(base, 'a0', { rng: fixedRng(0.1, (5 - 0.5) / 6, 0.2), storyTone: 'auto', trueSolo: true, pureLove: true });
+    assert.equal(trueSolo.roll.mode, 'solo_self');
+    assert.equal(trueSolo.roll.targetLineId, '');
+    assert.equal(trueSolo.roadmap.crossLinks.some((l) => l.id === 'fd_a0'), false);
+
+    const pureLove = rollFateForNode(base, 'a0', { rng: fixedRng(0.1, (1 - 0.5) / 6, 0.2), storyTone: 'auto', trueSolo: false, pureLove: true });
+    assert.equal(pureLove.roll.mode, 'left');
+    assert.equal(pureLove.roll.targetLineId, 'main');
+    const link = pureLove.roadmap.crossLinks.find((l) => l.id === 'fd_a0');
+    assert.ok(link);
+    assert.equal(link.boundary, 'pure_love');
+});
+
+test('fate dice: advance keeps at most one pending target per line and reroll replaces crossLinks/stales downstream', () => {
+    const base = fateRoadmap();
+    const first = advanceFateDice(base, { initial: true, rng: () => 0.1, storyTone: 'daily', trueSolo: false });
+    assert.equal(first.changed, true);
+    assert.equal(first.rolled.length, 3, 'one pre-roll for each expanded character lane');
+    const second = advanceFateDice(first.roadmap, { rng: () => 0.1, storyTone: 'daily', trueSolo: false });
+    assert.equal(second.rolled.length, 0, 'pending pivot blocks a second roll on the same line');
+    assert.equal(first.roadmap.nodes.filter((n) => n.fateRoll).length, 3);
+
+    const rer = rerollFateForNode(first.roadmap, 'a0', { rng: fixedRng(0.1, (6 - 0.5) / 6, 0.2), storyTone: 'auto', trueSolo: false, pureLove: true });
+    assert.equal(rer.ok, true);
+    assert.notDeepEqual(rer.roll, first.roadmap.nodes.find((n) => n.id === 'a0').fateRoll);
+    assert.equal(rer.replacedLinks, 1);
+    assert.equal(rer.roadmap.nodes.filter((n) => n.fateRoll).length, 3, 'history is not duplicated');
+    assert.ok(rer.roadmap.crossLinks.filter((l) => l.id === 'fd_a0').length === 1);
+});
+
+test('fate dice survive hot snapshot fit and snapshot rollback', () => {
+    const rolled = rollFateForNode(fateRoadmap(), 'a0', { rng: fixedRng(0.1, 0.1, 0.2), storyTone: 'auto', trueSolo: false, pureLove: true }).roadmap;
+    const hot = normalizeHotState({ v: 8, roadmap: rolled, cast: { A: { rel: 'tangle', aff: 1 }, B: { rel: 'guarded', aff: 1 }, C: { rel: 'guarded', aff: 1 } } });
+    const fitted = fitSnapshot(hot, 4096);
+    const node = fitted.roadmap.nodes.find((n) => n.id === 'a0');
+    assert.deepEqual(node.fateRoll, { span: 1, d6: 1, mode: 'left', targetLineId: 'main', kind: 'conflict' });
+    assert.equal(node.isPivot, true);
+    assert.equal(fitted.roadmap.crossLinks.find((l) => l.id === 'fd_a0').boundary, 'pure_love');
+    const swiped = normalizeHotState(JSON.parse(JSON.stringify(fitted)));
+    assert.deepEqual(swiped.roadmap.nodes.find((n) => n.id === 'a0').fateRoll, node.fateRoll);
+});
+
+test('pure love mode allows non-romantic cross events and fate links while filtering third-party romance', () => {
+    const cardTaste = normalizeTaste({
+        tropes: [{ tag: '纯爱一对一', perspective: 'mutual', polarity: 'prefer' }],
+        exclusions: [{ tag: 'NTR', perspective: 'protagonist_passive', polarity: 'avoid' }],
+    });
+    const policy = compileTastePolicy(cardTaste, {});
+    assert.equal(policy.pureLoveMode, true);
+    assert.equal(policy.romanceBoundary, 'pure_love');
+    assert.match(policy.romanceBoundaryNote, /冲突、结盟、助攻/);
+    const deck = [
+        { id: 'cross-ok', cat: 'cross', act: [1], hook: '码头阵营冲突：林晚与林知夏对峙', linkTarget: 'cross', ownerChars: ['林晚', '林知夏'], traitAxis: 'contrast', tags: ['合作'], used: false },
+        { id: 'cross-romance', cat: 'cross', act: [1], hook: '情敌抢人：林知夏向林晚宣战', linkTarget: 'cross', ownerChars: ['林晚', '林知夏'], traitAxis: 'rel', tags: ['情敌', '抢人'], used: false },
+        { id: 'third-party', cat: 'world', act: [1], hook: '第三方暧昧搅局', linkTarget: 'main', ownerChars: ['林知夏'], traitAxis: 'rel', tags: ['暧昧'], used: false },
+        { id: 'normal', cat: 'bond', act: [1], hook: '两人在客厅说话', linkTarget: 'main', ownerChars: ['林晚'], traitAxis: 'contrast', tags: [], used: false },
+    ];
+    const picked = getEventCandidates(deck, {
+        act: 1, limit: 10, rng: () => 0.2, focus: 'ensemble', tastePolicy: policy,
+        castNames: ['林晚', '林知夏'], recentEvents: [],
+    });
+    const ids = picked.map((e) => e.id);
+    assert.equal(ids.includes('cross-ok'), true, 'pure love must allow non-romantic cross events');
+    assert.equal(ids.includes('cross-romance'), false);
+    assert.equal(ids.includes('third-party'), false);
+    assert.equal(ids.includes('normal'), true);
+
+    const hot = makeHot({
+        castOverride: { 林晚: cast(), 林知夏: cast({ rel: 'guarded', aff: 40 }) },
+        castFocus: 'ensemble',
+    });
+    const cold = baseCold({ eventDeck: [deck[0], deck[1]] });
+    const rolled = rollCharacterRandomEvent({
+        hot, cold, settings: quietSettings(), focus: 'ensemble', characterName: '林晚',
+        rng: () => 0.1, tastePolicy: policy, turn: 2,
+    });
+    assert.ok(rolled);
+    assert.equal(rolled.card.id, 'cross-ok');
+    assert.equal(rolled.card.cat, 'cross');
+    assert.equal(hot.castFocus, 'ensemble', 'two available core characters must not be treated as true solo');
+});
+
+test('pure love boundary is injected into backstage prompts, while actor prompt stays positive and hides raw tags', () => {
+    const cardTaste = normalizeTaste({
+        tropes: [{ tag: '纯爱一对一', perspective: 'mutual', polarity: 'prefer' }],
+        exclusions: [{ tag: 'NTR', perspective: 'protagonist_passive', polarity: 'avoid' }],
+    });
+    const taste = { cardTaste, globalTaste: {} };
+    const policy = compileTastePolicy(cardTaste, {});
+    const hot = makeHot({ castOverride: { 林晚: cast(), 林知夏: cast({ rel: 'guarded' }) }, castFocus: 'ensemble' });
+    const cold = baseCold();
+    const spine = buildSpineMessages({
+        deepRead: { chunks: [{ text: '世界书：旧钟楼与钥匙。' }] }, settings: quietSettings({ autoExtendRoadmap: true }),
+        focus: 'ensemble', coreCastCount: 2, taste,
+    });
+    assert.match(spine.prompt, /romanceBoundary="pure_love"/);
+    assert.match(spine.prompt, /纯爱边界/);
+    const eventPrompt = buildEventBatchMessages({ hot, cold, settings: quietSettings(), focus: 'ensemble', taste });
+    assert.match(eventPrompt.prompt, /romanceBoundary="pure_love"/);
+    assert.match(eventPrompt.prompt, /main\|bond\|world\|daily\|solo\|cross/);
+    assert.match(eventPrompt.prompt, /双角色\/多角色对撞/);
+    const combined = buildCombinedMessages({
+        hot, cold, settings: quietSettings(), recentText: '两人在码头碰上。', rng: () => 0.33, taste,
+    });
+    assert.match(combined.prompt, /romanceBoundary="pure_love"/);
+    assert.match(combined.prompt, /纯爱边界/);
+    const reroll = buildRoadmapRerollMessages({
+        roadmap: normalizeRoadmap({
+            lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:A', type: 'char', label: 'A' }],
+            nodes: [{ id: 'f', order: 1, title: '未来', spoiler: '旧未来', status: 'forecast', lineIds: ['char:A'], fromNodeIds: [] }],
+        }),
+        mode: 'node', targetId: 'f', rejectedDrafts: [], recentText: '正文', settings: quietSettings(), taste,
+    });
+    assert.match(reroll.prompt, /romanceBoundary="pure_love"/);
+    assert.match(reroll.prompt, /纯爱边界/);
+    const actor = buildActorPrompt({ hot, settings: quietSettings(), cue: '林晚与林知夏在码头对上差事。', actorName: '林晚', tastePolicy: policy });
+    assert.match(actor, /感情线只留在主角与当前对象之间/);
+    assert.doesNotMatch(actor, /情敌|第三者|NTR|ntr/);
 });

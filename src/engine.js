@@ -266,13 +266,17 @@ export function buildActorPrompt({
     if (safeStyleRules.length) lines.push(`【文风偏好（正向）】${safeStyleRules.join('；')}`);
 
     // The compiled policy changes staging without exposing raw preference text.
-    if (tastePolicy?.forbiddenThirdParty || tastePolicy?.allowActiveSteal) {
+    if (tastePolicy?.pureLoveMode) {
+        const bits = [];
+        if (tastePolicy.allowActiveSteal) bits.push('竞争关系里让主角保持主动选择、主动推进权');
+        lines.push(`【互动边界】本次交互围绕差事立场与护短拌嘴展开，其他角色可充分参与冲突、合作、助攻与乌龙；感情线只留在主角与当前对象之间。${bits.length ? bits.join('；') + '。' : ''}`);
+    } else if (tastePolicy?.forbiddenThirdParty || tastePolicy?.allowActiveSteal) {
         const bits = [];
         if (tastePolicy.allowActiveSteal) bits.push('竞争关系里让主角保持主动选择、主动推进权，可以主动介入/截胡');
         if (tastePolicy.forbiddenThirdParty) bits.push('不把主角写成被绿、苦主或被动戴绿帽的一方');
         lines.push(`【关系站位】${bits.join('；')}。不要写成旁观受害者。`);
     }
-    if (tastePolicy?.oneOnOne && !tastePolicy.allowActiveSteal) lines.push('【关系焦点】张力集中在既定一对一关系，不引入无关第三者抢戏。');
+    if (tastePolicy?.oneOnOne && !tastePolicy.pureLoveMode && !tastePolicy.allowActiveSteal) lines.push('【关系焦点】张力集中在既定一对一关系，不引入无关第三者抢戏。');
     if (tastePolicy?.preferSlowBurn) lines.push('【节奏】偏慢热：先试探、拉扯、克制，再越过边界；不要跳关。');
 
     const bag = baguNote ? scrubWithTerms(baguNote, { hidden: [], hard: termsAll.hard }) : '';
@@ -560,45 +564,38 @@ export function getEventCandidates(eventDeck, {
         .filter((e) => e?.char && e?.axis).map((e) => `${e.char}|${e.axis}`));
     const oneOnOne = !!policy?.oneOnOne;
     const forbidThird = !!policy?.forbiddenThirdParty;
+    const pureLove = !!policy?.pureLoveMode || oneOnOne;
+    const trueSolo = focus === 'solo' || (castSet.size > 0 && castSet.size <= 1);
+    const allowSteal = !!(policy?.allowActiveSteal && policy?.victimPerspectiveExcluded);
     const passive = /(protagonist_victim|protagonist_passive|被绿|苦主|受害者|戴绿|被ntr|ntr被动|被动绿)/i;
     const steal = /(截胡|抢人|夺走|绿帽|第三者|插足|背叛|ntr)/i;
     const active = /(protagonist_active|主动截胡|主动抢|主动夺|主动介入|截胡|抢人|夺走)/i;
-
-    const filtered = cards.filter((c) => !c.used && c.act.includes(act) && !exclude.has(c.id));
-    let pool = filtered.filter((card) => {
+    const thirdPartyRomance = /(情敌|抢人|撬墙角|第三者|小三|暧昧|越界|出轨|移情|三角恋|三角虐恋|ntr|绿帽|被绿|戴绿|背叛)/i;
+    const passes = (card, { ownerLens = false } = {}) => {
         const owners = card.ownerChars || [];
         const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat || ''} ${card.linkTarget || ''}`.toLowerCase();
         if (exclusionTags.some((tag) => hay.includes(tag))) return false;
-        if ((oneOnOne || forbidThird || focus === 'solo') && card.linkTarget === 'cross') return false;
-        if ((oneOnOne || forbidThird || focus === 'solo') && owners.length > 1) return false;
-        if ((oneOnOne || forbidThird || focus === 'solo') && card.cat === 'world') return false;
+        // Only true single-character mode collapses cross-line interaction.
+        // Pure-love mode keeps multi-character conflict/ally/assist playable;
+        // its boundary is semantic (no third-party romance), not structural.
+        if (trueSolo && (card.linkTarget === 'cross' || card.cat === 'cross' || owners.length > 1 || card.cat === 'world')) return false;
         if (castSet.size && owners.some((owner) => !castSet.has(owner))) return false;
-        if (ownersWant.length && owners.length && !owners.some((owner) => ownersWant.includes(owner))) {
-            // A specific requested character can still see generic cards without
-            // owners, but cards explicitly owned by someone else are less relevant.
-            return false;
-        }
+        if (ownerLens && ownersWant.length && owners.length && !owners.some((owner) => ownersWant.includes(owner))) return false;
         if (recentBlocked.size && owners.some((owner) => recentBlocked.has(`${owner}|${card.traitAxis}`))) return false;
         if (policy?.victimPerspectiveExcluded && passive.test(hay)) return false;
-        if (policy?.allowActiveSteal && policy?.victimPerspectiveExcluded && steal.test(hay) && !active.test(hay)) return false;
+        if (allowSteal && steal.test(hay) && !active.test(hay)) return false;
+        if ((pureLove || forbidThird) && thirdPartyRomance.test(hay) && !allowSteal) return false;
         return true;
-    });
+    };
+
+    const filtered = cards.filter((c) => !c.used && c.act.includes(act) && !exclude.has(c.id));
+    let pool = filtered.filter((card) => passes(card, { ownerLens: true }));
     if (!pool.length) {
         // If an owner filter removed everything, retry without the owner lens so
         // a manual request still gets a safe generic card when available.
-        pool = filtered.filter((card) => {
-            const owners = card.ownerChars || [];
-            const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat || ''} ${card.linkTarget || ''}`.toLowerCase();
-            if (exclusionTags.some((tag) => hay.includes(tag))) return false;
-            if ((oneOnOne || forbidThird || focus === 'solo') && (card.linkTarget === 'cross' || owners.length > 1 || card.cat === 'world')) return false;
-            if (castSet.size && owners.some((owner) => !castSet.has(owner))) return false;
-            if (card.traitAxis && owners.some((owner) => recentBlocked.has(`${owner}|${card.traitAxis}`))) return false;
-            if (policy?.victimPerspectiveExcluded && passive.test(hay)) return false;
-            if (policy?.allowActiveSteal && policy?.victimPerspectiveExcluded && steal.test(hay) && !active.test(hay)) return false;
-            return true;
-        });
+        pool = filtered.filter((card) => passes(card, { ownerLens: false }));
     }
-    if (focus === 'solo') {
+    if (trueSolo) {
         const preferred = pool.filter((c) => ['solo', 'bond', 'daily'].includes(c.cat));
         if (preferred.length) pool = preferred;
         else pool = pool.filter((c) => c.cat !== 'world');
@@ -645,7 +642,7 @@ export function getEventCandidates(eventDeck, {
 }
 
 export function countUnusedByCategory(eventDeck, act) {
-    const counts = { main: 0, bond: 0, world: 0, daily: 0, solo: 0 };
+    const counts = { main: 0, bond: 0, world: 0, daily: 0, solo: 0, cross: 0 };
     for (const c of normalizeColdState({ eventDeck }).eventDeck) {
         if (!c.used && c.act.includes(act)) counts[c.cat]++;
     }
@@ -653,8 +650,8 @@ export function countUnusedByCategory(eventDeck, act) {
 }
 
 export function eventThresholds(focus = 'ensemble', threshold = 5) {
-    if (focus === 'solo') return { main: Math.min(threshold, 4), bond: threshold, world: 2, daily: threshold, solo: threshold };
-    return { main: threshold, bond: threshold, world: threshold, daily: threshold, solo: threshold };
+    if (focus === 'solo') return { main: Math.min(threshold, 4), bond: threshold, world: 2, daily: threshold, solo: threshold, cross: 2 };
+    return { main: threshold, bond: threshold, world: threshold, daily: threshold, solo: threshold, cross: threshold };
 }
 
 export function getEventDeficits(eventDeck, { act = 1, threshold = 5, focus = 'ensemble' } = {}) {
@@ -696,10 +693,13 @@ export function filterGeneratedEventCards(rawCards, { castNames = [], focus = nu
     const cast = new Set(Array.isArray(castNames) ? castNames : []);
     return (Array.isArray(rawCards) ? rawCards : []).map(normalizeEventCard).filter(Boolean).filter((card) => {
         if (cast.size && card.ownerChars.some((name) => !cast.has(name))) return false;
-        if (cast.size && requireAnchor) {
-            const anchored = card.ownerChars.length || card.traitAxis || card.linkTarget;
-            if (!anchored) return false;
-            if (focus === 'solo' && card.linkTarget === 'cross') return false;
+        if (cast.size) {
+            const trueSolo = focus === 'solo' || cast.size <= 1;
+            if (trueSolo && (card.linkTarget === 'cross' || card.cat === 'cross')) return false;
+            if (requireAnchor) {
+                const anchored = card.ownerChars.length || card.traitAxis || card.linkTarget;
+                if (!anchored) return false;
+            }
         }
         return true;
     });

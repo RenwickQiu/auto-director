@@ -26,7 +26,10 @@ export const STAGE_LABELS = Object.freeze({
 });
 
 export const THREAD_STAGES = ['plant', 'press', 'reveal'];
-export const EVENT_CATS = ['main', 'bond', 'world', 'daily', 'solo'];
+export const EVENT_CATS = ['main', 'bond', 'world', 'daily', 'solo', 'cross'];
+export const FATE_ROLL_MODES = ['left', 'main', 'solo', 'right', 'chaos', 'solo_self', 'solo_contrast'];
+export const FATE_KINDS = ['conflict', 'merge', 'expose', 'ripple'];
+export const FATE_ROLL_FIELDS = ['span', 'd6', 'mode', 'targetLineId', 'kind'];
 export const EVENT_TRAIT_AXES = ['coreDrive', 'flaw', 'contrast', 'tabooEdge', 'rel', 'memo', 'crossLine'];
 export const EVENT_INTENSITIES = ['low', 'mid', 'high'];
 export const DICE_DOMAINS = ['social', 'bond', 'escalate', 'external'];
@@ -504,6 +507,21 @@ function normalizeRoadmapLine(raw, index) {
     return { id, type, label, color: cleanString(raw.color, 16, type === 'main' ? '#e2a856' : ROADMAP_PALETTE[index % ROADMAP_PALETTE.length]) || '#e2a856' };
 }
 
+function normalizeFateRoll(raw) {
+    if (!isPlainObject(raw)) return null;
+    const span = clampInt(raw.span, 1, 4, 0);
+    const d6 = clampInt(raw.d6, 1, 6, 0);
+    if (!span || !d6) return null;
+    const mode = FATE_ROLL_MODES.includes(raw.mode) ? raw.mode : 'solo';
+    return {
+        span,
+        d6,
+        mode,
+        targetLineId: cleanString(raw.targetLineId, 32, ''),
+        kind: FATE_KINDS.includes(raw.kind) ? raw.kind : '',
+    };
+}
+
 function normalizeRoadmapNode(raw, index, lineIds) {
     if (!isPlainObject(raw)) return null;
     const sourceIds = Array.isArray(raw.fromNodeIds) ? raw.fromNodeIds : (Array.isArray(raw.from) ? raw.from : (raw.parentId ?? raw.parent ? [raw.parentId ?? raw.parent] : []));
@@ -516,7 +534,7 @@ function normalizeRoadmapNode(raw, index, lineIds) {
     let nodeLines = Array.isArray(raw.lineIds) ? raw.lineIds.map((x) => cleanString(x, 32, '')).filter(Boolean) : [];
     nodeLines = [...new Set(nodeLines)].filter((x) => lineIds.has(x));
     if (!nodeLines.length) nodeLines = ['main'];
-    return {
+    const node = {
         id,
         order: clampInt(raw.order, 1, 9999, index + 1),
         title: title || '未命名节点',
@@ -531,6 +549,10 @@ function normalizeRoadmapNode(raw, index, lineIds) {
         triggerHint: cleanString(raw.triggerHint, 80, ''),
         rippleReason: raw.stale === true ? cleanString(raw.rippleReason, 80, '') : '',
     };
+    if (raw.isPivot === true) node.isPivot = true;
+    const fateRoll = normalizeFateRoll(raw.fateRoll);
+    if (fateRoll) node.fateRoll = fateRoll;
+    return node;
 }
 
 function normalizeCrossLinks(rawLinks, nodesById) {
@@ -554,13 +576,16 @@ function normalizeCrossLinks(rawLinks, nodesById) {
         while (seenIds.has(id)) id = `${id}_${out.length + 1}`;
         seenIds.add(id);
         seenPairs.add(pair);
-        out.push({
+        const link = {
             id,
             fromId,
             toId,
             kind: cleanString(raw.kind, 24, 'cross') || 'cross',
             label: cleanString(raw.label, 24, ''),
-        });
+        };
+        const boundary = cleanString(raw.boundary, 24, '');
+        if (boundary) link.boundary = boundary;
+        out.push(link);
         if (out.length >= ROADMAP_LIMITS.crossLinks) break;
     }
     return out;

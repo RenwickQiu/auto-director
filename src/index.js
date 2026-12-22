@@ -20,6 +20,7 @@ import {
 import {
     buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
 } from './lore.js';
+import { advanceFateDice, rerollFateForNode } from './fate.js';
 import { diagnoseBagu } from './bagu.js';
 import { formatBaiBaiContext, baiBaiComplete } from './baibai.js';
 import { drawFallbackChoices, drawTemplate } from './templates.js';
@@ -903,6 +904,11 @@ export class AutoDirectorApp {
             this.maybeAutoRandomEvent({ turn: id });
         } catch (e) {
             logUnexpected('maybeAutoRandomEvent', e);
+        }
+        try {
+            this.applyFateDice({ initial: false, persist: false });
+        } catch (e) {
+            logUnexpected('applyFateDice', e);
         }
         if (this.chatId === chatId) {
             adapter.writeSnapshotAt(id, this.hot);
@@ -1878,6 +1884,11 @@ export class AutoDirectorApp {
         this.cold.storyBible = fb.storyBible;
         if (skeleton) this.cold.worldIndex = { text: skeleton.text, hash: skeleton.hash, chars: skeleton.chars, included: skeleton.included, filtered: skeleton.filtered };
         this.cold = normalizeColdState(this.cold);
+        try {
+            this.applyFateDice({ initial: true, persist: false });
+        } catch (e) {
+            logUnexpected('applyFateDice(fallback)', e);
+        }
         adapter.writeSnapshotAt(targetFloor, this.hot);
         adapter.writeChatCold(this.cold);
         void adapter.persistChat();
@@ -1967,6 +1978,11 @@ export class AutoDirectorApp {
         if (skeleton) this.cold.worldIndex = { text: skeleton.text, hash: skeleton.hash, chars: skeleton.chars, included: skeleton.included, filtered: skeleton.filtered };
         this.cold = normalizeColdState(this.cold);
         if (this.settings.showChoicesBar && this.hot.choices.length < LIMITS.choicesMin) this.seedChoicesInMemory();
+        try {
+            this.applyFateDice({ initial: !!initial, persist: false });
+        } catch (e) {
+            logUnexpected('applyFateDice(bootstrap)', e);
+        }
         adapter.writeSnapshotAt(targetFloor, this.hot);
         adapter.writeChatCold(this.cold);
         void adapter.persistChat();
@@ -2364,6 +2380,11 @@ export class AutoDirectorApp {
         this.cold = normalizeColdState(nextCold);
         this.syncCardFallbackToCold();
         this.wishDirty = false;
+        try {
+            this.applyFateDice({ initial: false, persist: false });
+        } catch (e) {
+            logUnexpected('applyFateDice(combined)', e);
+        }
         this.lastSnapshotFloor = ctx.floorId;
         adapter.writeSnapshotAt(ctx.floorId, this.hot);
         adapter.writeChatCold(this.cold);
@@ -2481,6 +2502,11 @@ export class AutoDirectorApp {
         }
         this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
         this.syncCardFallbackToCold();
+        try {
+            this.applyFateDice({ initial: false, persist: false });
+        } catch (e) {
+            logUnexpected('applyFateDice(replan)', e);
+        }
         adapter.writeSnapshotAt(ctx.floorId, this.hot);
         adapter.writeChatCold(this.cold);
         this.persistCardStore();
@@ -2653,6 +2679,42 @@ export class AutoDirectorApp {
             hot.roadmap = normalizeRoadmap(archived.roadmap);
         }
         return hot;
+    }
+
+    fateOptions(rng = Math.random) {
+        const policy = compileTastePolicy(this.cardTaste, this.settings.globalTaste);
+        const trueSolo = this.settings.castFocusMode === 'solo' || !this.hot.cast || Object.keys(this.hot.cast).length <= 1;
+        return {
+            rng, storyTone: this.settings.storyTone,
+            trueSolo, pureLove: !!policy.pureLoveMode,
+        };
+    }
+
+    applyFateDice({ initial = false, rng = Math.random, persist = false } = {}) {
+        if (!this.hot?.roadmap?.nodes?.length) return false;
+        const result = advanceFateDice(this.hot.roadmap, { ...this.fateOptions(rng), initial });
+        if (!result.changed) return false;
+        this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
+        if (persist) this.persistHot();
+        return true;
+    }
+
+    rerollFateDie(nodeId, { rng = Math.random } = {}) {
+        const node = this.hot.roadmap?.nodes?.find((n) => n.id === nodeId);
+        if (!node?.fateRoll) {
+            this.setStatus('这个站点当前没有可重骰的命运骰', 'warn');
+            return false;
+        }
+        const result = rerollFateForNode(this.hot.roadmap, nodeId, this.fateOptions(rng));
+        if (!result.ok) {
+            this.setStatus('命运骰重骰失败，原结果已保留', 'warn');
+            return false;
+        }
+        this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
+        this.persistHot();
+        this.emit();
+        this.setStatus(`已重骰命运骰：跨度${result.roll.span} · 方向已更新，下游已标记待重推`, 'ok');
+        return true;
     }
 
     roadmapUpdateDue({ profileReviewDue = false, driftDetected = false } = {}) {

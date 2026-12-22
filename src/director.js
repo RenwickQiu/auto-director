@@ -18,7 +18,15 @@ import { drawWeightedCue, drawIntimateVariation, drawFallbackChoices, templatesO
 import { DICE_DOMAIN_LABEL, DICE_OUTCOME_LABEL, DICE_OUTCOME_DIRECTIVE, evaluateChance, detectRiskCheck } from './dice.js';
 import {
     tastePromptBlock, profileReviewContextBlock, PROFILE_REVIEW_INSTRUCTIONS, PROFILE_REVIEW_SCHEMA_TEXT, mergeCustomFit, normalizeDeckTilt,
+    compileTastePolicy,
 } from './taste.js';
+
+function romanceBoundaryBlock(taste) {
+    const cardTaste = isPlainObject(taste?.cardTaste) ? taste.cardTaste : {};
+    const globalTaste = isPlainObject(taste?.globalTaste) ? taste.globalTaste : {};
+    const policy = compileTastePolicy(cardTaste, globalTaste);
+    return policy.pureLoveMode ? `【感情边界 romanceBoundary="pure_love"】${policy.romanceBoundaryNote}` : '';
+}
 
 /* ------------------------------------------------------------------ */
 /* Triple lock & abortable runner                                      */
@@ -318,6 +326,7 @@ export function buildSpineMessages({
         `【玩家称呼】${cleanString(playerName, 40, '玩家')}`,
         `【本次设定】${formatSettingsForDirector(settings)}；castFocus=${f}`,
         tastePromptBlock(taste || {}),
+        romanceBoundaryBlock(taste),
         profileContext ? profileReviewContextBlock(profileContext) : '',
         `【作者意图分析（先在心里答，再写进 JSON）① ${AUTHOR_INTENT_QUESTIONS[0]} ② ${AUTHOR_INTENT_QUESTIONS[1]} ③ ${AUTHOR_INTENT_QUESTIONS[2]}】`,
         settings.redlines.length ? `【红线（仅你可见，永远不得进入 choices/queue/offscreen）】\n${settings.redlines.map((r) => `- ${r}`).join('\n')}` : '【红线】无',
@@ -538,10 +547,12 @@ export function buildEventBatchMessages({ hot: hotRaw, cold: coldRaw, settings: 
     const f = focus || hot.castFocus || resolveCastFocus({ hot, settings });
     const deficits = getEventDeficits(cold.eventDeck, { act: hot.arc.act, focus: f });
     const targetCount = Math.max(4, Math.min(10, Number(count) || 10));
+    const trueSoloPrompt = f === 'solo' || Object.keys(hot.cast || {}).length <= 1;
     const sb = cold.storyBible;
     const prompt = [
         `【当前幕】第 ${hot.arc.act} 幕；focus=${f}；diceMode=${settings.diceMode}`,
         tastePromptBlock(taste || {}),
+        romanceBoundaryBlock(taste),
         baiBaiContext ? `【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}` : '',
         cold.deckTilt && (cold.deckTilt.cats?.length || cold.deckTilt.tags?.length || cold.deckTilt.note)
             ? `【近期牌堆偏好 deckTilt（多配这些类别/标签，仍以 solo 规则与非重复为先）】${JSON.stringify(cold.deckTilt)}`
@@ -551,11 +562,11 @@ export function buildEventBatchMessages({ hot: hotRaw, cold: coldRaw, settings: 
         `【当前主线】${hot.arc.l0}；终局：${hot.arc.endgame}`,
         `【可用角色（ownerChars 只能从这里选）】${Object.keys(hot.cast || {}).join('、') || '（无）'}`,
         `【牌堆缺口】${JSON.stringify(deficits)}`,
-        f === 'solo'
-            ? `【solo 规则】本次给 ${targetCount} 张牌：solo / bond / daily 为主，可给 1 张 main 作为角色自身困局，world 最多 1 张且不得是无关情敌/反派抢戏。`
-            : `【牌堆规则】本次给 ${targetCount} 张牌，均衡覆盖 main / bond / world / daily。`,
+        trueSoloPrompt
+            ? `【solo 规则】本次给 ${targetCount} 张牌：solo / bond / daily 为主，可给 1 张 main 作为角色自身困局，world 最多 1 张且不得是无关情敌/反派抢戏；不生成 cross 双角色牌。`
+            : `【牌堆规则】本次给 ${targetCount} 张牌，均衡覆盖 main / bond / world / daily / cross。cross 牌写双角色/多角色对撞，围绕阵营冲突、合作破局、性格反差、掩护助攻、撞破马甲或乌龙连累展开；即使感情基调是纯爱，也只写非感情向交汇，不得写第三者抢感情线、情敌撬墙角、出轨或拖沓三角误会。`,
         `【既有牌堆摘要】${cold.eventDeck.slice(-16).map((e) => `[${e.cat}][a${e.act.join(',')}] ${e.hook}`).join(' || ') || '空'}`,
-        `【输出】只输出 {"newEvents":[{"id":"e_唯一","cat":"main|bond|world|daily|solo","act":[1,2],"tags":[""],"hook":"单行事件种子","used":false}]}。不得重复既有 hook；不要输出其他字段。`,
+        `【输出】只输出 {"newEvents":[{"id":"e_唯一","cat":"main|bond|world|daily|solo|cross","act":[1,2],"tags":[""],"hook":"单行事件种子","used":false,"ownerChars":["角色名"],"traitAxis":"coreDrive|flaw|contrast|tabooEdge|rel|memo|crossLine","intensity":"low|mid|high","linkTarget":"main|cross|char:角色名"}]}。不得重复既有 hook；ownerChars 只能从可用角色中选；不要输出其他字段。`,
     ].join('\n\n');
     return { systemPrompt: `你是 AutoDirector 的牌堆补牌员。输出严格 JSON，不写解释。每个 hook 必须是一行可被后续剧情自然使用的事件种子，不写抽象情绪形容词。${JSON_ONLY}`, prompt };
 }
@@ -661,6 +672,7 @@ export function buildCombinedMessages({
     lines.push(`【作者意图（不可擅自背离；locked=${hot.arc.authorIntent.locked}）】\n${JSON.stringify(hot.arc.authorIntent)}`);
     const tasteBlock = taste ? tastePromptBlock(taste, { includeGlobal: true }) : '';
     if (tasteBlock) lines.push(tasteBlock);
+    lines.push(romanceBoundaryBlock(taste));
     if (baiBaiContext) {
         lines.push(`【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态；与 hot 冲突时以 hot 中已经落盘的行动状态和最近正文为准）】\n${baiBaiContext}`);
     }
@@ -761,6 +773,7 @@ export function buildReplanMessages({
     lines.push(`【档位】${formatSetupForCombined(settings, f)}；focus=${f}`);
     const tasteBlock = tastePromptBlock(taste || {});
     if (tasteBlock) lines.push(tasteBlock);
+    lines.push(romanceBoundaryBlock(taste));
     if (baiBaiContext) lines.push(`【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}`);
     if (profileContext) lines.push('【玩家口味画像上下文（抽象化使用；不得强改原卡题材或照搬上一张卡专名）】', profileReviewContextBlock({ ...profileContext, behaviorDigest: [] }));
     if (roadmapUpdateDue) lines.push(`【路线图更新 roadmapUpdateDue=true】请输出 roadmapForecast（替换未锁定的 forecast，保留 past/current/locked；fromNodeIds 表达交汇，order 拓扑递增，每角色线至少一个节点）。被否草稿：${JSON.stringify(cold.rejectedDrafts || [])}`);
@@ -1016,6 +1029,7 @@ export function buildRoadmapRerollMessages({
         `【候选 branchSeeds】\n${JSON.stringify(BRANCH_SEEDS)}`,
         `【最近正文】\n${cleanString(recentText, 6000, '') || '（无）'}`,
         tastePromptBlock(isPlainObject(taste?.cardTaste) || isPlainObject(taste?.globalTaste) ? taste : { cardTaste: taste || {} }),
+        romanceBoundaryBlock(taste),
         baiBaiContext ? `【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}` : '',
         `【输出】${mode === 'future' || mode === 'downstream' ? '{"seeds":[{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[]}],"crossLinks":[]}' : '{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[],"crossLinks":[]}'}`,
     ].filter(Boolean).join('\n\n');
@@ -1102,6 +1116,7 @@ export function buildDirectorChatMessages({ hot: hotRaw, cold: coldRaw, settings
     const lines = [];
     const tasteBlock = tastePromptBlock(taste || {});
     if (tasteBlock) lines.push(tasteBlock);
+    lines.push(romanceBoundaryBlock(taste));
     if (baiBaiContext) lines.push(`【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}`);
     lines.push(`【当前热快照（含底牌；仅导演私聊可见）】\n${JSON.stringify(hot)}`);
     const sb = cold.storyBible;

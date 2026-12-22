@@ -1367,7 +1367,12 @@ export function compileTastePolicy(cardRaw = {}, globalRaw = {}) {
     const activeSteal = prefer.some((i) => i.perspective === 'protagonist_active' && hasAny(i.tag, ['截胡', '抢人', '夺走', '绿帽', '第三者', '插足', 'NTR', 'ntr', '背叛']));
     const victimAvoid = avoid.some((i) => i.perspective === 'protagonist_passive' && hasAny(i.tag, ['绿', '苦主', '被绿', 'NTR', 'ntr', '受害者', '背叛', '戴绿']));
     const exclusionTags = tags(items, 'exclusions').concat(tags(avoid));
-    const oneOnOne = hasAny(tags(prefer).join('|'), ['纯爱', '1v1', '一对一', '双洁', '专一', '独宠', '独占']) || hasAny(exclusionTags.join('|'), ['多角', '后宫', '群像恋爱', 'NTR', 'ntr']);
+    const preferPureLove = hasAny(tags(prefer).join('|'), ['纯爱', '1v1', '一对一', '双洁', '专一', '独宠', '独占']);
+    const oneOnOne = preferPureLove || hasAny(exclusionTags.join('|'), ['多角', '后宫', '群像恋爱', 'NTR', 'ntr']);
+    const pureLoveMode = preferPureLove;
+    const romanceBoundaryNote = pureLoveMode
+        ? '纯爱边界：仅主线CP推进感情；其他角色可充分参与冲突、结盟、助攻、乌龙、旧账与利益博弈，严禁第三方暧昧、情敌撬墙角、移情、背德或拖沓三角误会。'
+        : '';
     const thirdPartyForbidden = victimAvoid || hasAny(exclusionTags.join('|'), ['绿帽', '被绿', 'NTR', 'ntr', '第三者', '出轨', '背叛']);
     const activePerspective = prefer.some((i) => i.perspective === 'protagonist_active')
         ? 'protagonist_active'
@@ -1388,6 +1393,9 @@ export function compileTastePolicy(cardRaw = {}, globalRaw = {}) {
         victimPerspectiveExcluded: victimAvoid,
         forbiddenThirdParty: thirdPartyForbidden,
         oneOnOne,
+        pureLoveMode,
+        romanceBoundary: pureLoveMode ? 'pure_love' : '',
+        romanceBoundaryNote,
         // explicit flags consumed by template/event/intimate code
         preferSlowBurn: hasAny(tags(prefer).join('|'), ['慢热', '拉扯', '克制', '暧昧', '试探', '日常']),
         preferDirect: hasAny(tags(prefer).join('|'), ['直球', '快速', '强攻', '主动', '强势']),

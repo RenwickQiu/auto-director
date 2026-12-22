@@ -8,9 +8,12 @@
 import * as adapter from './adapter.js';
 import { PREFERENCE_CATEGORIES, PREFERENCE_LABELS, PERSPECTIVE_LABELS } from './taste.js';
 import { DICE_DOMAIN_LABEL, outcomeLabel } from './dice.js';
+import {
+    fateKindLabel, fateModeLabel, fateRollSummary, findFateTargetNode, fateLineLabel,
+} from './fate.js';
 
 const ACT_LABELS = ['第一幕', '第二幕', '第三幕', '第四幕'];
-const CAT_LABELS = { main: '主线', bond: '羁绊', world: '外部', daily: '日常', solo: '单人' };
+const CAT_LABELS = { main: '主线', bond: '羁绊', world: '外部', daily: '日常', solo: '单人', cross: '交汇' };
 const OP_LABELS = { update: '修改', add: '新增', remove: '删除' };
 const ROADMAP_STATUS_LABELS = { past: '已发生', current: '进行中', forecast: '预测延伸' };
 const STORY_TONE_LABELS = { auto: '随原卡与学习自动匹配', daily: '日常', twist: '暗流反转', chaos: '高压混乱' };
@@ -484,6 +487,30 @@ class AutoDirectorUI {
         return `${header}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
     }
 
+    _fateVisualHtml(node, rm, lineById = {}) {
+        const fr = node?.fateRoll;
+        if (!fr) return '';
+        const target = findFateTargetNode(rm, node, fr.span);
+        const targetLabel = fr.targetLineId ? (fr.targetLineId === 'main' ? '主线' : lineById[fr.targetLineId]?.label || fateLineLabel(rm, fr.targetLineId)) : '';
+        const fateLink = (rm?.crossLinks || []).find((l) => l.id === `fd_${node.id}` || l.id.startsWith(`fd_${node.id}_`));
+        const spanBars = [1, 2, 3, 4].map((n) => `<span class="ad-fate-seg ${n === fr.span ? 'ad-is-on' : (n < fr.span ? 'ad-is-trail' : '')}"></span>`).join('');
+        const d6Bars = [1, 2, 3, 4, 5, 6].map((n) => `<span class="ad-fate-seg ad-fate-seg-d6 ${n === fr.d6 ? 'ad-is-on' : ''}"></span>`).join('');
+        const kindChips = fr.kind
+            ? ['conflict', 'merge', 'expose', 'ripple'].map((k) => `<span class="ad-fate-kind ${k === fr.kind ? 'ad-is-on' : ''}">${esc(fateKindLabel(k))}</span>`).join('')
+            : '<span class="ad-fate-kind ad-is-muted">独线行进</span>';
+        return `<div class="ad-fate-panel">
+            <div class="ad-fate-head">
+                <span class="ad-fate-title">命运骰</span>
+                <span class="ad-fate-summary">${esc(fateRollSummary(fr, { targetLineLabel: targetLabel }))}</span>
+                ${fateLink?.boundary === 'pure_love' ? '<span class="ad-fate-boundary">纯爱·非感情向交汇</span>' : ''}
+            </div>
+            <div class="ad-fate-row"><span class="ad-fate-label">跨度</span><span class="ad-fate-track">${spanBars}</span><span class="ad-fate-value">${fr.span} 站</span></div>
+            <div class="ad-fate-row"><span class="ad-fate-label">方向</span><span class="ad-fate-track ad-fate-track-d6">${d6Bars}</span><span class="ad-fate-value">${esc(fateModeLabel(fr.mode))}</span></div>
+            <div class="ad-fate-row"><span class="ad-fate-label">碰撞</span><span class="ad-fate-kinds">${kindChips}</span></div>
+            <div class="ad-fate-next">${target ? `下一关键站：${esc(target.title)}` : '地平线不足，等待下一次路线延伸'}</div>
+        </div>`;
+    }
+
     _roadmapTreeHtml(nodes, { statusLabel, lineById, blurFuture, filterLine = 'all', selectedId = null, crossLinks = [] }) {
         if (!Array.isArray(nodes) || !nodes.length) return '';
         const nodeW = 150, nodeH = 58, gapX = 16, gapY = 62, padX = 14, padY = 12;
@@ -548,14 +575,17 @@ class AutoDirectorUI {
             edges.push(`<path class="ad-tree-edge ${cls}${dim}" d="M ${x1} ${y1} C ${x1} ${y1 + gapY / 2}, ${x2} ${y2 - gapY / 2}, ${x2} ${y2}" ${marker ? 'marker-end="url(#ad-tree-arrow)"' : ''}><title>${esc(title || '关联')}</title></path>`);
         };
         for (const n of nodes) for (const fromId of n.fromNodeIds || []) addPath(fromId, n.id, 'ad-tree-link', '路线连接', false);
-        for (const link of crossLinks || []) addPath(link.fromId, link.toId, 'ad-tree-cross', link.label || '跨线关联', true);
+        for (const link of crossLinks || []) {
+            const title = `${link.label || '跨线关联'}${link.boundary === 'pure_love' ? ' · 纯爱·非感情向交汇' : ''}`;
+            addPath(link.fromId, link.toId, 'ad-tree-cross', title, true);
+        }
         const cards = nodes.map((n) => {
             const at = pos.get(n.id);
             if (!at) return '';
             const dots = (n.lineIds || []).map((id) => `<span class="ad-tree-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
             const status = statusLabel[n.status] || n.status || 'forecast';
             const open = this.local.roadmapOpenId === n.id;
-            const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : ''].filter(Boolean).join(' · ');
+            const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.isPivot ? '关键' : '', n.fateRoll ? `命运骰 ${n.fateRoll.span}·${n.fateRoll.d6}` : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : '', n.origin === 'fate_dice' ? '命运骰' : ''].filter(Boolean).join(' · ');
             return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''} ${dimMap.get(n.id) ? 'ad-tree-dim' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
                 <span class="ad-tree-top">${dots}<span class="ad-tree-title">${esc(n.title)}</span></span>
                 <span class="ad-tree-meta">${esc(meta)}</span>
@@ -619,8 +649,9 @@ class AutoDirectorUI {
                 ...downIds.map((d) => `<button type="button" class="ad-link-pill" data-ad-action="roadmap-jump" data-id="${esc(d.id)}">下游：${esc(d.title)}</button>`),
             ].join('');
             const staleDown = downIds.some((d) => d.status === 'forecast' && d.stale && !d.locked);
+            const fateAction = n.fateRoll ? `<button type="button" class="ad-mini" data-ad-action="reroll-fate-die" data-id="${esc(n.id)}">重骰命运骰</button>` : '';
             const actions = isPast
-                ? (isOpen && staleDown ? '<div class="ad-rm-actions"><button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button></div>' : '')
+                ? (isOpen && (staleDown || fateAction) ? `<div class="ad-rm-actions">${fateAction}${staleDown ? '<button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button>' : ''}</div>` : '')
                 : `<div class="ad-rm-actions">
                 ${isEditing ? `
                     <input type="text" class="ad-input" data-ad-field="roadmap-title" data-ad-focus="roadmap-title-${esc(n.id)}" data-ad-id="${esc(n.id)}" maxlength="30" value="${esc(this._fieldValue(`roadmap-title-${n.id}`, n.title))}" placeholder="节点标题">
@@ -629,6 +660,7 @@ class AutoDirectorUI {
                 ` : `
                     ${n.locked ? '' : `<button type="button" class="ad-mini" data-ad-action="roadmap-edit" data-id="${esc(n.id)}">编辑</button>`}
                     ${n.status === 'forecast' && !n.locked ? `<button type="button" class="ad-mini" data-ad-action="roadmap-reroll-node" data-id="${esc(n.id)}">重骰节点</button>` : ''}
+                    ${fateAction}
                     ${staleDown ? '<button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button>' : ''}
                     <button type="button" class="ad-mini" data-ad-action="roadmap-lock" data-id="${esc(n.id)}">${n.locked ? '解锁' : '锁定'}</button>
                     <button type="button" class="ad-mini" data-ad-action="roadmap-discuss" data-id="${esc(n.id)}">讨论调整</button>
@@ -639,11 +671,12 @@ class AutoDirectorUI {
                 <div class="ad-rm-body">
                     <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
                         <span class="ad-rm-title">${esc(n.title)}</span>
-                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                     </button>
                     ${fromLabel}
                     ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
                     <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(this._roadmapText(n, 'spoiler') || '尚未展开')}</p>
+                    ${this._fateVisualHtml(n, rm, lineById)}
                     ${isOpen ? actions : ''}
                 </div>
             </article>`;
@@ -1060,6 +1093,7 @@ class AutoDirectorUI {
                 this._renderDrawer();
                 break;
             case 'roadmap-reroll-node': this._run(c.rerollRoadmapStation(id)); break;
+            case 'reroll-fate-die': c.rerollFateDie(id); break;
             case 'roadmap-lock': c.toggleRoadmapNodeLock(id); break;
             case 'roadmap-discuss': {
                 const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);

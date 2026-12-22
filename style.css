@@ -2819,3 +2819,34 @@ input.ad-input {
     border-color: var(--ad-border-strong);
     color: var(--ad-text);
 }
+
+/* Fate dice — compact segmented visual roll, readable in both list and drawer. */
+.ad-fate-panel {
+    margin: 8px 0 6px;
+    padding: 9px 11px;
+    border: 1px solid color-mix(in srgb, var(--ad-accent, #e2a856) 38%, transparent);
+    border-radius: 10px;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--ad-accent, #e2a856) 10%, transparent), transparent 62%);
+    font-size: 11px;
+    line-height: 1.35;
+}
+.ad-fate-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; margin-bottom: 6px; }
+.ad-fate-title { font-weight: 700; letter-spacing: .08em; color: var(--ad-accent, #e2a856); }
+.ad-fate-summary { color: var(--ad-text, #e8e4dc); opacity: .9; }
+.ad-fate-boundary { padding: 1px 6px; border-radius: 999px; color: #c8b7ff; border: 1px solid rgba(200,183,255,.35); font-size: 10px; }
+.ad-fate-row { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.ad-fate-label { width: 30px; flex: none; opacity: .65; }
+.ad-fate-track { display: flex; gap: 3px; flex: 1; min-width: 0; }
+.ad-fate-track-d6 { gap: 2px; }
+.ad-fate-seg { flex: 1; height: 10px; border-radius: 3px; background: rgba(255,255,255,.12); box-shadow: inset 0 0 0 1px rgba(255,255,255,.05); transition: background .25s ease, box-shadow .25s ease; }
+.ad-fate-seg-d6 { height: 8px; border-radius: 999px; }
+.ad-fate-seg.ad-is-trail { background: rgba(226,168,86,.32); }
+.ad-fate-seg.ad-is-on { background: linear-gradient(90deg, #f0bb68, #ffe1a8); box-shadow: 0 0 10px rgba(240,187,104,.45); }
+.ad-fate-track-d6 .ad-fate-seg.ad-is-on { background: linear-gradient(90deg, #7aa8e8, #bda8ff); box-shadow: 0 0 10px rgba(122,168,232,.45); }
+.ad-fate-value { flex: none; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+.ad-fate-kinds { display: flex; flex: 1; flex-wrap: wrap; gap: 4px; }
+.ad-fate-kind { padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(255,255,255,.12); opacity: .5; font-size: 10px; }
+.ad-fate-kind.ad-is-on { opacity: 1; color: #f7dfad; border-color: rgba(247,223,173,.5); background: rgba(226,168,86,.12); }
+.ad-fate-kind.ad-is-muted { opacity: .65; }
+.ad-fate-next { margin-top: 6px; opacity: .72; font-size: 10px; }
+@media (prefers-reduced-motion: reduce) { .ad-fate-seg { transition: none; } }

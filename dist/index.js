@@ -1376,7 +1376,12 @@ const __ad_modules = {
         const activeSteal = prefer.some((i) => i.perspective === 'protagonist_active' && hasAny(i.tag, ['截胡', '抢人', '夺走', '绿帽', '第三者', '插足', 'NTR', 'ntr', '背叛']));
         const victimAvoid = avoid.some((i) => i.perspective === 'protagonist_passive' && hasAny(i.tag, ['绿', '苦主', '被绿', 'NTR', 'ntr', '受害者', '背叛', '戴绿']));
         const exclusionTags = tags(items, 'exclusions').concat(tags(avoid));
-        const oneOnOne = hasAny(tags(prefer).join('|'), ['纯爱', '1v1', '一对一', '双洁', '专一', '独宠', '独占']) || hasAny(exclusionTags.join('|'), ['多角', '后宫', '群像恋爱', 'NTR', 'ntr']);
+        const preferPureLove = hasAny(tags(prefer).join('|'), ['纯爱', '1v1', '一对一', '双洁', '专一', '独宠', '独占']);
+        const oneOnOne = preferPureLove || hasAny(exclusionTags.join('|'), ['多角', '后宫', '群像恋爱', 'NTR', 'ntr']);
+        const pureLoveMode = preferPureLove;
+        const romanceBoundaryNote = pureLoveMode
+            ? '纯爱边界：仅主线CP推进感情；其他角色可充分参与冲突、结盟、助攻、乌龙、旧账与利益博弈，严禁第三方暧昧、情敌撬墙角、移情、背德或拖沓三角误会。'
+            : '';
         const thirdPartyForbidden = victimAvoid || hasAny(exclusionTags.join('|'), ['绿帽', '被绿', 'NTR', 'ntr', '第三者', '出轨', '背叛']);
         const activePerspective = prefer.some((i) => i.perspective === 'protagonist_active')
             ? 'protagonist_active'
@@ -1397,6 +1402,9 @@ const __ad_modules = {
             victimPerspectiveExcluded: victimAvoid,
             forbiddenThirdParty: thirdPartyForbidden,
             oneOnOne,
+            pureLoveMode,
+            romanceBoundary: pureLoveMode ? 'pure_love' : '',
+            romanceBoundaryNote,
             // explicit flags consumed by template/event/intimate code
             preferSlowBurn: hasAny(tags(prefer).join('|'), ['慢热', '拉扯', '克制', '暧昧', '试探', '日常']),
             preferDirect: hasAny(tags(prefer).join('|'), ['直球', '快速', '强攻', '主动', '强势']),
@@ -1738,7 +1746,10 @@ const __ad_modules = {
     });
     
     const THREAD_STAGES = ['plant', 'press', 'reveal'];
-    const EVENT_CATS = ['main', 'bond', 'world', 'daily', 'solo'];
+    const EVENT_CATS = ['main', 'bond', 'world', 'daily', 'solo', 'cross'];
+    const FATE_ROLL_MODES = ['left', 'main', 'solo', 'right', 'chaos', 'solo_self', 'solo_contrast'];
+    const FATE_KINDS = ['conflict', 'merge', 'expose', 'ripple'];
+    const FATE_ROLL_FIELDS = ['span', 'd6', 'mode', 'targetLineId', 'kind'];
     const EVENT_TRAIT_AXES = ['coreDrive', 'flaw', 'contrast', 'tabooEdge', 'rel', 'memo', 'crossLine'];
     const EVENT_INTENSITIES = ['low', 'mid', 'high'];
     const DICE_DOMAINS = ['social', 'bond', 'escalate', 'external'];
@@ -2216,6 +2227,21 @@ const __ad_modules = {
         return { id, type, label, color: cleanString(raw.color, 16, type === 'main' ? '#e2a856' : ROADMAP_PALETTE[index % ROADMAP_PALETTE.length]) || '#e2a856' };
     }
     
+    function normalizeFateRoll(raw) {
+        if (!isPlainObject(raw)) return null;
+        const span = clampInt(raw.span, 1, 4, 0);
+        const d6 = clampInt(raw.d6, 1, 6, 0);
+        if (!span || !d6) return null;
+        const mode = FATE_ROLL_MODES.includes(raw.mode) ? raw.mode : 'solo';
+        return {
+            span,
+            d6,
+            mode,
+            targetLineId: cleanString(raw.targetLineId, 32, ''),
+            kind: FATE_KINDS.includes(raw.kind) ? raw.kind : '',
+        };
+    }
+    
     function normalizeRoadmapNode(raw, index, lineIds) {
         if (!isPlainObject(raw)) return null;
         const sourceIds = Array.isArray(raw.fromNodeIds) ? raw.fromNodeIds : (Array.isArray(raw.from) ? raw.from : (raw.parentId ?? raw.parent ? [raw.parentId ?? raw.parent] : []));
@@ -2228,7 +2254,7 @@ const __ad_modules = {
         let nodeLines = Array.isArray(raw.lineIds) ? raw.lineIds.map((x) => cleanString(x, 32, '')).filter(Boolean) : [];
         nodeLines = [...new Set(nodeLines)].filter((x) => lineIds.has(x));
         if (!nodeLines.length) nodeLines = ['main'];
-        return {
+        const node = {
             id,
             order: clampInt(raw.order, 1, 9999, index + 1),
             title: title || '未命名节点',
@@ -2243,6 +2269,10 @@ const __ad_modules = {
             triggerHint: cleanString(raw.triggerHint, 80, ''),
             rippleReason: raw.stale === true ? cleanString(raw.rippleReason, 80, '') : '',
         };
+        if (raw.isPivot === true) node.isPivot = true;
+        const fateRoll = normalizeFateRoll(raw.fateRoll);
+        if (fateRoll) node.fateRoll = fateRoll;
+        return node;
     }
     
     function normalizeCrossLinks(rawLinks, nodesById) {
@@ -2266,13 +2296,16 @@ const __ad_modules = {
             while (seenIds.has(id)) id = `${id}_${out.length + 1}`;
             seenIds.add(id);
             seenPairs.add(pair);
-            out.push({
+            const link = {
                 id,
                 fromId,
                 toId,
                 kind: cleanString(raw.kind, 24, 'cross') || 'cross',
                 label: cleanString(raw.label, 24, ''),
-            });
+            };
+            const boundary = cleanString(raw.boundary, 24, '');
+            if (boundary) link.boundary = boundary;
+            out.push(link);
             if (out.length >= ROADMAP_LIMITS.crossLinks) break;
         }
         return out;
@@ -3968,6 +4001,9 @@ const __ad_modules = {
     exports.STAGE_LABELS = STAGE_LABELS;
     exports.THREAD_STAGES = THREAD_STAGES;
     exports.EVENT_CATS = EVENT_CATS;
+    exports.FATE_ROLL_MODES = FATE_ROLL_MODES;
+    exports.FATE_KINDS = FATE_KINDS;
+    exports.FATE_ROLL_FIELDS = FATE_ROLL_FIELDS;
     exports.EVENT_TRAIT_AXES = EVENT_TRAIT_AXES;
     exports.EVENT_INTENSITIES = EVENT_INTENSITIES;
     exports.DICE_DOMAINS = DICE_DOMAINS;
@@ -5159,13 +5195,17 @@ const __ad_modules = {
         if (safeStyleRules.length) lines.push(`【文风偏好（正向）】${safeStyleRules.join('；')}`);
 
         // The compiled policy changes staging without exposing raw preference text.
-        if (tastePolicy?.forbiddenThirdParty || tastePolicy?.allowActiveSteal) {
+        if (tastePolicy?.pureLoveMode) {
+            const bits = [];
+            if (tastePolicy.allowActiveSteal) bits.push('竞争关系里让主角保持主动选择、主动推进权');
+            lines.push(`【互动边界】本次交互围绕差事立场与护短拌嘴展开，其他角色可充分参与冲突、合作、助攻与乌龙；感情线只留在主角与当前对象之间。${bits.length ? bits.join('；') + '。' : ''}`);
+        } else if (tastePolicy?.forbiddenThirdParty || tastePolicy?.allowActiveSteal) {
             const bits = [];
             if (tastePolicy.allowActiveSteal) bits.push('竞争关系里让主角保持主动选择、主动推进权，可以主动介入/截胡');
             if (tastePolicy.forbiddenThirdParty) bits.push('不把主角写成被绿、苦主或被动戴绿帽的一方');
             lines.push(`【关系站位】${bits.join('；')}。不要写成旁观受害者。`);
         }
-        if (tastePolicy?.oneOnOne && !tastePolicy.allowActiveSteal) lines.push('【关系焦点】张力集中在既定一对一关系，不引入无关第三者抢戏。');
+        if (tastePolicy?.oneOnOne && !tastePolicy.pureLoveMode && !tastePolicy.allowActiveSteal) lines.push('【关系焦点】张力集中在既定一对一关系，不引入无关第三者抢戏。');
         if (tastePolicy?.preferSlowBurn) lines.push('【节奏】偏慢热：先试探、拉扯、克制，再越过边界；不要跳关。');
 
         const bag = baguNote ? scrubWithTerms(baguNote, { hidden: [], hard: termsAll.hard }) : '';
@@ -5453,45 +5493,38 @@ const __ad_modules = {
             .filter((e) => e?.char && e?.axis).map((e) => `${e.char}|${e.axis}`));
         const oneOnOne = !!policy?.oneOnOne;
         const forbidThird = !!policy?.forbiddenThirdParty;
+        const pureLove = !!policy?.pureLoveMode || oneOnOne;
+        const trueSolo = focus === 'solo' || (castSet.size > 0 && castSet.size <= 1);
+        const allowSteal = !!(policy?.allowActiveSteal && policy?.victimPerspectiveExcluded);
         const passive = /(protagonist_victim|protagonist_passive|被绿|苦主|受害者|戴绿|被ntr|ntr被动|被动绿)/i;
         const steal = /(截胡|抢人|夺走|绿帽|第三者|插足|背叛|ntr)/i;
         const active = /(protagonist_active|主动截胡|主动抢|主动夺|主动介入|截胡|抢人|夺走)/i;
-
-        const filtered = cards.filter((c) => !c.used && c.act.includes(act) && !exclude.has(c.id));
-        let pool = filtered.filter((card) => {
+        const thirdPartyRomance = /(情敌|抢人|撬墙角|第三者|小三|暧昧|越界|出轨|移情|三角恋|三角虐恋|ntr|绿帽|被绿|戴绿|背叛)/i;
+        const passes = (card, { ownerLens = false } = {}) => {
             const owners = card.ownerChars || [];
             const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat || ''} ${card.linkTarget || ''}`.toLowerCase();
             if (exclusionTags.some((tag) => hay.includes(tag))) return false;
-            if ((oneOnOne || forbidThird || focus === 'solo') && card.linkTarget === 'cross') return false;
-            if ((oneOnOne || forbidThird || focus === 'solo') && owners.length > 1) return false;
-            if ((oneOnOne || forbidThird || focus === 'solo') && card.cat === 'world') return false;
+            // Only true single-character mode collapses cross-line interaction.
+            // Pure-love mode keeps multi-character conflict/ally/assist playable;
+            // its boundary is semantic (no third-party romance), not structural.
+            if (trueSolo && (card.linkTarget === 'cross' || card.cat === 'cross' || owners.length > 1 || card.cat === 'world')) return false;
             if (castSet.size && owners.some((owner) => !castSet.has(owner))) return false;
-            if (ownersWant.length && owners.length && !owners.some((owner) => ownersWant.includes(owner))) {
-                // A specific requested character can still see generic cards without
-                // owners, but cards explicitly owned by someone else are less relevant.
-                return false;
-            }
+            if (ownerLens && ownersWant.length && owners.length && !owners.some((owner) => ownersWant.includes(owner))) return false;
             if (recentBlocked.size && owners.some((owner) => recentBlocked.has(`${owner}|${card.traitAxis}`))) return false;
             if (policy?.victimPerspectiveExcluded && passive.test(hay)) return false;
-            if (policy?.allowActiveSteal && policy?.victimPerspectiveExcluded && steal.test(hay) && !active.test(hay)) return false;
+            if (allowSteal && steal.test(hay) && !active.test(hay)) return false;
+            if ((pureLove || forbidThird) && thirdPartyRomance.test(hay) && !allowSteal) return false;
             return true;
-        });
+        };
+
+        const filtered = cards.filter((c) => !c.used && c.act.includes(act) && !exclude.has(c.id));
+        let pool = filtered.filter((card) => passes(card, { ownerLens: true }));
         if (!pool.length) {
             // If an owner filter removed everything, retry without the owner lens so
             // a manual request still gets a safe generic card when available.
-            pool = filtered.filter((card) => {
-                const owners = card.ownerChars || [];
-                const hay = `${card.hook || ''} ${(card.tags || []).join(' ')} ${card.cat || ''} ${card.linkTarget || ''}`.toLowerCase();
-                if (exclusionTags.some((tag) => hay.includes(tag))) return false;
-                if ((oneOnOne || forbidThird || focus === 'solo') && (card.linkTarget === 'cross' || owners.length > 1 || card.cat === 'world')) return false;
-                if (castSet.size && owners.some((owner) => !castSet.has(owner))) return false;
-                if (card.traitAxis && owners.some((owner) => recentBlocked.has(`${owner}|${card.traitAxis}`))) return false;
-                if (policy?.victimPerspectiveExcluded && passive.test(hay)) return false;
-                if (policy?.allowActiveSteal && policy?.victimPerspectiveExcluded && steal.test(hay) && !active.test(hay)) return false;
-                return true;
-            });
+            pool = filtered.filter((card) => passes(card, { ownerLens: false }));
         }
-        if (focus === 'solo') {
+        if (trueSolo) {
             const preferred = pool.filter((c) => ['solo', 'bond', 'daily'].includes(c.cat));
             if (preferred.length) pool = preferred;
             else pool = pool.filter((c) => c.cat !== 'world');
@@ -5538,7 +5571,7 @@ const __ad_modules = {
     }
 
     function countUnusedByCategory(eventDeck, act) {
-        const counts = { main: 0, bond: 0, world: 0, daily: 0, solo: 0 };
+        const counts = { main: 0, bond: 0, world: 0, daily: 0, solo: 0, cross: 0 };
         for (const c of normalizeColdState({ eventDeck }).eventDeck) {
             if (!c.used && c.act.includes(act)) counts[c.cat]++;
         }
@@ -5546,8 +5579,8 @@ const __ad_modules = {
     }
 
     function eventThresholds(focus = 'ensemble', threshold = 5) {
-        if (focus === 'solo') return { main: Math.min(threshold, 4), bond: threshold, world: 2, daily: threshold, solo: threshold };
-        return { main: threshold, bond: threshold, world: threshold, daily: threshold, solo: threshold };
+        if (focus === 'solo') return { main: Math.min(threshold, 4), bond: threshold, world: 2, daily: threshold, solo: threshold, cross: 2 };
+        return { main: threshold, bond: threshold, world: threshold, daily: threshold, solo: threshold, cross: threshold };
     }
 
     function getEventDeficits(eventDeck, { act = 1, threshold = 5, focus = 'ensemble' } = {}) {
@@ -5589,10 +5622,13 @@ const __ad_modules = {
         const cast = new Set(Array.isArray(castNames) ? castNames : []);
         return (Array.isArray(rawCards) ? rawCards : []).map(normalizeEventCard).filter(Boolean).filter((card) => {
             if (cast.size && card.ownerChars.some((name) => !cast.has(name))) return false;
-            if (cast.size && requireAnchor) {
-                const anchored = card.ownerChars.length || card.traitAxis || card.linkTarget;
-                if (!anchored) return false;
-                if (focus === 'solo' && card.linkTarget === 'cross') return false;
+            if (cast.size) {
+                const trueSolo = focus === 'solo' || cast.size <= 1;
+                if (trueSolo && (card.linkTarget === 'cross' || card.cat === 'cross')) return false;
+                if (requireAnchor) {
+                    const anchored = card.ownerChars.length || card.traitAxis || card.linkTarget;
+                    if (!anchored) return false;
+                }
             }
             return true;
         });
@@ -6324,7 +6360,14 @@ const __ad_modules = {
     const { applyDirectorResponse, sanitizeChoices, sanitizePendingCheck, sanitizeActorCue, collectSensitiveTerms, buildTemplateVars, getEventCandidates, getEventDeficits, pickActor, resolveCastFocus, evaluateIntimateRest, applyL1Reroll, buildActorPrompt, filterGeneratedEventCards } = __require("engine.js");
     const { drawWeightedCue, drawIntimateVariation, drawFallbackChoices, templatesOf, BRANCH_SEEDS } = __require("templates.js");
     const { DICE_DOMAIN_LABEL, DICE_OUTCOME_LABEL, DICE_OUTCOME_DIRECTIVE, evaluateChance, detectRiskCheck } = __require("dice.js");
-    const { tastePromptBlock, profileReviewContextBlock, PROFILE_REVIEW_INSTRUCTIONS, PROFILE_REVIEW_SCHEMA_TEXT, mergeCustomFit, normalizeDeckTilt } = __require("taste.js");
+    const { tastePromptBlock, profileReviewContextBlock, PROFILE_REVIEW_INSTRUCTIONS, PROFILE_REVIEW_SCHEMA_TEXT, mergeCustomFit, normalizeDeckTilt, compileTastePolicy } = __require("taste.js");
+    
+    function romanceBoundaryBlock(taste) {
+        const cardTaste = isPlainObject(taste?.cardTaste) ? taste.cardTaste : {};
+        const globalTaste = isPlainObject(taste?.globalTaste) ? taste.globalTaste : {};
+        const policy = compileTastePolicy(cardTaste, globalTaste);
+        return policy.pureLoveMode ? `【感情边界 romanceBoundary="pure_love"】${policy.romanceBoundaryNote}` : '';
+    }
     
     /* ------------------------------------------------------------------ */
     /* Triple lock & abortable runner                                      */
@@ -6624,6 +6667,7 @@ const __ad_modules = {
             `【玩家称呼】${cleanString(playerName, 40, '玩家')}`,
             `【本次设定】${formatSettingsForDirector(settings)}；castFocus=${f}`,
             tastePromptBlock(taste || {}),
+            romanceBoundaryBlock(taste),
             profileContext ? profileReviewContextBlock(profileContext) : '',
             `【作者意图分析（先在心里答，再写进 JSON）① ${AUTHOR_INTENT_QUESTIONS[0]} ② ${AUTHOR_INTENT_QUESTIONS[1]} ③ ${AUTHOR_INTENT_QUESTIONS[2]}】`,
             settings.redlines.length ? `【红线（仅你可见，永远不得进入 choices/queue/offscreen）】\n${settings.redlines.map((r) => `- ${r}`).join('\n')}` : '【红线】无',
@@ -6844,10 +6888,12 @@ const __ad_modules = {
         const f = focus || hot.castFocus || resolveCastFocus({ hot, settings });
         const deficits = getEventDeficits(cold.eventDeck, { act: hot.arc.act, focus: f });
         const targetCount = Math.max(4, Math.min(10, Number(count) || 10));
+        const trueSoloPrompt = f === 'solo' || Object.keys(hot.cast || {}).length <= 1;
         const sb = cold.storyBible;
         const prompt = [
             `【当前幕】第 ${hot.arc.act} 幕；focus=${f}；diceMode=${settings.diceMode}`,
             tastePromptBlock(taste || {}),
+            romanceBoundaryBlock(taste),
             baiBaiContext ? `【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}` : '',
             cold.deckTilt && (cold.deckTilt.cats?.length || cold.deckTilt.tags?.length || cold.deckTilt.note)
                 ? `【近期牌堆偏好 deckTilt（多配这些类别/标签，仍以 solo 规则与非重复为先）】${JSON.stringify(cold.deckTilt)}`
@@ -6857,11 +6903,11 @@ const __ad_modules = {
             `【当前主线】${hot.arc.l0}；终局：${hot.arc.endgame}`,
             `【可用角色（ownerChars 只能从这里选）】${Object.keys(hot.cast || {}).join('、') || '（无）'}`,
             `【牌堆缺口】${JSON.stringify(deficits)}`,
-            f === 'solo'
-                ? `【solo 规则】本次给 ${targetCount} 张牌：solo / bond / daily 为主，可给 1 张 main 作为角色自身困局，world 最多 1 张且不得是无关情敌/反派抢戏。`
-                : `【牌堆规则】本次给 ${targetCount} 张牌，均衡覆盖 main / bond / world / daily。`,
+            trueSoloPrompt
+                ? `【solo 规则】本次给 ${targetCount} 张牌：solo / bond / daily 为主，可给 1 张 main 作为角色自身困局，world 最多 1 张且不得是无关情敌/反派抢戏；不生成 cross 双角色牌。`
+                : `【牌堆规则】本次给 ${targetCount} 张牌，均衡覆盖 main / bond / world / daily / cross。cross 牌写双角色/多角色对撞，围绕阵营冲突、合作破局、性格反差、掩护助攻、撞破马甲或乌龙连累展开；即使感情基调是纯爱，也只写非感情向交汇，不得写第三者抢感情线、情敌撬墙角、出轨或拖沓三角误会。`,
             `【既有牌堆摘要】${cold.eventDeck.slice(-16).map((e) => `[${e.cat}][a${e.act.join(',')}] ${e.hook}`).join(' || ') || '空'}`,
-            `【输出】只输出 {"newEvents":[{"id":"e_唯一","cat":"main|bond|world|daily|solo","act":[1,2],"tags":[""],"hook":"单行事件种子","used":false}]}。不得重复既有 hook；不要输出其他字段。`,
+            `【输出】只输出 {"newEvents":[{"id":"e_唯一","cat":"main|bond|world|daily|solo|cross","act":[1,2],"tags":[""],"hook":"单行事件种子","used":false,"ownerChars":["角色名"],"traitAxis":"coreDrive|flaw|contrast|tabooEdge|rel|memo|crossLine","intensity":"low|mid|high","linkTarget":"main|cross|char:角色名"}]}。不得重复既有 hook；ownerChars 只能从可用角色中选；不要输出其他字段。`,
         ].join('\n\n');
         return { systemPrompt: `你是 AutoDirector 的牌堆补牌员。输出严格 JSON，不写解释。每个 hook 必须是一行可被后续剧情自然使用的事件种子，不写抽象情绪形容词。${JSON_ONLY}`, prompt };
     }
@@ -6967,6 +7013,7 @@ const __ad_modules = {
         lines.push(`【作者意图（不可擅自背离；locked=${hot.arc.authorIntent.locked}）】\n${JSON.stringify(hot.arc.authorIntent)}`);
         const tasteBlock = taste ? tastePromptBlock(taste, { includeGlobal: true }) : '';
         if (tasteBlock) lines.push(tasteBlock);
+        lines.push(romanceBoundaryBlock(taste));
         if (baiBaiContext) {
             lines.push(`【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态；与 hot 冲突时以 hot 中已经落盘的行动状态和最近正文为准）】\n${baiBaiContext}`);
         }
@@ -7067,6 +7114,7 @@ const __ad_modules = {
         lines.push(`【档位】${formatSetupForCombined(settings, f)}；focus=${f}`);
         const tasteBlock = tastePromptBlock(taste || {});
         if (tasteBlock) lines.push(tasteBlock);
+        lines.push(romanceBoundaryBlock(taste));
         if (baiBaiContext) lines.push(`【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}`);
         if (profileContext) lines.push('【玩家口味画像上下文（抽象化使用；不得强改原卡题材或照搬上一张卡专名）】', profileReviewContextBlock({ ...profileContext, behaviorDigest: [] }));
         if (roadmapUpdateDue) lines.push(`【路线图更新 roadmapUpdateDue=true】请输出 roadmapForecast（替换未锁定的 forecast，保留 past/current/locked；fromNodeIds 表达交汇，order 拓扑递增，每角色线至少一个节点）。被否草稿：${JSON.stringify(cold.rejectedDrafts || [])}`);
@@ -7322,6 +7370,7 @@ const __ad_modules = {
             `【候选 branchSeeds】\n${JSON.stringify(BRANCH_SEEDS)}`,
             `【最近正文】\n${cleanString(recentText, 6000, '') || '（无）'}`,
             tastePromptBlock(isPlainObject(taste?.cardTaste) || isPlainObject(taste?.globalTaste) ? taste : { cardTaste: taste || {} }),
+            romanceBoundaryBlock(taste),
             baiBaiContext ? `【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}` : '',
             `【输出】${mode === 'future' || mode === 'downstream' ? '{"seeds":[{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[]}],"crossLinks":[]}' : '{"branchSeed":"","title":"","spoiler":"","lineIds":[],"fromNodeIds":[],"crossLinks":[]}'}`,
         ].filter(Boolean).join('\n\n');
@@ -7408,6 +7457,7 @@ const __ad_modules = {
         const lines = [];
         const tasteBlock = tastePromptBlock(taste || {});
         if (tasteBlock) lines.push(tasteBlock);
+        lines.push(romanceBoundaryBlock(taste));
         if (baiBaiContext) lines.push(`【柏宝书已整理数据（只读参考；避免重复总结同样的历史/状态）】\n${baiBaiContext}`);
         lines.push(`【当前热快照（含底牌；仅导演私聊可见）】\n${JSON.stringify(hot)}`);
         const sb = cold.storyBible;
@@ -7733,6 +7783,390 @@ const __ad_modules = {
     exports.BAGU_NOTES = BAGU_NOTES;
     exports.BAGU_THRESHOLDS = BAGU_THRESHOLDS;
     exports.BAGU_PATTERNS = BAGU_PATTERNS;
+  },
+  "fate.js": function(module, exports, __require) {
+    "use strict";
+    /**
+     * AutoDirector fate dice — pure JS, deterministic RNG friendly.
+     *
+     * A character line has at most one "pending" downstream pivot. When a line
+     * enters a pivot node, two compact dice choose (span, direction, collision
+     * kind). The result lives on the pivot node as `fateRoll`; the selected target
+     * node gets `isPivot: true` and, for cross-line results, placeholder lineIds
+     * and a crossLink. No LLM call is made here.
+     */
+    const { normalizeRoadmap, cleanString } = __require("schema.js");
+
+    const FATE_MODE_LABELS = Object.freeze({
+        left: '左邻泳道',
+        main: '并入主线',
+        solo: '独线深化',
+        right: '右邻泳道',
+        chaos: '全图盲抽',
+        solo_self: '自身旧账',
+        solo_contrast: '性格反差',
+    });
+    const FATE_KIND_LABELS = Object.freeze({
+        conflict: '正面冲突',
+        merge: '被迫合流',
+        expose: '撞破底牌',
+        ripple: '余波反噬',
+    });
+    const CROSS_MODES = new Set(['left', 'main', 'right', 'chaos']);
+
+    function isCrossFateMode(mode) {
+        return CROSS_MODES.has(mode);
+    }
+
+    function fateModeLabel(mode) {
+        return FATE_MODE_LABELS[mode] || '独线深化';
+    }
+
+    function fateKindLabel(kind) {
+        return FATE_KIND_LABELS[kind] || '未知碰撞';
+    }
+
+    function clampRng(v) {
+        return Math.min(0.999999, Math.max(0, Number(v) || 0));
+    }
+
+    function weightedPick(rng, entries) {
+        const total = entries.reduce((sum, [, w]) => sum + w, 0);
+        let roll = clampRng(rng()) * total;
+        for (const [value, weight] of entries) {
+            roll -= weight;
+            if (roll < 0) return value;
+        }
+        return entries[entries.length - 1][0];
+    }
+
+    function fateCharLines(roadmap) {
+        const rm = roadmap && typeof roadmap === 'object' ? roadmap : {};
+        return (Array.isArray(rm.lines) ? rm.lines : []).filter((l) => l?.type === 'char');
+    }
+
+    function fateLineIdForSource(roadmap, node) {
+        if (!node) return '';
+        const charLines = fateCharLines(roadmap);
+        const ids = new Set(charLines.map((l) => l.id));
+        return (node.lineIds || []).find((id) => ids.has(id)) || '';
+    }
+
+    function fateLineNodes(roadmap, lineId) {
+        if (!lineId) return [];
+        return (roadmap?.nodes || []).filter((n) => (n.lineIds || []).includes(lineId))
+            .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+    }
+
+    function fateLineLabel(roadmap, lineId) {
+        if (lineId === 'main') return '主线';
+        return (roadmap?.lines || []).find((l) => l.id === lineId)?.label || cleanString(lineId || '', 24, '') || '未知线';
+    }
+
+    /**
+     * Count `span` stations forward on the source character line; locked stations
+     * are skipped until an unlocked forecast station is found. Returns null when
+     * the horizon is too short (caller shows "待延伸").
+     */
+    function findFateTargetNode(roadmap, source, span) {
+        if (!source) return null;
+        const lineId = fateLineIdForSource(roadmap, source);
+        if (!lineId) return null;
+        const downstream = fateLineNodes(roadmap, lineId).filter((n) => n.order > source.order);
+        let index = Math.max(0, (Number(span) || 1) - 1);
+        while (index < downstream.length) {
+            const node = downstream[index];
+            if (node.status === 'forecast' && !node.locked) return node;
+            index++;
+        }
+        return null;
+    }
+
+    function fatePendingForLine(roadmap, lineId) {
+        const nodes = fateLineNodes(roadmap, lineId);
+        for (const source of nodes) {
+            if (!source.fateRoll) continue;
+            const target = findFateTargetNode(roadmap, source, source.fateRoll.span);
+            if (!target) return { pending: true, extension: true, sourceId: source.id };
+            if (target.status === 'forecast') return { pending: true, extension: false, sourceId: source.id, targetNodeId: target.id };
+        }
+        return { pending: false, extension: false };
+    }
+
+    function rollFateSpan(rng, storyTone = 'auto') {
+        const weights = {
+            daily: [[1, 1], [2, 1], [3, 2], [4, 2]],
+            twist: [[1, 1], [2, 2], [3, 2], [4, 1]],
+            chaos: [[1, 2], [2, 2], [3, 1], [4, 1]],
+            auto: [[1, 1], [2, 1], [3, 1], [4, 1]],
+        }[storyTone] || [[1, 1], [2, 1], [3, 1], [4, 1]];
+        return weightedPick(rng, weights);
+    }
+
+    function rollFateD6(rng, weights = null) {
+        const w = { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, ...(weights || {}) };
+        return weightedPick(rng, [1, 2, 3, 4, 5, 6].map((n) => [n, Math.max(0, Number(w[n]) || 0)]));
+    }
+
+    function rollFateKind(rng) {
+        return weightedPick(rng, [['conflict', 1], ['merge', 1], ['expose', 1], ['ripple', 1]]);
+    }
+
+    function lastCrossOrderForLine(roadmap, currentNodeId, currentLineId, otherLineId) {
+        let last = 0;
+        const currentIds = new Set(fateLineNodes(roadmap, currentLineId).map((n) => n.id));
+        const otherIds = new Set(fateLineNodes(roadmap, otherLineId).map((n) => n.id));
+        for (const n of roadmap?.nodes || []) {
+            if (currentIds.has(n.id) && n.fateRoll?.targetLineId === otherLineId) last = Math.max(last, Number(n.order) || 0);
+        }
+        for (const link of roadmap?.crossLinks || []) {
+            if ((currentIds.has(link.fromId) && otherIds.has(link.toId)) || (currentIds.has(link.toId) && otherIds.has(link.fromId))) {
+                const a = roadmap.nodes.find((n) => n.id === link.fromId);
+                const b = roadmap.nodes.find((n) => n.id === link.toId);
+                last = Math.max(last, Number(a?.order) || 0, Number(b?.order) || 0);
+            }
+        }
+        return last;
+    }
+
+    function leastRecentOtherLine(roadmap, lineId) {
+        const others = fateCharLines(roadmap).filter((l) => l.id !== lineId);
+        if (!others.length) return '';
+        let best = others[0];
+        let bestOrder = lastCrossOrderForLine(roadmap, null, lineId, best.id);
+        for (const line of others.slice(1)) {
+            const order = lastCrossOrderForLine(roadmap, null, lineId, line.id);
+            if (order < bestOrder) {
+                best = line;
+                bestOrder = order;
+            }
+        }
+        return best.id;
+    }
+
+    function d6WeightsForHistory(roadmap, lineId, sourceOrder) {
+        const history = fateLineNodes(roadmap, lineId).filter((n) => n.fateRoll && n.order < sourceOrder)
+            .sort((a, b) => a.order - b.order);
+        const lastTwo = history.slice(-2);
+        if (lastTwo.length < 2) return null;
+        const modes = lastTwo.map((n) => n.fateRoll.mode);
+        if (modes.every((m) => isCrossFateMode(m))) return { 3: 2, 4: 2 }; // 2 consecutive crossovers -> boost solo
+        if (modes.every((m) => !isCrossFateMode(m))) return { 1: 2, 2: 2, 5: 2, 6: 2 }; // 2 consecutive solos -> boost cross
+        return null;
+    }
+
+    function resolveDirection(roadmap, source, d6, trueSolo) {
+        const lineId = fateLineIdForSource(roadmap, source);
+        const charLines = fateCharLines(roadmap);
+        const index = charLines.findIndex((l) => l.id === lineId);
+        if (trueSolo) {
+            if (d6 === 1 || d6 === 2) return { mode: 'main', targetLineId: 'main' };
+            if (d6 === 5) return { mode: 'solo_self', targetLineId: '' };
+            if (d6 === 6) return { mode: 'solo_contrast', targetLineId: '' };
+            return { mode: 'solo', targetLineId: '' };
+        }
+        if (d6 === 1) return { mode: 'left', targetLineId: index > 0 ? charLines[index - 1].id : 'main' };
+        if (d6 === 2) return { mode: 'main', targetLineId: 'main' };
+        if (d6 === 5) {
+            if (charLines.length > 1) return { mode: 'right', targetLineId: charLines[(index + 1) % charLines.length].id };
+            return { mode: 'main', targetLineId: 'main' };
+        }
+        if (d6 === 6) {
+            const targetLineId = leastRecentOtherLine(roadmap, lineId);
+            return targetLineId ? { mode: 'chaos', targetLineId } : { mode: 'main', targetLineId: 'main' };
+        }
+        return { mode: 'solo', targetLineId: '' };
+    }
+
+    function ensureFateCrossLink(rm, source, pureLove) {
+        const fr = source.fateRoll;
+        if (!fr || !isCrossFateMode(fr.mode) || !fr.targetLineId) return rm;
+        const target = findFateTargetNode(rm, source, fr.span);
+        if (!target) return rm;
+        const sourceLine = fateLineIdForSource(rm, source);
+        if (!fr.targetLineId || fr.targetLineId === sourceLine) return rm;
+        const nodes = rm.nodes.map((n) => {
+            if (n.id !== target.id) return n;
+            const lineIds = [...new Set([...(n.lineIds || []), fr.targetLineId])];
+            return { ...n, isPivot: true, origin: 'fate_dice', lineIds };
+        });
+        let next = normalizeRoadmap({ ...rm, nodes });
+        const linkId = `fd_${source.id}`;
+        if (next.crossLinks.some((l) => l.id === linkId || l.id.startsWith(`${linkId}_`))) return next;
+        const targetLineNodes = fateLineNodes(next, fr.targetLineId).filter((n) => n.id !== target.id);
+        if (!targetLineNodes.length) return next;
+        const peer = [...targetLineNodes].sort((a, b) => {
+            const da = Math.abs((Number(a.order) || 0) - (Number(target.order) || 0));
+            const db = Math.abs((Number(b.order) || 0) - (Number(target.order) || 0));
+            return da - db || (Number(a.order) || 0) - (Number(b.order) || 0);
+        })[0];
+        const fromId = peer.order < target.order ? peer.id : target.id;
+        const toId = peer.order < target.order ? target.id : peer.id;
+        const label = `命运骰 · 跨度${fr.span} · ${fateKindLabel(fr.kind)} × ${fateLineLabel(next, fr.targetLineId)}`;
+        const link = {
+            id: linkId, fromId, toId, kind: fr.kind || 'ripple', label,
+            boundary: pureLove ? 'pure_love' : '',
+        };
+        next = normalizeRoadmap({ ...next, crossLinks: [...next.crossLinks, link] });
+        return next;
+    }
+
+    function applyFateTargets(rm, pureLove) {
+        let next = rm;
+        for (const source of rm.nodes.filter((n) => n.fateRoll)) {
+            next = ensureFateCrossLink(next, next.nodes.find((n) => n.id === source.id) || source, pureLove);
+        }
+        return next;
+    }
+
+    function rollForNode(rmInput, nodeId, opts = {}) {
+        let rm = normalizeRoadmap(rmInput);
+        const source = rm.nodes.find((n) => n.id === nodeId);
+        if (!source) return { ok: false, roadmap: rm, reason: 'missing-node' };
+        const lineId = fateLineIdForSource(rm, source);
+        if (!lineId) return { ok: false, roadmap: rm, reason: 'missing-char-line' };
+        const storyTone = ['daily', 'twist', 'chaos', 'auto'].includes(opts.storyTone) ? opts.storyTone : 'auto';
+        const trueSolo = !!opts.trueSolo;
+        const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+        const weights = d6WeightsForHistory(rm, lineId, source.order);
+        const span = rollFateSpan(rng, storyTone);
+        const d6 = rollFateD6(rng, weights);
+        const direction = resolveDirection(rm, source, d6, trueSolo);
+        const kind = direction.targetLineId && isCrossFateMode(direction.mode) ? rollFateKind(rng) : '';
+        const fateRoll = { span, d6, mode: direction.mode, targetLineId: direction.targetLineId || '', kind };
+        const nodes = rm.nodes.map((n) => (n.id === source.id ? { ...n, isPivot: true, fateRoll } : n));
+        let next = normalizeRoadmap({ ...rm, nodes });
+        const target = findFateTargetNode(next, next.nodes.find((n) => n.id === source.id), span);
+        if (target) {
+            const targetNodes = next.nodes.map((n) => (n.id === target.id ? {
+                ...n, isPivot: true,
+                ...(direction.targetLineId && isCrossFateMode(direction.mode) ? { origin: 'fate_dice' } : {}),
+            } : n));
+            next = normalizeRoadmap({ ...next, nodes: targetNodes });
+            next = ensureFateCrossLink(next, next.nodes.find((n) => n.id === source.id), !!opts.pureLove);
+        }
+        return { ok: true, roadmap: next, roll: fateRoll, targetNodeId: target?.id || null, lineId };
+    }
+
+    function rollFateForNode(roadmap, nodeId, opts = {}) {
+        return rollForNode(roadmap, nodeId, opts);
+    }
+
+    function startPivotForLine(rm, lineId) {
+        const nodes = fateLineNodes(rm, lineId);
+        return [...nodes].reverse().find((n) => n.status === 'current')
+            || [...nodes].reverse().find((n) => n.status === 'past')
+            || nodes.find((n) => n.status === 'forecast')
+            || null;
+    }
+
+    /**
+     * Reconcile and advance fate dice. `initial` pre-rolls one starting pivot per
+     * expanded character line. Otherwise only a current/past pivot with no pending
+     * downstream target rolls. Never rolls more than one pending target per line.
+     */
+    function advanceFateDice(roadmap, opts = {}) {
+        let rm = normalizeRoadmap(roadmap);
+        const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+        const pureLove = !!opts.pureLove;
+        const trueSolo = !!opts.trueSolo;
+        const rolled = [];
+        let changed = false;
+        const beforeReconcile = JSON.stringify(rm);
+        rm = applyFateTargets(rm, pureLove);
+        if (JSON.stringify(rm) !== beforeReconcile) changed = true;
+        for (const line of fateCharLines(rm)) {
+            const pending = fatePendingForLine(rm, line.id);
+            if (pending.pending) continue;
+            let pivot = [...fateLineNodes(rm, line.id)]
+                .filter((n) => n.isPivot && (n.status === 'current' || n.status === 'past') && !n.fateRoll)
+                .sort((a, b) => b.order - a.order)[0] || null;
+            if (!pivot && opts.initial && !fateLineNodes(rm, line.id).some((n) => n.fateRoll)) {
+                pivot = startPivotForLine(rm, line.id);
+            }
+            if (!pivot) continue;
+            if (!pivot.isPivot) {
+                rm = normalizeRoadmap({ ...rm, nodes: rm.nodes.map((n) => (n.id === pivot.id ? { ...n, isPivot: true } : n)) });
+            }
+            const res = rollForNode(rm, pivot.id, { ...opts, rng, pureLove, trueSolo });
+            if (res.ok) {
+                rm = res.roadmap;
+                changed = true;
+                rolled.push({ nodeId: pivot.id, lineId: line.id, roll: res.roll, targetNodeId: res.targetNodeId });
+            }
+        }
+        return { roadmap: rm, changed, rolled };
+    }
+
+    function markDownstreamStale(rm, sourceId, reason, extraIds = []) {
+        const nodes = rm.nodes;
+        const byId = new Map(nodes.map((n) => [n.id, n]));
+        const forward = new Map(nodes.map((n) => [n.id, new Set()]));
+        for (const n of nodes) for (const fromId of n.fromNodeIds || []) {
+            if (forward.has(fromId) && byId.has(n.id)) forward.get(fromId).add(n.id);
+        }
+        for (const link of rm.crossLinks || []) {
+            if (forward.has(link.fromId) && byId.has(link.toId)) forward.get(link.fromId).add(link.toId);
+        }
+        const queue = [sourceId];
+        const seen = new Set([sourceId]);
+        while (queue.length) {
+            const id = queue.shift();
+            for (const next of forward.get(id) || []) {
+                if (seen.has(next)) continue;
+                seen.add(next);
+                queue.push(next);
+            }
+        }
+        for (const id of extraIds) if (id) seen.add(id);
+        const nextNodes = nodes.map((n) => {
+            if (!seen.has(n.id) || n.id === sourceId) return n;
+            if (n.status !== 'forecast' || n.locked) return n;
+            return { ...n, stale: true, rippleReason: reason };
+        });
+        return normalizeRoadmap({ ...rm, nodes: nextNodes });
+    }
+
+    function rerollFateForNode(roadmap, nodeId, opts = {}) {
+        let rm = normalizeRoadmap(roadmap);
+        const source = rm.nodes.find((n) => n.id === nodeId);
+        if (!source || !source.fateRoll) return { ok: false, roadmap: rm, reason: 'no-fate-roll' };
+        const oldTarget = findFateTargetNode(rm, source, source.fateRoll.span);
+        const oldCross = rm.crossLinks.filter((l) => l.id === `fd_${nodeId}` || l.id.startsWith(`fd_${nodeId}_`));
+        // Remove this source's old fate crossLinks before placing the new result.
+        rm = normalizeRoadmap({ ...rm, crossLinks: rm.crossLinks.filter((l) => !(l.id === `fd_${nodeId}` || l.id.startsWith(`fd_${nodeId}_`))) });
+        const res = rollForNode(rm, nodeId, opts);
+        if (!res.ok) return res;
+        let next = markDownstreamStale(res.roadmap, nodeId, '命运骰已重骰', oldTarget && oldTarget.id !== res.targetNodeId ? [oldTarget.id] : []);
+        return { ok: true, roadmap: next, roll: res.roll, targetNodeId: res.targetNodeId, previousTargetNodeId: oldTarget?.id || null, replacedLinks: oldCross.length };
+    }
+
+    function fateRollSummary(roll, { targetLineLabel = '' } = {}) {
+        if (!roll) return '';
+        const direction = roll.mode === 'main' || roll.mode === 'solo_self' || roll.mode === 'solo_contrast' || roll.mode === 'solo'
+            ? fateModeLabel(roll.mode)
+            : `${fateModeLabel(roll.mode)}${targetLineLabel ? ` × ${targetLineLabel}` : ''}`;
+        return `命运骰 · 跨度${roll.span} · ${direction}${roll.kind ? ` · ${fateKindLabel(roll.kind)}` : ''}`;
+    }
+
+    exports.isCrossFateMode = isCrossFateMode;
+    exports.fateModeLabel = fateModeLabel;
+    exports.fateKindLabel = fateKindLabel;
+    exports.fateCharLines = fateCharLines;
+    exports.fateLineIdForSource = fateLineIdForSource;
+    exports.fateLineNodes = fateLineNodes;
+    exports.fateLineLabel = fateLineLabel;
+    exports.findFateTargetNode = findFateTargetNode;
+    exports.fatePendingForLine = fatePendingForLine;
+    exports.rollFateSpan = rollFateSpan;
+    exports.rollFateD6 = rollFateD6;
+    exports.rollFateKind = rollFateKind;
+    exports.rollFateForNode = rollFateForNode;
+    exports.advanceFateDice = advanceFateDice;
+    exports.rerollFateForNode = rerollFateForNode;
+    exports.fateRollSummary = fateRollSummary;
+    exports.FATE_MODE_LABELS = FATE_MODE_LABELS;
+    exports.FATE_KIND_LABELS = FATE_KIND_LABELS;
   },
   "lore.js": function(module, exports, __require) {
     "use strict";
@@ -9567,9 +10001,10 @@ const __ad_modules = {
     const adapter = __require("adapter.js");
     const { PREFERENCE_CATEGORIES, PREFERENCE_LABELS, PERSPECTIVE_LABELS } = __require("taste.js");
     const { DICE_DOMAIN_LABEL, outcomeLabel } = __require("dice.js");
+    const { fateKindLabel, fateModeLabel, fateRollSummary, findFateTargetNode, fateLineLabel } = __require("fate.js");
 
     const ACT_LABELS = ['第一幕', '第二幕', '第三幕', '第四幕'];
-    const CAT_LABELS = { main: '主线', bond: '羁绊', world: '外部', daily: '日常', solo: '单人' };
+    const CAT_LABELS = { main: '主线', bond: '羁绊', world: '外部', daily: '日常', solo: '单人', cross: '交汇' };
     const OP_LABELS = { update: '修改', add: '新增', remove: '删除' };
     const ROADMAP_STATUS_LABELS = { past: '已发生', current: '进行中', forecast: '预测延伸' };
     const STORY_TONE_LABELS = { auto: '随原卡与学习自动匹配', daily: '日常', twist: '暗流反转', chaos: '高压混乱' };
@@ -10043,6 +10478,30 @@ const __ad_modules = {
             return `${header}${tabs}<div class="ad-content" role="tabpanel">${pane}</div>`;
         }
 
+        _fateVisualHtml(node, rm, lineById = {}) {
+            const fr = node?.fateRoll;
+            if (!fr) return '';
+            const target = findFateTargetNode(rm, node, fr.span);
+            const targetLabel = fr.targetLineId ? (fr.targetLineId === 'main' ? '主线' : lineById[fr.targetLineId]?.label || fateLineLabel(rm, fr.targetLineId)) : '';
+            const fateLink = (rm?.crossLinks || []).find((l) => l.id === `fd_${node.id}` || l.id.startsWith(`fd_${node.id}_`));
+            const spanBars = [1, 2, 3, 4].map((n) => `<span class="ad-fate-seg ${n === fr.span ? 'ad-is-on' : (n < fr.span ? 'ad-is-trail' : '')}"></span>`).join('');
+            const d6Bars = [1, 2, 3, 4, 5, 6].map((n) => `<span class="ad-fate-seg ad-fate-seg-d6 ${n === fr.d6 ? 'ad-is-on' : ''}"></span>`).join('');
+            const kindChips = fr.kind
+                ? ['conflict', 'merge', 'expose', 'ripple'].map((k) => `<span class="ad-fate-kind ${k === fr.kind ? 'ad-is-on' : ''}">${esc(fateKindLabel(k))}</span>`).join('')
+                : '<span class="ad-fate-kind ad-is-muted">独线行进</span>';
+            return `<div class="ad-fate-panel">
+                <div class="ad-fate-head">
+                    <span class="ad-fate-title">命运骰</span>
+                    <span class="ad-fate-summary">${esc(fateRollSummary(fr, { targetLineLabel: targetLabel }))}</span>
+                    ${fateLink?.boundary === 'pure_love' ? '<span class="ad-fate-boundary">纯爱·非感情向交汇</span>' : ''}
+                </div>
+                <div class="ad-fate-row"><span class="ad-fate-label">跨度</span><span class="ad-fate-track">${spanBars}</span><span class="ad-fate-value">${fr.span} 站</span></div>
+                <div class="ad-fate-row"><span class="ad-fate-label">方向</span><span class="ad-fate-track ad-fate-track-d6">${d6Bars}</span><span class="ad-fate-value">${esc(fateModeLabel(fr.mode))}</span></div>
+                <div class="ad-fate-row"><span class="ad-fate-label">碰撞</span><span class="ad-fate-kinds">${kindChips}</span></div>
+                <div class="ad-fate-next">${target ? `下一关键站：${esc(target.title)}` : '地平线不足，等待下一次路线延伸'}</div>
+            </div>`;
+        }
+
         _roadmapTreeHtml(nodes, { statusLabel, lineById, blurFuture, filterLine = 'all', selectedId = null, crossLinks = [] }) {
             if (!Array.isArray(nodes) || !nodes.length) return '';
             const nodeW = 150, nodeH = 58, gapX = 16, gapY = 62, padX = 14, padY = 12;
@@ -10107,14 +10566,17 @@ const __ad_modules = {
                 edges.push(`<path class="ad-tree-edge ${cls}${dim}" d="M ${x1} ${y1} C ${x1} ${y1 + gapY / 2}, ${x2} ${y2 - gapY / 2}, ${x2} ${y2}" ${marker ? 'marker-end="url(#ad-tree-arrow)"' : ''}><title>${esc(title || '关联')}</title></path>`);
             };
             for (const n of nodes) for (const fromId of n.fromNodeIds || []) addPath(fromId, n.id, 'ad-tree-link', '路线连接', false);
-            for (const link of crossLinks || []) addPath(link.fromId, link.toId, 'ad-tree-cross', link.label || '跨线关联', true);
+            for (const link of crossLinks || []) {
+                const title = `${link.label || '跨线关联'}${link.boundary === 'pure_love' ? ' · 纯爱·非感情向交汇' : ''}`;
+                addPath(link.fromId, link.toId, 'ad-tree-cross', title, true);
+            }
             const cards = nodes.map((n) => {
                 const at = pos.get(n.id);
                 if (!at) return '';
                 const dots = (n.lineIds || []).map((id) => `<span class="ad-tree-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
                 const status = statusLabel[n.status] || n.status || 'forecast';
                 const open = this.local.roadmapOpenId === n.id;
-                const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : ''].filter(Boolean).join(' · ');
+                const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.isPivot ? '关键' : '', n.fateRoll ? `命运骰 ${n.fateRoll.span}·${n.fateRoll.d6}` : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : '', n.origin === 'fate_dice' ? '命运骰' : ''].filter(Boolean).join(' · ');
                 return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''} ${dimMap.get(n.id) ? 'ad-tree-dim' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
                     <span class="ad-tree-top">${dots}<span class="ad-tree-title">${esc(n.title)}</span></span>
                     <span class="ad-tree-meta">${esc(meta)}</span>
@@ -10178,8 +10640,9 @@ const __ad_modules = {
                     ...downIds.map((d) => `<button type="button" class="ad-link-pill" data-ad-action="roadmap-jump" data-id="${esc(d.id)}">下游：${esc(d.title)}</button>`),
                 ].join('');
                 const staleDown = downIds.some((d) => d.status === 'forecast' && d.stale && !d.locked);
+                const fateAction = n.fateRoll ? `<button type="button" class="ad-mini" data-ad-action="reroll-fate-die" data-id="${esc(n.id)}">重骰命运骰</button>` : '';
                 const actions = isPast
-                    ? (isOpen && staleDown ? '<div class="ad-rm-actions"><button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button></div>' : '')
+                    ? (isOpen && (staleDown || fateAction) ? `<div class="ad-rm-actions">${fateAction}${staleDown ? '<button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button>' : ''}</div>` : '')
                     : `<div class="ad-rm-actions">
                     ${isEditing ? `
                         <input type="text" class="ad-input" data-ad-field="roadmap-title" data-ad-focus="roadmap-title-${esc(n.id)}" data-ad-id="${esc(n.id)}" maxlength="30" value="${esc(this._fieldValue(`roadmap-title-${n.id}`, n.title))}" placeholder="节点标题">
@@ -10188,6 +10651,7 @@ const __ad_modules = {
                     ` : `
                         ${n.locked ? '' : `<button type="button" class="ad-mini" data-ad-action="roadmap-edit" data-id="${esc(n.id)}">编辑</button>`}
                         ${n.status === 'forecast' && !n.locked ? `<button type="button" class="ad-mini" data-ad-action="roadmap-reroll-node" data-id="${esc(n.id)}">重骰节点</button>` : ''}
+                        ${fateAction}
                         ${staleDown ? '<button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button>' : ''}
                         <button type="button" class="ad-mini" data-ad-action="roadmap-lock" data-id="${esc(n.id)}">${n.locked ? '解锁' : '锁定'}</button>
                         <button type="button" class="ad-mini" data-ad-action="roadmap-discuss" data-id="${esc(n.id)}">讨论调整</button>
@@ -10198,11 +10662,12 @@ const __ad_modules = {
                     <div class="ad-rm-body">
                         <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
                             <span class="ad-rm-title">${esc(n.title)}</span>
-                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                         </button>
                         ${fromLabel}
                         ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
                         <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(this._roadmapText(n, 'spoiler') || '尚未展开')}</p>
+                        ${this._fateVisualHtml(n, rm, lineById)}
                         ${isOpen ? actions : ''}
                     </div>
                 </article>`;
@@ -10619,6 +11084,7 @@ const __ad_modules = {
                     this._renderDrawer();
                     break;
                 case 'roadmap-reroll-node': this._run(c.rerollRoadmapStation(id)); break;
+                case 'reroll-fate-die': c.rerollFateDie(id); break;
                 case 'roadmap-lock': c.toggleRoadmapNodeLock(id); break;
                 case 'roadmap-discuss': {
                     const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);
@@ -10909,6 +11375,7 @@ const __ad_modules = {
     const { normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, isPlainObject, LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node, normalizeRoadmap, rerollRoadmapNode: rerollRoadmapNodePure, rerollRoadmapFuture: rerollRoadmapFuturePure, makeRoadmapUndo, undoRoadmap: undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes, applyRoadmapForecastPlan } = __require("schema.js");
     const { findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision, shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue, canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices, makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent } = __require("engine.js");
     const { buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory } = __require("lore.js");
+    const { advanceFateDice, rerollFateForNode } = __require("fate.js");
     const { diagnoseBagu } = __require("bagu.js");
     const { formatBaiBaiContext, baiBaiComplete } = __require("baibai.js");
     const { drawFallbackChoices, drawTemplate } = __require("templates.js");
@@ -11776,6 +12243,11 @@ const __ad_modules = {
                 this.maybeAutoRandomEvent({ turn: id });
             } catch (e) {
                 logUnexpected('maybeAutoRandomEvent', e);
+            }
+            try {
+                this.applyFateDice({ initial: false, persist: false });
+            } catch (e) {
+                logUnexpected('applyFateDice', e);
             }
             if (this.chatId === chatId) {
                 adapter.writeSnapshotAt(id, this.hot);
@@ -12751,6 +13223,11 @@ const __ad_modules = {
             this.cold.storyBible = fb.storyBible;
             if (skeleton) this.cold.worldIndex = { text: skeleton.text, hash: skeleton.hash, chars: skeleton.chars, included: skeleton.included, filtered: skeleton.filtered };
             this.cold = normalizeColdState(this.cold);
+            try {
+                this.applyFateDice({ initial: true, persist: false });
+            } catch (e) {
+                logUnexpected('applyFateDice(fallback)', e);
+            }
             adapter.writeSnapshotAt(targetFloor, this.hot);
             adapter.writeChatCold(this.cold);
             void adapter.persistChat();
@@ -12840,6 +13317,11 @@ const __ad_modules = {
             if (skeleton) this.cold.worldIndex = { text: skeleton.text, hash: skeleton.hash, chars: skeleton.chars, included: skeleton.included, filtered: skeleton.filtered };
             this.cold = normalizeColdState(this.cold);
             if (this.settings.showChoicesBar && this.hot.choices.length < LIMITS.choicesMin) this.seedChoicesInMemory();
+            try {
+                this.applyFateDice({ initial: !!initial, persist: false });
+            } catch (e) {
+                logUnexpected('applyFateDice(bootstrap)', e);
+            }
             adapter.writeSnapshotAt(targetFloor, this.hot);
             adapter.writeChatCold(this.cold);
             void adapter.persistChat();
@@ -13237,6 +13719,11 @@ const __ad_modules = {
             this.cold = normalizeColdState(nextCold);
             this.syncCardFallbackToCold();
             this.wishDirty = false;
+            try {
+                this.applyFateDice({ initial: false, persist: false });
+            } catch (e) {
+                logUnexpected('applyFateDice(combined)', e);
+            }
             this.lastSnapshotFloor = ctx.floorId;
             adapter.writeSnapshotAt(ctx.floorId, this.hot);
             adapter.writeChatCold(this.cold);
@@ -13354,6 +13841,11 @@ const __ad_modules = {
             }
             this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
             this.syncCardFallbackToCold();
+            try {
+                this.applyFateDice({ initial: false, persist: false });
+            } catch (e) {
+                logUnexpected('applyFateDice(replan)', e);
+            }
             adapter.writeSnapshotAt(ctx.floorId, this.hot);
             adapter.writeChatCold(this.cold);
             this.persistCardStore();
@@ -13526,6 +14018,42 @@ const __ad_modules = {
                 hot.roadmap = normalizeRoadmap(archived.roadmap);
             }
             return hot;
+        }
+    
+        fateOptions(rng = Math.random) {
+            const policy = compileTastePolicy(this.cardTaste, this.settings.globalTaste);
+            const trueSolo = this.settings.castFocusMode === 'solo' || !this.hot.cast || Object.keys(this.hot.cast).length <= 1;
+            return {
+                rng, storyTone: this.settings.storyTone,
+                trueSolo, pureLove: !!policy.pureLoveMode,
+            };
+        }
+    
+        applyFateDice({ initial = false, rng = Math.random, persist = false } = {}) {
+            if (!this.hot?.roadmap?.nodes?.length) return false;
+            const result = advanceFateDice(this.hot.roadmap, { ...this.fateOptions(rng), initial });
+            if (!result.changed) return false;
+            this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
+            if (persist) this.persistHot();
+            return true;
+        }
+    
+        rerollFateDie(nodeId, { rng = Math.random } = {}) {
+            const node = this.hot.roadmap?.nodes?.find((n) => n.id === nodeId);
+            if (!node?.fateRoll) {
+                this.setStatus('这个站点当前没有可重骰的命运骰', 'warn');
+                return false;
+            }
+            const result = rerollFateForNode(this.hot.roadmap, nodeId, this.fateOptions(rng));
+            if (!result.ok) {
+                this.setStatus('命运骰重骰失败，原结果已保留', 'warn');
+                return false;
+            }
+            this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
+            this.persistHot();
+            this.emit();
+            this.setStatus(`已重骰命运骰：跨度${result.roll.span} · 方向已更新，下游已标记待重推`, 'ok');
+            return true;
         }
     
         roadmapUpdateDue({ profileReviewDue = false, driftDetected = false } = {}) {
