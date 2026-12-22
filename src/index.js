@@ -1919,15 +1919,17 @@ export class AutoDirectorApp {
 
     classifyApiFailure(error) {
         if (error?.code === 'CONFIG') return { kind: 'config', label: '未配置独立 API', message: error.message || '请先到设置填写 Base URL 与 Model。' };
-        if (error?.code === 'CORS_OR_NETWORK' || error?.name === 'TypeError' || !error?.status) {
-            if (error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT') {
-                return { kind: 'network', label: 'CORS 或网络失败', message: '请求超时；请检查网络、Base URL 或 CORS。' };
-            }
-            if (error?.name !== 'BadResponse' && error?.name !== 'StreamError') {
-                return { kind: 'network', label: 'CORS 或网络失败', message: '浏览器没有拿到有效 HTTP 响应（常见是 CORS/网络不可达），或上游 429/5xx。' };
-            }
+        if (error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT') {
+            const ms = Number(error?.timeoutMs) || Number(this.settings?.api?.timeoutMs) || 30000;
+            return {
+                kind: 'timeout', label: '请求超时',
+                message: `超过 ${Math.round(ms / 1000)} 秒没有收到上游响应（模型 ${this.settings?.api?.model || '未配置'}）。可在设置里增大超时时间、开启 streaming，或换更快的模型。`,
+            };
         }
-        if (['BadResponse', 'StreamError'].includes(error?.name)) {
+        if (error?.code === 'CORS_OR_NETWORK' || error?.name === 'TypeError') {
+            return { kind: 'network', label: 'CORS 或网络失败', message: '浏览器没有拿到有效 HTTP 响应（常见是 CORS、网络不可达，或上游网关中断）。检查 Base URL/网络后重试。' };
+        }
+        if (error?.name === 'BadResponse' || error?.name === 'StreamError') {
             return { kind: 'response', label: '模型拒答或空 JSON', message: error.message || '模型拒绝回答、返回空内容或无法解析的 JSON。' };
         }
         const status = Number(error?.status) || 0;
@@ -2055,7 +2057,7 @@ export class AutoDirectorApp {
         }
     }
 
-    appendRunLog({ kind = 'llm', channel = '', status = 'ok', durationMs = 0, input = '', output = '', error = '' } = {}) {
+    appendRunLog({ kind = 'llm', channel = '', status = 'ok', durationMs = 0, input = '', output = '', error = '', errorKind = '', model = '', timeoutMs = 0, note = '' } = {}) {
         const now = Date.now();
         this.logSeq = (this.logSeq || 0) + 1;
         const row = {
@@ -2067,14 +2069,20 @@ export class AutoDirectorApp {
             durationMs: Math.max(0, Math.round(Number(durationMs) || 0)),
             input: String(input ?? '').slice(0, LIMITS.runLogChars),
             output: String(output ?? '').slice(0, LIMITS.runLogChars),
-            error: String(error ?? '').slice(0, 500),
+            error: String(error ?? '').slice(0, 700),
+            ...(note ? { note: String(note).slice(0, 400) } : {}),
+            ...(errorKind ? { errorKind: String(errorKind).slice(0, 24) } : {}),
+            ...(model ? { model: String(model).slice(0, 80) } : {}),
+            ...(Number(timeoutMs) > 0 ? { timeoutMs: Math.round(Number(timeoutMs)) } : {}),
         };
         if (!Array.isArray(this.cold.runLog)) this.cold.runLog = [];
         this.cold.runLog.push(row);
-        let total = this.cold.runLog.reduce((n, r) => n + String(r.input || '').length + String(r.output || '').length + String(r.error || '').length, 0);
+        let total = this.cold.runLog.reduce((n, r) => n + String(r.input || '').length + String(r.output || '').length + String(r.error || '').length + String(r.note || '').length, 0);
         while (this.cold.runLog.length > 1 && (this.cold.runLog.length > LIMITS.runLog || total > LIMITS.runLogTotal)) {
-            const removed = this.cold.runLog.shift();
-            total -= String(removed.input || '').length + String(removed.output || '').length + String(removed.error || '').length;
+            let removeIndex = this.cold.runLog.findIndex((r) => r.status !== 'error');
+            if (removeIndex < 0) removeIndex = 0;
+            const [removed] = this.cold.runLog.splice(removeIndex, 1);
+            total -= String(removed.input || '').length + String(removed.output || '').length + String(removed.error || '').length + String(removed.note || '').length;
         }
         adapter.writeChatCold(this.cold);
         void adapter.persistChat();
@@ -2098,12 +2106,20 @@ export class AutoDirectorApp {
         }
         const started = Date.now();
         const input = formatLlmLogInput(systemPrompt, prompt);
+        const model = String(this.settings.api?.model || '').trim();
+        const timeoutMs = Number(req.timeoutMs) > 0 ? Number(req.timeoutMs) : Number(this.settings.api?.timeoutMs || 0);
         try {
             const result = await adapter.callLLM({ ...req, systemPrompt, prompt, settings: this.settings });
-            this.appendRunLog({ kind: req.purpose || 'llm', channel, status: 'ok', durationMs: Date.now() - started, input, output: result });
+            this.appendRunLog({ kind: req.purpose || 'llm', channel, status: 'ok', durationMs: Date.now() - started, input, output: result, model, timeoutMs });
             return result;
         } catch (e) {
-            this.appendRunLog({ kind: req.purpose || 'llm', channel, status: 'error', durationMs: Date.now() - started, input, error: e?.message || String(e) });
+            const failure = this.classifyApiFailure(e);
+            const raw = String(e?.message || e || '').trim();
+            const detail = `${failure.label}：${failure.message}${raw && raw !== failure.message && !failure.message.includes(raw) ? `（原始错误：${raw}）` : ''}`;
+            this.appendRunLog({
+                kind: req.purpose || 'llm', channel, status: 'error', durationMs: Date.now() - started, input,
+                error: detail, errorKind: failure.kind, model, timeoutMs,
+            });
             throw e;
         }
     }
@@ -2124,7 +2140,7 @@ export class AutoDirectorApp {
     /* Deep read / opening story bible                              */
     /* ------------------------------------------------------------ */
 
-    applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor, settings }) {
+    applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor, settings, schedule = true }) {
         if (!this.isContext(this.chatId, targetFloor)) return false;
         if (this.hot.arc.l0) return false;
         const fb = buildFallbackBootstrap({
@@ -2144,7 +2160,7 @@ export class AutoDirectorApp {
                 ? sanitizeChoices(fb.hot.choices, { hot: fb.hot, settings, ensureMinimum: true, rng: Math.random })
                 : [],
         });
-        this.cold.storyBible = fb.storyBible;
+        if (!this.cold.storyBible || this.cold.storyBible.fallback === true) this.cold.storyBible = fb.storyBible;
         if (skeleton) this.cold.worldIndex = { text: skeleton.text, hash: skeleton.hash, chars: skeleton.chars, included: skeleton.included, filtered: skeleton.filtered };
         this.cold = normalizeColdState(this.cold);
         try {
@@ -2158,8 +2174,18 @@ export class AutoDirectorApp {
         this.lastSnapshotFloor = targetFloor;
         this.clearBackgroundError();
         this.setStatus('已用本地兜底建档，可稍后“重新精读原卡与世界书”', 'warn');
-        this.scheduleAutoTurn({ delay: 900 });
+        if (schedule) this.scheduleAutoTurn({ delay: 900 });
         return true;
+    }
+
+    reportDeepReadFailure(errorOrState, { fallbackApplied = false } = {}) {
+        const state = errorOrState?.label ? errorOrState : this.classifyApiFailure(errorOrState);
+        this.apiError = { ...state, source: '生成路线图', at: Date.now() };
+        this.status = {
+            text: `生成路线图失败：${state.label}${fallbackApplied ? '（已用本地兜底，但路线图未生成）' : ''}`,
+            kind: 'warn', at: Date.now(),
+        };
+        this.emit();
     }
 
     applyBootstrap({ parsed, deep, skeleton, focus, targetFloor, reread, initial, settings }) {
@@ -2273,6 +2299,7 @@ export class AutoDirectorApp {
         let owner = null;
         try {
             owner = this.beginDailyBusy('deep');
+            this.apiError = null;
             this.charInfo = adapter.readCharacterCards();
             this.coreCastCount = this.charInfo.coreCastCount;
             const info = this.charInfo;
@@ -2318,21 +2345,24 @@ export class AutoDirectorApp {
                     const req = buildChunkExtractMessages({ chunk: deep.chunks[i], index: i, count: deep.chunks.length, settings });
                     const out = await this.runDailyRequest({
                         kind: 'deep', chatId: ctx.chatId, floorId: ctx.floorId, owner,
-                        request: { ...req, purpose: 'chunk', minTokens: 900 },
+                        request: { ...req, purpose: 'chunk', minTokens: 900, timeoutMs: Math.max(Number(settings.api.timeoutMs) || 30000, 90000) },
                     });
                     if (!out || out.stale || out.aborted) return false;
                     if (out.error) {
-                        if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
-                            this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings });
-                        }
+                        const fallbackApplied = initial && this.isContext(ctx.chatId, ctx.floorId)
+                            ? this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings, schedule: false })
+                            : false;
+                        this.reportDeepReadFailure(out.error, { fallbackApplied });
                         return false;
                     }
                     const parsed = parseChunkExtractResponse(out.result);
                     if (!parsed) {
+                        let fallbackApplied = false;
                         if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
                             this.markBackgroundError({ name: 'BadResponse' }, '精读分批');
-                            this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings });
+                            fallbackApplied = this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings, schedule: false });
                         }
+                        this.reportDeepReadFailure({ kind: 'response', label: '模型返回无法解析', message: '精读分批返回的 JSON 无法解析；请查看运行日志中该次输出。' }, { fallbackApplied });
                         return false;
                     }
                     extracts.push(parsed);
@@ -2353,15 +2383,33 @@ export class AutoDirectorApp {
                 coreCastCount: effectiveCoreCount, sourceHash: deep.sourceHash, castHints,
                 taste: this.getTasteContext(), profileContext: this.getProfileContext(), chatHistory,
             });
-            const finalOut = await this.runDailyRequest({
+            const spineTimeoutMs = Math.max(Number(settings.api.timeoutMs) || 30000, 120000);
+            const requestSpine = () => this.runDailyRequest({
                 kind: 'deep', chatId: ctx.chatId, floorId: ctx.floorId, owner,
-                request: { ...spineReq, purpose: 'spine', minTokens: 1800 },
+                request: { ...spineReq, purpose: 'spine', minTokens: 1800, timeoutMs: spineTimeoutMs },
             });
+            let finalOut = await requestSpine();
+            if (finalOut?.error && [undefined, 'CORS_OR_NETWORK'].includes(finalOut.error.code)
+                && ['TypeError', 'Error'].includes(finalOut.error.name || 'Error')) {
+                // Fast CORS/network failures can be transient on relays. Retry once;
+                // a real timeout already waited the full long timeout and is surfaced.
+                const failure = this.classifyApiFailure(finalOut.error);
+                this.appendRunLog({
+                    kind: 'spine-retry', channel: 'daily', status: 'info',
+                    note: `网络失败，自动重试一次：${failure.label}（${failure.message}）`,
+                    errorKind: failure.kind, model: settings.api?.model || '', timeoutMs: spineTimeoutMs,
+                });
+                this.setStatus('网络失败，2 秒后自动重试生成路线图…', 'warn');
+                await new Promise((resolve) => setTimeout(resolve, 2000));
+                if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+                finalOut = await requestSpine();
+            }
             if (!finalOut || finalOut.stale || finalOut.aborted) return false;
             if (finalOut.error) {
-                if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
-                    this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings });
-                }
+                const fallbackApplied = initial && this.isContext(ctx.chatId, ctx.floorId)
+                    ? this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings, schedule: false })
+                    : false;
+                this.reportDeepReadFailure(finalOut.error, { fallbackApplied });
                 return false;
             }
             const parsed = parseSpineResponse(finalOut.result, {
@@ -2370,9 +2418,11 @@ export class AutoDirectorApp {
             });
             if (!parsed) {
                 this.markBackgroundError({ name: 'BadResponse' }, '建档');
+                let fallbackApplied = false;
                 if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
-                    this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings });
+                    fallbackApplied = this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings, schedule: false });
                 }
+                this.reportDeepReadFailure({ kind: 'response', label: '模型返回无法解析', message: '建档 spine 返回的 JSON 无法解析；请查看运行日志中该次输出，或点“重新生成路线图”重试。' }, { fallbackApplied });
                 return false;
             }
             if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
@@ -2399,6 +2449,7 @@ export class AutoDirectorApp {
             return true;
         } catch (e) {
             logUnexpected('runDeepRead', e);
+            this.reportDeepReadFailure(e);
             return false;
         } finally {
             if (owner) this.endDailyBusy(owner);
@@ -3459,13 +3510,22 @@ export class AutoDirectorApp {
 
     regenerateRoadmap() {
         if (!this.settings.enabled) {
+            this.appendRunLog({ kind: 'spine', channel: 'daily', status: 'error', error: 'AutoDirector 已暂停，无法重新生成路线图。', errorKind: 'config' });
             this.setStatus('AutoDirector 已暂停', 'warn');
             return false;
         }
         if (!this.settings.api?.baseUrl || !this.settings.api?.model) {
-            this.setApiError({ kind: 'config', label: '未配置独立 API', message: '请先到“设置 → 插件 API”填写 Base URL 与 Model。' });
+            const state = { kind: 'config', label: '未配置独立 API', message: '请先到“设置 → 插件 API”填写 Base URL 与 Model。' };
+            this.appendRunLog({ kind: 'spine', channel: 'daily', status: 'error', error: `${state.label}：${state.message}`, errorKind: 'config' });
+            this.setApiError(state);
             return false;
         }
+        this.setStatus('正在重新生成路线图：读取角色卡、世界书、柏宝书与聊天记录…', 'idle');
+        this.appendRunLog({
+            kind: 'spine', channel: 'daily', status: 'info',
+            note: '开始重新生成路线图：读取角色卡、世界书、柏宝书与聊天记录…',
+            model: this.settings.api?.model || '', timeoutMs: Math.max(Number(this.settings.api?.timeoutMs) || 30000, 120000),
+        });
         // Full spine extraction again: refreshes card/world/BaiBai cast routes
         // while the re-read branch keeps existing relationship progression.
         return this.runDeepRead({ reread: true });
@@ -3473,13 +3533,17 @@ export class AutoDirectorApp {
 
     startDeepRead() {
         if (!this.settings.enabled) {
+            this.appendRunLog({ kind: 'spine', channel: 'daily', status: 'error', error: 'AutoDirector 已暂停，无法生成路线图。', errorKind: 'config' });
             this.setStatus('AutoDirector 已暂停', 'warn');
             return false;
         }
         if (!this.settings.api?.baseUrl || !this.settings.api?.model) {
-            this.setApiError({ kind: 'config', label: '未配置独立 API', message: '请先到“设置 → 插件 API”填写 Base URL 与 Model。' });
+            const state = { kind: 'config', label: '未配置独立 API', message: '请先到“设置 → 插件 API”填写 Base URL 与 Model。' };
+            this.appendRunLog({ kind: 'spine', channel: 'daily', status: 'error', error: `${state.label}：${state.message}`, errorKind: 'config' });
+            this.setApiError(state);
             return false;
         }
+        this.setStatus('正在精读世界书并生成路线图…', 'idle');
         return this.runDeepRead({ reread: !needsBootstrap(this.hot, this.cold) });
     }
 

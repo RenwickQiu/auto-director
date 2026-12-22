@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import { normalizeTaste, compileTastePolicy, reconcileBehaviorDigest, textSig } from '../src/taste.js';
-import { normalizeHotState } from '../src/schema.js';
+import { normalizeHotState, LIMITS } from '../src/schema.js';
 import { needsEventRefill } from '../src/engine.js';
 
 register('./mock-loader.mjs', import.meta.url);
@@ -756,6 +756,8 @@ test('UI regression: five-character card renders full titles/theme, one detail c
     const mergeCard = tree.match(/<button[^>]*data-id="f4"[^>]*>[\s\S]*?<\/button>/);
     assert.ok(mergeCard);
     assert.match(mergeCard[0], /交汇/);
+    view.apiError = { kind: 'timeout', label: '请求超时', message: '超过 120 秒没有收到上游响应' };
+    assert.match(ui._roadmapHtml(), /请求超时/, 'deep-read failures must be visible in the roadmap, not only in logs');
 });
 
 test('old snapshot repair: cold spine log restores full titles/summaries/theme without touching cast or lanes', () => {
@@ -925,4 +927,42 @@ test('re-read adds newly identified relatives/suitor to an existing single-lane 
         assert.ok(app.hot.roadmap.nodes.some((n) => (n.lineIds || []).includes(`char:${name}`)), `re-read must add node ${name}`);
     }
     assert.equal(app.hot.castFocus, 'ensemble');
+});
+
+test('regenerate roadmap failure is visible: timeout error banner, clear status and detailed run log', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        worldEntries: [{ uid: 'w1', comment: '旧钟楼规则', content: '钟楼午夜停摆。', key: [], constant: true }],
+        chat: baseChat(),
+    });
+    mock.llmHandler = (req) => {
+        if (req.purpose === 'spine') throw Object.assign(new Error('请求超时'), { name: 'TimeoutError', code: 'ETIMEDOUT', timeoutMs: 120000 });
+        if (req.purpose === 'events') return JSON.stringify({ newEvents: [] });
+        throw new Error('unexpected purpose ' + req.purpose);
+    };
+    const app = new AutoDirectorApp();
+    app.start();
+    assert.equal(await app.regenerateRoadmap(), false);
+    assert.equal(app.apiError?.kind, 'timeout');
+    assert.match(app.apiError?.message || '', /120 秒/);
+    assert.match(app.status?.text || '', /生成路线图失败：请求超时/);
+    const failed = [...(app.cold.runLog || [])].reverse().find((r) => r.kind === 'spine' && r.status === 'error');
+    assert.ok(failed, 'failed spine request must be logged');
+    assert.ok((app.cold.runLog || []).some((r) => /开始重新生成路线图/.test(r.note || '')), 'click start must be visible in run log');
+    assert.equal(failed.errorKind, 'timeout');
+    assert.match(failed.error, /请求超时/);
+    assert.match(failed.error, /120 秒/);
+    assert.match(failed.error, /deepseek|mock-model|模型/);
+});
+
+test('run log retains failure rows when actor successes exceed the log cap', () => {
+    __resetMock({ settings: fixtureSettings(), chat: baseChat() });
+    const app = new AutoDirectorApp();
+    app.appendRunLog({ kind: 'spine', channel: 'daily', status: 'error', error: '请求超时：测试', errorKind: 'timeout', input: 'failed-request' });
+    for (let i = 0; i < LIMITS.runLog + 15; i++) {
+        app.appendRunLog({ kind: 'actor', channel: 'actor', status: 'ok', input: `actor-${i}`, output: 'prompt' });
+    }
+    assert.ok(app.cold.runLog.length <= LIMITS.runLog);
+    assert.ok(app.cold.runLog.some((r) => r.kind === 'spine' && r.status === 'error' && r.errorKind === 'timeout'), 'failure must survive actor log flood');
 });

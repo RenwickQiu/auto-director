@@ -957,10 +957,11 @@ function truncatedResponseError() {
     return err;
 }
 
-function timeoutError() {
+function timeoutError(timeoutMs) {
     const err = new Error('请求超时');
     err.name = 'TimeoutError';
     err.code = 'ETIMEDOUT';
+    err.timeoutMs = Number(timeoutMs) || 0;
     return err;
 }
 
@@ -1008,7 +1009,7 @@ async function requestChatCompletion({ api, systemPrompt, prompt, maxTokens, sig
         try {
             response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
         } catch (e) {
-            if (timedOut) throw timeoutError();
+            if (timedOut) throw timeoutError(timeoutMs);
             if (controller.signal.aborted) {
                 const err = new Error('请求已取消。');
                 err.name = 'AbortError';
@@ -1287,9 +1288,10 @@ function minTokensFor(api, purpose, minTokens) {
  * which the caller absorbs; the front-stage chat remains untouched.
  */
 export async function callLLM({
-    systemPrompt = '', prompt = '', settings = null, signal = null, purpose = 'combined', minTokens = 0,
+    systemPrompt = '', prompt = '', settings = null, signal = null, purpose = 'combined', minTokens = 0, timeoutMs = null,
 } = {}) {
-    const api = settings?.api || {};
+    const api = { ...(settings?.api || {}) };
+    if (Number(timeoutMs) > 0) api.timeoutMs = Number(timeoutMs);
     const baseUrl = String(api.baseUrl || '').trim();
     const model = String(api.model || '').trim();
     if (!baseUrl || !model) {

@@ -2921,3 +2921,9 @@ input.ad-input {
 
 .ad-git-card.ad-git-current { border-color: rgba(111,227,200,.55); background: rgba(111,227,200,.08); }
 .ad-git-card.ad-git-current .ad-git-card-title { font-weight: 700; }
+
+.ad-log-brief { flex: 1 1 100%; min-width: 0; font-size: 11px; color: #f0bb68; overflow-wrap: anywhere; }
+.ad-log-error-brief { color: #f0bb68; }
+.ad-log-request { margin: 4px 0 6px; font-size: 11px; opacity: .78; overflow-wrap: anywhere; }
+
+.ad-log-note { color: #9ec8ff; }

@@ -79,6 +79,7 @@ class AutoDirectorUI {
             roadmapOpenId: null,
             roadmapEditId: null,
             prefEditId: null,
+            logErrorsOnly: false,
         };
         this.drafts = {};
         this._onRootClick = this._onRootClick.bind(this);
@@ -746,7 +747,6 @@ class AutoDirectorUI {
             </article>`;
         }).join('') : `<div class="ad-empty">
             <p>${allNodes.length ? '当前筛选线路还没有站点。' : '路线图尚未建立。先准备独立 API，再手动开始精读：角色卡 + 世界书 + 已有聊天记录，提取完成后才会出现 DAG 路线图。'}</p>
-            ${this._apiErrorHtml()}
             ${allNodes.length ? '' : `<button type="button" class="ad-btn" data-ad-action="bootstrap-roadmap" ${this.view.busyKind === 'deep' ? 'disabled' : ''}>${this.view.busyKind === 'deep' ? '正在精读并生成路线图…' : '开始精读并生成路线图'}</button>`}
         </div>`;
 
@@ -781,6 +781,7 @@ class AutoDirectorUI {
         </details>`;
         return `<section class="ad-pane ad-pane-roadmap">
             <div class="ad-current-card">当前角色卡：<strong>${esc(this._currentCardLabel())}</strong></div>
+            ${this._apiErrorHtml()}
             <div class="ad-roadmap-head">
                 <div class="ad-roadmap-filters">${legend}</div>
                 <label class="ad-check"><input type="checkbox" data-ad-toggle="spoilerBlur" ${settings.spoilerBlur ? 'checked' : ''}><span>隐藏未来剧透</span></label>
@@ -988,7 +989,9 @@ class AutoDirectorUI {
     }
 
     _logsHtml() {
-        const logs = Array.isArray(this.view.logs) ? this.view.logs.slice().reverse() : [];
+        const allLogs = Array.isArray(this.view.logs) ? this.view.logs : [];
+        const failureCount = allLogs.filter((l) => l.status === 'error').length;
+        const logs = (this.local.logErrorsOnly ? allLogs.filter((l) => l.status === 'error') : allLogs).slice().reverse();
         const rows = logs.map((l) => {
             const status = ['ok', 'error', 'stale', 'info'].includes(l.status) ? l.status : 'ok';
             const time = l.at ? new Date(l.at).toLocaleString() : '';
@@ -1002,8 +1005,16 @@ class AutoDirectorUI {
                     <span class="ad-log-status ad-log-${status}">${status === 'ok' ? '成功' : status === 'error' ? '失败' : status === 'stale' ? '已过期' : '信息'}</span>
                     <span class="ad-log-time">${esc(time)}</span>
                     <span class="ad-log-duration">${Number(l.durationMs || 0)}ms</span>
+                    ${error ? `<span class="ad-log-brief ad-log-error-brief" title="${esc(error)}">${esc(error.slice(0, 160))}${error.length > 160 ? '…' : ''}</span>` : ''}
+                    ${l.note ? `<span class="ad-log-brief ad-log-note" title="${esc(l.note)}">${esc(String(l.note).slice(0, 200))}${String(l.note).length > 200 ? '…' : ''}</span>` : ''}
                 </summary>
                 <div class="ad-log-body">
+                    ${(l.model || l.timeoutMs || l.errorKind) ? `<div class="ad-log-request">${[
+                        l.model ? `模型：${esc(l.model)}` : '',
+                        l.timeoutMs ? `超时：${Math.round(Number(l.timeoutMs) / 100) / 10}s` : '',
+                        l.errorKind ? `错误类型：${esc(l.errorKind)}` : '',
+                    ].filter(Boolean).join(' · ')}</div>` : ''}
+                    ${l.note ? `<div class="ad-log-block"><div class="ad-log-label">说明</div><pre>${esc(l.note)}</pre></div>` : ''}
                     <div class="ad-log-block"><div class="ad-log-label">输入</div><pre>${esc(input || '（无）')}</pre></div>
                     <div class="ad-log-block"><div class="ad-log-label">输出</div><pre>${esc(output || '（无）')}</pre></div>
                     ${error ? `<div class="ad-log-block ad-log-error"><div class="ad-log-label">错误</div><pre>${esc(error)}</pre></div>` : ''}
@@ -1012,10 +1023,15 @@ class AutoDirectorUI {
         }).join('');
         return `<section class="ad-pane ad-pane-logs">
             <div class="ad-log-head">
-                <div><strong>运行日志</strong><span class="ad-card-sub">最近 ${logs.length} 条 · 每步输入/输出</span></div>
-                <button type="button" class="ad-btn ad-btn-quiet ad-btn-small" data-ad-action="clear-logs" ${logs.length ? '' : 'disabled'}>清空日志</button>
+                <div><strong>运行日志</strong><span class="ad-card-sub">最近 ${logs.length} 条 · 失败 ${failureCount} 条 · 每步输入/输出</span></div>
+                <span class="ad-inline-actions">
+                    <button type="button" class="ad-tab-mini ${this.local.logErrorsOnly ? '' : 'ad-is-active'}" data-ad-action="log-filter" data-value="all">全部</button>
+                    <button type="button" class="ad-tab-mini ${this.local.logErrorsOnly ? 'ad-is-active' : ''}" data-ad-action="log-filter" data-value="errors">只看失败 (${failureCount})</button>
+                    <button type="button" class="ad-btn ad-btn-quiet ad-btn-small" data-ad-action="clear-logs" ${allLogs.length ? '' : 'disabled'}>清空日志</button>
+                </span>
             </div>
-            <p class="ad-hint">记录演员临时提示词、精读/合编/重骰/补牌/导演私聊/连通性测试的请求与输出；可能包含世界书、路线图和隐藏剧情。日志随本聊天保存，单条输入/输出完整显示；超过总容量时丢弃最旧条目。</p>
+            ${this._apiErrorHtml()}
+            <p class="ad-hint">记录演员临时提示词、精读/合编/重骰/补牌/导演私聊/连通性测试的请求与输出；可能包含世界书、路线图和隐藏剧情。失败请求会保留错误类型、模型、超时设置和原始错误链；错误日志优先于普通成功日志保留。</p>
             ${rows || '<div class="ad-empty"><p>暂无运行日志。准备回合、精读路线图、测试连通性或运行后台编排后会出现在这里。</p></div>'}
         </section>`;
     }
@@ -1129,6 +1145,10 @@ class AutoDirectorUI {
             case 'save-api': this._saveApi(); break;
             case 'save-custom-prompts': this._saveCustomPrompts(); break;
             case 'clear-logs': c.clearRunLog(); this._renderDrawer(); break;
+            case 'log-filter':
+                this.local.logErrorsOnly = value === 'errors';
+                this._renderDrawer();
+                break;
             case 'check-update': this._run(c.checkExtensionUpdate({ auto: false })); break;
             case 'set-taste-scope':
                 this.local.tasteScope = btn.getAttribute('data-scope') === 'global' ? 'global' : 'card';

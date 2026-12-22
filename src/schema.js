@@ -64,9 +64,9 @@ export const LIMITS = Object.freeze({
     archivedThreads: 20,
     coldArchive: 400,
     pastArchive: 40,
-    runLog: 20,
+    runLog: 40,
     runLogChars: 200000,
-    runLogTotal: 800000,
+    runLogTotal: 1200000,
     switchGain: { slow: 4, balanced: 6, direct: 15 },
     affCaps: [35, 62, 82],
 });
@@ -1288,11 +1288,19 @@ function normalizeRunLog(raw) {
         input: clipText(String(r.input ?? '').replace(/\r\n/g, '\n'), LIMITS.runLogChars),
         output: clipText(String(r.output ?? '').replace(/\r\n/g, '\n'), LIMITS.runLogChars),
         error: clipText(String(r.error ?? '').replace(/\r\n/g, '\n'), 500),
-    })).filter((r) => r.input || r.output || r.error).slice(-LIMITS.runLog);
-    let total = rows.reduce((n, r) => n + r.input.length + r.output.length + r.error.length, 0);
-    while (rows.length > 1 && total > LIMITS.runLogTotal) {
-        const removed = rows.shift();
-        total -= removed.input.length + removed.output.length + removed.error.length;
+        ...(r.note ? { note: clipText(String(r.note).replace(/\r\n/g, '\n'), 400) } : {}),
+        ...(r.errorKind ? { errorKind: cleanString(r.errorKind, 24, '') } : {}),
+        ...(r.model ? { model: cleanString(r.model, 80, '') } : {}),
+        ...(Number(r.timeoutMs) > 0 ? { timeoutMs: clampInt(r.timeoutMs, 0, 3600000, 0) } : {}),
+    })).filter((r) => r.input || r.output || r.error || r.note);
+    let total = rows.reduce((n, r) => n + r.input.length + r.output.length + r.error.length + (r.note || '').length, 0);
+    while (rows.length > 1 && (rows.length > LIMITS.runLog || total > LIMITS.runLogTotal)) {
+        // Keep failures visible: trim ordinary success/actor rows first, and only
+        // remove an error row once nothing else remains.
+        let removeIndex = rows.findIndex((r) => r.status !== 'error');
+        if (removeIndex < 0) removeIndex = 0;
+        const [removed] = rows.splice(removeIndex, 1);
+        total -= removed.input.length + removed.output.length + removed.error.length + (removed.note || '').length;
     }
     return rows;
 }
