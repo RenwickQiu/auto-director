@@ -23,7 +23,7 @@ import {
     isActorPromptClean, sanitizeActorCue, sanitizeChoices, applyChoiceToDraft, findLatestSnapshot, evaluateIntimateRest,
     resolveCastFocus, shouldRunDirector, getEventCandidates, getEventDeficits, needsEventRefill, appendEventCards,
     getAutoTurnLimit, buildTemplateVars, makeFallbackCue, isShortInput, readMessageSnapshot, rollCharacterRandomEvent,
-    arbitrateDramaticBudget, availableCastNames, isFocusSceneLocked,
+    arbitrateDramaticBudget, availableCastNames, isFocusSceneLocked, inferCoreCastCountFromWorld,
 } from '../src/engine.js';
 import {
     detectRiskCheck, synthesizeAlwaysCheck, resolveCheck, evaluateChance, rollD100, isSubstantiveInput,
@@ -191,7 +191,7 @@ test('choice/settings normalization keeps visible text short and valid', () => {
     assert.equal(s.memorySources.deepReadMaxChars, 24000);
 });
 
-test('fitSnapshot keeps the hot snapshot within the configured 8KB budget even when bloated', () => {
+test('fitSnapshot compacts non-critical fields without dropping cast or truncating authored text', () => {
     const bloated = makeHot({
         castOverride: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`角色${i}`, cast({ memo: ['一段十二字以内的记忆'.repeat(2), '第二条记忆', '第三条记忆', '第四条记忆', '第五条记忆'], aspects: ['反差侧面一', '反差侧面二', '反差侧面三'] })])),
         l1: L1().map((n) => ({ ...n, goal: `${n.goal}${'很长的目标描述'.repeat(6)}` })),
@@ -211,11 +211,15 @@ test('fitSnapshot keeps the hot snapshot within the configured 8KB budget even w
         },
         offscreen: '场外动态'.repeat(20), wish: '别太快收心'.repeat(10),
     });
-    assert.ok(snapshotBytes(bloated) > SNAPSHOT_BUDGET_BYTES);
-    const fitted = fitSnapshot(bloated);
-    assert.ok(snapshotBytes(fitted) <= SNAPSHOT_BUDGET_BYTES, `snapshot is ${snapshotBytes(fitted)} bytes`);
+    assert.ok(snapshotBytes(bloated) > 4096);
+    const fitted = fitSnapshot(bloated, 4096);
     assert.equal(fitted.v, 8);
     assert.deepEqual(JSON.parse(JSON.stringify(fitted)), fitted);
+    assert.equal(Object.keys(fitted.cast).length, 8, 'fit must never prune cast to buy space');
+    assert.equal(fitted.cast['角色0'].voice.speech, bloated.cast['角色0'].voice.speech, 'cast voice must not be truncated');
+    assert.equal(fitted.arc.authorIntent.premise, bloated.arc.authorIntent.premise, 'author theme must not be truncated');
+    assert.equal(fitted.arc.authorIntent.tone, bloated.arc.authorIntent.tone);
+    assert.deepEqual(fitted.arc.authorIntent.hookSeeds, bloated.arc.authorIntent.hookSeeds);
 });
 
 test('repairJson survives fenced blocks, trailing commas and smart quotes', () => {
@@ -2007,7 +2011,7 @@ test('fitSnapshot 8KB preserves six lanes, cast, queue and recentEvents with cro
         offscreen: '幕后发生的事', wish: '愿望', optionalReplies: ['a', 'b'],
     };
     const before = normalizeHotState(raw);
-    assert.ok(snapshotBytes(before) > SNAPSHOT_BUDGET_BYTES, 'fixture must exceed the 8KB budget');
+    assert.ok(snapshotBytes(before) > 8192, 'fixture must be large enough to exercise the snapshot budget');
     assert.equal(before.roadmap.crossLinks.length, 6);
     const fitted = fitSnapshot(raw);
     assert.ok(snapshotBytes(fitted) <= SNAPSHOT_BUDGET_BYTES, `fitted snapshot is ${snapshotBytes(fitted)} bytes`);
@@ -2574,4 +2578,60 @@ test('presence gate and relRole: absent target is not teleported; combined direc
         response: { cast: { 沈砚: { relRole: 'elder_authority' } } }, rng: () => 0.5,
     });
     assert.equal(updated.hot.cast['沈砚'].relRole, 'elder_authority');
+});
+
+test('five-character worldbook regression: full cast/lanes/titles/theme survive fit; solo is not inferred; span 4 lands on 4th forecast', () => {
+    const names = ['沈曼青', '顾婉婷', '顾雅琳', '顾诗涵', '顾语汐'];
+    const entries = names.map((name, i) => ({ comment: `${['母亲', '大姐', '二姐', '三姐', '四姐'][i]} - ${name}`, content: name }));
+    assert.equal(inferCoreCastCountFromWorld(entries), 5);
+    const castMap = Object.fromEntries(names.map((name) => [name, cast()]));
+    const lines = [{ id: 'main', type: 'main', label: '主线', color: '#e2a856' },
+        ...names.map((name, i) => ({ id: `char:${name}`, type: 'char', label: name, color: ['#7aa8e8', '#e9a4c6', '#8fd3b0', '#e2c070', '#b9a4e8'][i] }))];
+    const nodes = [
+        { id: 'm1', order: 1, title: '午后的双人游', status: 'past', lineIds: ['main'], origin: 'extract', fromNodeIds: [] },
+        { id: 'c1', order: 2, title: '电话成了挡箭牌', status: 'past', lineIds: ['char:顾语汐'], origin: 'extract', fromNodeIds: ['m1'] },
+        { id: 'p2', order: 3, title: '姐姐的旧账', status: 'past', lineIds: ['char:顾婉婷'], origin: 'extract', fromNodeIds: ['m1'] },
+        { id: 'p3', order: 4, title: '母亲的旧事', status: 'past', lineIds: ['char:沈曼青'], origin: 'extract', fromNodeIds: ['m1'] },
+        { id: 'cur', order: 5, title: '晚宴前的空白', status: 'current', lineIds: ['char:顾语汐'], origin: 'extract', fromNodeIds: ['c1'], isPivot: true, fateRoll: { span: 4, d6: 5, mode: 'right', targetLineId: 'char:顾婉婷', kind: 'expose', vibe: 'pressure_clash' } },
+        { id: 'f1', order: 6, title: '第一次违抗的试探', status: 'forecast', lineIds: ['char:顾婉婷'], origin: 'extract', fromNodeIds: ['cur'] },
+        { id: 'f2', order: 7, title: '门被推开的瞬间', status: 'forecast', lineIds: ['char:顾雅琳'], origin: 'extract', fromNodeIds: ['cur'] },
+        { id: 'f3', order: 8, title: '话术与坦白', status: 'forecast', lineIds: ['char:顾诗涵'], origin: 'extract', fromNodeIds: ['cur'] },
+        { id: 'f4', order: 9, title: '摊牌之后的结算', status: 'forecast', lineIds: ['char:顾语汐'], origin: 'extract', fromNodeIds: ['f1', 'f2', 'f3'] },
+        { id: 'f5', order: 10, title: '母亲的善后方案', status: 'forecast', lineIds: ['char:沈曼青'], origin: 'extract', fromNodeIds: ['f4'] },
+        { id: 'f6', order: 11, title: '姐姐们的口径', status: 'forecast', lineIds: ['char:顾婉婷'], origin: 'extract', fromNodeIds: ['f4'] },
+        { id: 'f7', order: 12, title: '晚宴后的试探', status: 'forecast', lineIds: ['char:顾雅琳'], origin: 'extract', fromNodeIds: ['f4'] },
+        { id: 'f8', order: 13, title: '第一次选择', status: 'forecast', lineIds: ['char:顾诗涵'], origin: 'extract', fromNodeIds: ['f4'] },
+    ];
+    const raw = {
+        v: 8, castFocus: 'ensemble', cast: castMap,
+        arc: {
+            authorIntent: {
+                premise: '顾家独子顾宁被母亲与四位姐姐的畸形家规供养成绝对中心，姐姐们婚恋各有羁绊却仍以身相侍。',
+                tone: '奢靡温婉、禁忌暧昧、暗流张力、随时会被撞破的紧张',
+                hookSeeds: ['开场午茶中顾婉婷借整理衣领试探，赵立峰书房门随时会开'], locked: false,
+            },
+            l0: '秘密的日常', endgame: '在伴侣摊牌与父亲之怒逼近前完成结算', doom: 10, act: 1,
+            secrets: ['沈曼青在整理话术'], l1: [], l2: [],
+        },
+        roadmap: { lines, nodes },
+    };
+    const fitted = fitSnapshot(raw);
+    assert.ok(snapshotBytes(fitted) <= SNAPSHOT_BUDGET_BYTES);
+    assert.equal(fitted.roadmap.lines.length, 6);
+    assert.equal(fitted.roadmap.nodes.length, 13);
+    assert.deepEqual(Object.keys(fitted.cast).sort(), [...names].sort());
+    assert.equal(fitted.roadmap.nodes.find((n) => n.id === 'c1').title, '电话成了挡箭牌');
+    assert.equal(fitted.roadmap.nodes.find((n) => n.id === 'f3').title, '话术与坦白');
+    assert.equal(fitted.arc.authorIntent.premise, raw.arc.authorIntent.premise);
+    assert.equal(fitted.arc.authorIntent.tone, raw.arc.authorIntent.tone);
+    assert.deepEqual(fitted.arc.authorIntent.hookSeeds, raw.arc.authorIntent.hookSeeds);
+    assert.equal(resolveCastFocus({ hot: fitted, settings: { castFocusMode: 'auto' }, coreCastCount: 1 }), 'ensemble');
+    const current = fitted.roadmap.nodes.find((n) => n.id === 'cur');
+    assert.equal(findFateTargetNode(fitted.roadmap, current, 4).id, 'f4');
+    const rolled = rollFateForNode(fitted.roadmap, 'cur', {
+        rng: fixedRng(0.875, 0.75, 0.2, 0.1), storyTone: 'auto', trueSolo: false, cast: fitted.cast,
+    });
+    assert.equal(rolled.roll.mode, 'right', 'five-role card must not degrade d6=5 to solo_self');
+    assert.equal(rolled.roll.targetLineId, 'char:沈曼青');
+    assert.equal(rolled.targetNodeId, 'f4');
 });

@@ -51,12 +51,33 @@ export function resolveCastFocus({ hot = null, settings = {}, coreCastCount = nu
     const s = normalizeSettings(settings || {});
     if (s.castFocusMode === 'solo') return 'solo';
     if (s.castFocusMode === 'ensemble') return 'ensemble';
+    const h = hot ? normalizeHotState(hot) : null;
+    if (h && Object.keys(h.cast || {}).length > 1) return 'ensemble';
     if (Number.isFinite(Number(coreCastCount)) && coreCastCount !== null) {
         return Number(coreCastCount) <= 1 ? 'solo' : 'ensemble';
     }
-    const h = hot ? normalizeHotState(hot) : null;
     if (h?.castFocus) return h.castFocus;
     return Object.keys(h?.cast || {}).length <= 1 ? 'solo' : 'ensemble';
+}
+
+/**
+ * A single character card can still carry a multi-person worldbook (mother,
+ * sisters, partners...). Count explicitly labelled core persons so auto focus
+ * does not silently collapse a five-person household into a solo card.
+ */
+export function inferCoreCastCountFromWorld(entries = []) {
+    const names = new Set();
+    const role = /^(母亲|妈妈|大姐|二姐|三姐|四姐|五姐|六姐|长姐|姐姐|妹妹|女主|女配)\s*[-—:：]\s*(.+)$/;
+    const skip = /(<user>|\{\{user\}\}|玩家|用户)/i;
+    for (const entry of Array.isArray(entries) ? entries : []) {
+        const label = String(entry?.comment || entry?.title || entry?.name || '').trim();
+        const m = label.match(role);
+        if (!m) continue;
+        const name = cleanString(m[2].replace(/[（(].*?[）)]/g, '').split(/[，,、/]/)[0], 24, '');
+        if (!name || skip.test(name)) continue;
+        names.add(name);
+    }
+    return names.size;
 }
 
 function castImportance(entry) {

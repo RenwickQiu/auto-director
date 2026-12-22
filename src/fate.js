@@ -92,14 +92,14 @@ export function fateLineLabel(roadmap, lineId) {
  */
 export function findFateTargetNode(roadmap, source, span) {
     if (!source) return null;
-    const lineId = fateLineIdForSource(roadmap, source);
-    if (!lineId) return null;
-    const downstream = fateLineNodes(roadmap, lineId).filter((n) => n.order > source.order);
-    let index = Math.max(0, (Number(span) || 1) - 1);
-    while (index < downstream.length) {
-        const node = downstream[index];
-        if (node.status === 'forecast' && !node.locked) return node;
-        index++;
+    // Count unlocked forecast stations after the source across the DAG horizon
+    // (not only the source's own lane): span=4 must land on the 4th forecast.
+    const downstream = (roadmap?.nodes || []).filter((n) => n.order > source.order).sort((a, b) => a.order - b.order);
+    let seen = 0;
+    for (const node of downstream) {
+        if (node.status !== 'forecast' || node.locked) continue;
+        seen++;
+        if (seen >= Math.max(1, Number(span) || 1)) return node;
     }
     return null;
 }
@@ -263,18 +263,10 @@ function ensureFateCrossLink(rm, source, pureLove) {
     let next = normalizeRoadmap({ ...rm, nodes });
     const linkId = `fd_${source.id}`;
     if (next.crossLinks.some((l) => l.id === linkId || l.id.startsWith(`${linkId}_`))) return next;
-    const targetLineNodes = fateLineNodes(next, fr.targetLineId).filter((n) => n.id !== target.id);
-    if (!targetLineNodes.length) return next;
-    const peer = [...targetLineNodes].sort((a, b) => {
-        const da = Math.abs((Number(a.order) || 0) - (Number(target.order) || 0));
-        const db = Math.abs((Number(b.order) || 0) - (Number(target.order) || 0));
-        return da - db || (Number(a.order) || 0) - (Number(b.order) || 0);
-    })[0];
-    const fromId = peer.order < target.order ? peer.id : target.id;
-    const toId = peer.order < target.order ? target.id : peer.id;
+    if ((Number(target.order) || 0) <= (Number(source.order) || 0)) return next;
     const label = `命运骰 · 跨度${fr.span} · ${fateKindLabel(fr.kind)} × ${fateLineLabel(next, fr.targetLineId)}`;
     const link = {
-        id: linkId, fromId, toId, kind: fr.kind || 'ripple', label,
+        id: linkId, fromId: source.id, toId: target.id, kind: fr.kind || 'ripple', label,
         boundary: pureLove ? 'pure_love' : '',
     };
     next = normalizeRoadmap({ ...next, crossLinks: [...next.crossLinks, link] });

@@ -180,7 +180,7 @@ const SPINE_SYSTEM = `你是 AutoDirector 的剧情分析员与路线规划员�
 - authorIntent.premise 要贴合原卡，<=80字；tone 用原卡基调关键词；hookSeeds 从开场白/creator_notes/世界书直接挖，不得凭空编。
 - L1 恰好四幕，每幕一个不可逆目标；第二幕必须让角色“破防”或让关系越过边界；第四幕按筹码、关系与选择结算。L2 只写当前第一幕的 2~3 个节点，严禁展开后面各幕细节。
 - 输出必须紧凑：storyBible.summary <=260字；coreRules <=8条；worldFacts <=8条；hooks <=6条；relationMap/authorNotes <=160字。voice 只写在 cast[角色名].voice，不要在 storyBible 里重复输出 voices。
-- cast 只保留当前 focus 的核心角色：castFocus=solo 时只输出原卡核心角色本身（不要把母亲/姐妹/伴侣/追求者/路人写入 cast）；ensemble 时只输出原卡的核心角色，最多 coreCastCount 个。其他人物写进 relationMap/worldFacts，不要为每个 NPC 输出 cast 或 voice。
+- cast 只保留当前 focus 的核心角色：castFocus=solo 时只输出原卡核心角色本身（不要把母亲/姐妹/伴侣/追求者/路人写入 cast）；ensemble 时把所有有独立人物条目的核心角色（母亲、姐姐、核心家人/伴侣等）各自输出为独立 cast，最多 8 个，禁止因单卡默认只输出一人。其他人物写进 relationMap/worldFacts，不要为每个 NPC 输出 cast 或 voice。
 - cast 条目可带可选 relRole（peer_ally|elder_authority|partner_existing|rival_outsider，缺省 peer_ally）；按原卡/世界书的关系位置判断，不要把所有角色默认写成同辈。
 - 输出必须是可被 JSON.parse 直接解析的完整对象；宁可省略次要细节，也不能在中途截断。路线图节点保持精简：past/current 只保留必要节点，forecast 3~8 个，node.spoiler <=50字。
 - 每个核心角色必须有四项 voice（每项<=80字），且 voice 只属于这个角色，不能互换。truth 可以负向，也可以正向；gate 尽量对齐 L1/L2 的真实事件。
@@ -190,7 +190,7 @@ const SPINE_SYSTEM = `你是 AutoDirector 的剧情分析员与路线规划员�
 - castFocus=solo 时，禁止设置情敌/第三者/无关反派；world 类事件尽量少给，改给 solo/bond/daily 的二人高浓度事件。
 - arc.customFit 是「口味 × 原卡」定制：把后面 prompt 给出的全局/当前卡画像与喜好，翻译成当前卡允许的势力、规则、道具与人物反差；不得违背 authorIntent 或强改题材底色，必须保留 surpriseSlot（约 20%~30% 意外留白）。若没有画像，也要给出贴合原卡的保底 customFit。locked 初始为 false。
 - 画像、喜好、feedback 与 dislikes 只供后台，绝不可写进 choices 或 offscreen。
-- 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点以 fromNodeIds 数组表达 DAG（多线交汇可多亲，order 拓扑递增）；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 3~8 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。为 current 与关键 forecast 节点提供可选 doneWhen（<=60字，达成条件；未满足时演员只铺垫/试探，满足时放开到可达成节点）。可输出紧凑 crossLinks：[{"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}]；两端必须存在于 roadmap.nodes、fromId 的 order 必须小于 toId（保持拓扑防环），最多 16 条。
+- 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点以 fromNodeIds 数组表达 DAG（多线交汇可多亲，order 拓扑递增）；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 3~8 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。不要把每个节点都绑成 ["main","char:同一角色"]：必须有独立的主线节点、各自独立的个人线节点，以及少而精的 1→N 分叉 / N→1 汇合节点（fromNodeIds 多亲）；普通单线节点只挂其所属角色线，主线节点只挂 main。为 current 与关键 forecast 节点提供可选 doneWhen（<=60字，达成条件；未满足时演员只铺垫/试探，满足时放开到可达成节点）。可输出紧凑 crossLinks：[{"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}]；两端必须存在于 roadmap.nodes、fromId 的 order 必须小于 toId（保持拓扑防环），最多 16 条。
 ${JSON_ONLY}
 输出格式：
 {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":""},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","relRole":"peer_ally","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":"","doneWhen":""}],"crossLinks":[]}}`;
@@ -236,7 +236,7 @@ const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责
 
 八、路线图（唯一未来计划）
 - roadmap 是唯一未来计划；旧版 L1/L2 仅作兼容读取，不得用来改写路线图。
-- 当 prompt 标记 roadmapUpdateDue=true 时，输出 roadmapForecast 和可选 roadmapCrossLinks：roadmapForecast 给 2~8 个新的 forecast 节点，替换未锁定的旧未来节点；必须保留已发生/进行中/锁定节点；用 fromNodeIds 数组表达多线汇合（可多亲）；order 拓扑递增；每条角色路线至少保留一个节点；无效/被拒绝站点标题不得复用；必须根据最近已发生事实、当前角色关系、wish 与最新偏好重推，不能只改标题换皮。roadmapCrossLinks 格式为 {"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}，两端必须在 roadmap 中，fromId 的 order 小于 toId，最多 16 条。
+- 当 prompt 标记 roadmapUpdateDue=true 时，输出 roadmapForecast 和可选 roadmapCrossLinks：roadmapForecast 给 2~8 个新的 forecast 节点，替换未锁定的旧未来节点；必须保留已发生/进行中/锁定节点；用 fromNodeIds 数组表达多线汇合（可多亲）；order 拓扑递增；每条角色路线至少保留一个节点；无效/被拒绝站点标题不得复用；必须根据最近已发生事实、当前角色关系、wish 与最新偏好重推，不能只改标题换皮。不要把所有节点都写成 ["main","char:同一角色"]；普通单线节点只挂所属角色线，主线节点只挂 main，真分叉/汇合才使用多亲。roadmapCrossLinks 格式为 {"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}，两端必须在 roadmap 中，fromId 的 order 小于 toId，最多 16 条。
 - 新节点格式：{"id":"","order":1,"title":"","spoiler":"","status":"forecast","lineIds":["main","char:角色名"],"fromNodeIds":["当前节点id"],"origin":"director","locked":false,"stale":false,"branchSeed":"","triggerHint":"","doneWhen":""}。
 - 若 prompt 没有要求 roadmapUpdateDue，或没有路线图（尚未精读提取），roadmapForecast 必须为 null。
 - 同时必须输出布尔 driftDetected：仅当最近已发生事实明显偏离当前 roadmap（换幕、关系/事件失控、玩家拒绝当前未来）时为 true；普通成功或平稳推进必须为 false。它是下一轮路线重推的触发信号。

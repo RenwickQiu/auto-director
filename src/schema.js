@@ -1,4 +1,4 @@
-/**
+﻿/**
  * AutoDirector schema — pure JS, no host dependencies.
  * Hot snapshot v6 (<= 3.5KB) and cold chat metadata.
  */
@@ -8,7 +8,7 @@ import {
 } from './taste.js';
 
 export const SNAPSHOT_VERSION = 8;
-export const SNAPSHOT_BUDGET_BYTES = 8192;
+export const SNAPSHOT_BUDGET_BYTES = 16384;
 
 export const ROADMAP_LIMITS = Object.freeze({ lines: 9, forecast: 8, pastHot: 6, title: 30, spoiler: 80, horizon: 3, crossLinks: 16 });
 export const ROADMAP_LINE_TYPES = Object.freeze(['main', 'char', 'side']);
@@ -1306,7 +1306,14 @@ function normalizeRoadmapTexts(raw) {
         if (!id || !isPlainObject(value)) continue;
         const spoiler = cleanString(value.spoiler, ROADMAP_LIMITS.spoiler, '');
         const triggerHint = cleanString(value.triggerHint, ROADMAP_LIMITS.spoiler, '');
-        if (spoiler || triggerHint) out[id] = { spoiler, triggerHint };
+        const doneWhen = cleanString(value.doneWhen, 80, '');
+        const title = cleanString(value.title, ROADMAP_LIMITS.title, '');
+        if (spoiler || triggerHint || doneWhen || title) out[id] = {
+            ...(title ? { title } : {}),
+            ...(spoiler ? { spoiler } : {}),
+            ...(triggerHint ? { triggerHint } : {}),
+            ...(doneWhen ? { doneWhen } : {}),
+        };
     }
     return out;
 }
@@ -1456,248 +1463,71 @@ function short(value, n) {
     return clipText(String(value ?? ''), n);
 }
 
-function castSqueeze(state, { voice = 28, mask = 24, vibe = 16, gate = 44, flaw = 40, truth = 50, memo = 2, aspects = 1 } = {}) {
-    for (const c of Object.values(state.cast)) {
-        c.voice = {
-            speech: short(c.voice.speech, voice),
-            coreDrive: short(c.voice.coreDrive, voice),
-            taboo: short(c.voice.taboo, voice),
-            contrast: short(c.voice.contrast, voice),
-        };
-        c.actorMask = short(c.actorMask, mask);
-        c.vibe = short(c.vibe, vibe);
-        c.gate = short(c.gate, gate);
-        c.flaw = short(c.flaw, flaw);
-        c.truth = short(c.truth, truth);
-        if (memo === 0) c.memo = [];
-        else if (c.memo.length > memo) c.memo = c.memo.slice(-memo);
-        if (aspects === 0) c.aspects = [];
-        else if (c.aspects.length > aspects) c.aspects = c.aspects.slice(-aspects);
-    }
-}
-
-function choicesSqueeze(state, { count = 4, label = 12, text = 42, checkLabel = 10, stakes = 36 } = {}) {
-    const keepChecks = state.choices.some((c) => c.check);
-    state.choices = state.choices.slice(0, count).map((c) => ({
-        ...c,
-        label: short(c.label, label),
-        text: short(c.text, text),
-        check: c.check ? {
-            ...c.check,
-            label: short(c.check.label, checkLabel),
-            stakes: short(c.check.stakes, stakes),
-        } : null,
-    })).filter((c) => c.label && c.text);
-    if (!keepChecks) state.choices = state.choices.map((c) => ({ ...c, check: null }));
-}
-
-/**
- * Fit a snapshot within the byte budget. Trims decorative/optional detail first,
- * then progressively compresses all strings. Hard constraints (caps) stay intact.
- */
-function roadmapSqueeze(state, { title = 30, spoiler = 80, past = 6, forecast = 4, label = 24, links = ROADMAP_LIMITS.crossLinks, hint = 32, linkLabel = label } = {}) {
-    const rm = state.roadmap;
-    if (!rm || !Array.isArray(rm.nodes)) return;
-    rm.crossLinks = (rm.crossLinks || []).slice(0, links).map((l) => ({ ...l, label: short(l.label, Math.max(0, Math.min(24, linkLabel))) }));
-    const pastNodes = rm.nodes.filter((n) => n.status === 'past').slice(-past);
-    const openAll = rm.nodes.filter((n) => n.status !== 'past');
-    const required = [];
-    for (const line of rm.lines.filter((l) => l.type === 'char')) {
-        const first = openAll.find((n) => (n.lineIds || []).includes(line.id));
-        if (first && !required.includes(first)) required.push(first);
-    }
-    const head = [...new Set([...openAll.filter((n) => n.status === 'current'), ...openAll.filter((n) => n.locked), ...required])];
-    const rest = openAll.filter((n) => !head.includes(n));
-    const openNodes = [...head, ...rest].slice(0, Math.max(forecast + 1, head.length));
-    rm.lines = rm.lines.slice(0, ROADMAP_LIMITS.lines).map((l) => ({ ...l, label: short(l.label, label) }));
-    rm.nodes = [...pastNodes, ...openNodes].sort((a, b) => a.order - b.order).map((n, i) => ({
-        ...n,
-        order: i + 1,
-        title: short(n.title, title),
-        spoiler: short(n.spoiler, spoiler),
-        branchSeed: short(n.branchSeed, 24),
-        triggerHint: short(n.triggerHint, hint),
-        rippleReason: n.stale ? short(n.rippleReason, 40) : '',
-    }));
-    const keptIds = new Set(rm.nodes.map((n) => n.id));
-    rm.crossLinks = (rm.crossLinks || [])
-        .filter((l) => keptIds.has(l.fromId) && keptIds.has(l.toId))
-        .slice(0, links)
-        .map((l) => ({ ...l, label: short(l.label, Math.max(0, Math.min(24, linkLabel))) }));
-}
-
 export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
     const state = normalizeHotState(raw);
-    // Hot ceiling: archive-before-trim is the controller's job; fit only enforces
-    // the per-message ceiling so a message can never carry unbroken history.
     const pastNodes = state.roadmap.nodes.filter((n) => n.status === 'past').slice(-ROADMAP_LIMITS.pastHot);
     const restNodes = state.roadmap.nodes.filter((n) => n.status !== 'past');
     state.roadmap = normalizeRoadmap({ ...state.roadmap, nodes: [...pastNodes, ...restNodes] });
     if (snapshotBytes(state) <= budgetBytes) return state;
 
-    // Tier 1 — shorten text aggressively without dropping lanes, cast, queue,
-    // recent event cooldown, or roadmap topology.
-    castSqueeze(state, { voice: 3, mask: '', vibe: '', gate: 6, flaw: 5, truth: 6, memo: 0, aspects: 0 });
-    state.threads = state.threads.slice(0, 1).map((t) => ({ ...t, note: short(t.note, 8) }));
-    state.queue = state.queue.slice(0, LIMITS.queue).map((c) => ({ ...c, cue: short(c.cue, 8) }));
-    state.arc.l2 = state.arc.l2.slice(0, 2).map((n) => ({ ...n, text: short(n.text, 8) }));
-    state.arc.l1 = state.arc.l1.map((n) => ({ ...n, goal: short(n.goal, 4) }));
-    state.arc.secrets = state.arc.secrets.slice(0, 1).map((s) => short(s, 8));
-    state.arc.authorIntent = {
-        ...state.arc.authorIntent,
-        premise: short(state.arc.authorIntent.premise, 18),
-        tone: short(state.arc.authorIntent.tone, 8),
-        hookSeeds: state.arc.authorIntent.hookSeeds.slice(0, 1).map((s) => short(s, 8)),
-    };
-    state.arc.l0 = short(state.arc.l0, 14);
-    state.arc.endgame = short(state.arc.endgame, 14);
-    state.offscreen = '';
-    state.wish = short(state.wish, 12);
+    // Safety invariant: fitSnapshot NEVER prunes cast/lanes/roadmap topology and
+    // NEVER truncates node titles, storyBible/authorIntent, triggerHint/doneWhen
+    // or other authored prose. Cold storage is the source of truth for long
+    // roadmap/source text; only clearly non-critical fields are compressed here.
     state.optionalReplies = [];
-    roadmapSqueeze(state, { title: 6, spoiler: 0, past: 6, forecast: 6, label: 6, links: 12, hint: 0, linkLabel: 0 });
-    state.antiRepeat.recentEvents = (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents);
-    if (!state.blindspots?.length) delete state.blindspots;
-    if (!state.directorNotes?.length) delete state.directorNotes;
-    if (!state.usedEventIds?.length) delete state.usedEventIds;
-    state.arc.customFit = normalizeCustomFit({ locked: state.arc.customFit?.locked === true });
-    if (state.turn) {
-        state.turn = {
-            cueType: state.turn.cueType ? short(state.turn.cueType, 12) : null,
-            choiceTone: state.turn.choiceTone ? short(state.turn.choiceTone, 10) : null,
-            choiceLabel: state.turn.choiceLabel ? short(state.turn.choiceLabel, 8) : null,
-            sceneTag: state.turn.sceneTag ? {
-                mode: short(state.turn.sceneTag.mode, 8),
-                loc: short(state.turn.sceneTag.loc, 16),
-                activity: short(state.turn.sceneTag.activity, 16),
-                register: short(state.turn.sceneTag.register, 8),
-            } : null,
-        };
-    }
-    choicesSqueeze(state, { count: 4, label: 4, text: 8, checkLabel: 4, stakes: 0 });
-    state.antiRepeat.recentScenes = state.antiRepeat.recentScenes.slice(-1);
-    state.antiRepeat.recentIntimate = [];
-    if (state.lastRoll) state.lastRoll.label = short(state.lastRoll.label, 16);
-    if (snapshotBytes(state) <= budgetBytes) return state;
-
-    // Tier 2 — strong compression.
-    castSqueeze(state, { voice: 16, mask: '', vibe: '', gate: 24, flaw: 24, truth: 28, memo: 0, aspects: 0 });
-    state.threads = state.threads.slice(0, 1).map((t) => ({ ...t, note: short(t.note, 14) }));
-    state.queue = state.queue.slice(0, 1).map((c) => ({ ...c, cue: short(c.cue, 52) }));
-    state.arc.l2 = state.arc.l2.slice(0, 1).map((n) => ({ ...n, text: short(n.text, 26) }));
-    state.arc.l1 = state.arc.l1.map((n) => ({ ...n, goal: short(n.goal, 30) }));
-    state.arc.secrets = state.arc.secrets.slice(0, 1).map((s) => short(s, 22));
-    state.arc.authorIntent = {
-        ...state.arc.authorIntent,
-        premise: short(state.arc.authorIntent.premise, 38),
-        tone: short(state.arc.authorIntent.tone, 14),
-        hookSeeds: state.arc.authorIntent.hookSeeds.slice(0, 1).map((s) => short(s, 18)),
-    };
-    state.arc.l0 = short(state.arc.l0, 38);
-    state.arc.endgame = short(state.arc.endgame, 38);
-    state.offscreen = short(state.offscreen, 20);
-    state.wish = short(state.wish, 20);
-    state.optionalReplies = state.optionalReplies.slice(0, 1).map((s) => short(s, 10));
-    roadmapSqueeze(state, { title: 12, spoiler: 24, past: 4, forecast: 4, label: 8, links: 8 });
-    state.antiRepeat.recentEvents = (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents);
+    state.antiRepeat.recentScenes = state.antiRepeat.recentScenes.slice(-3);
+    state.antiRepeat.recentIntimate = state.antiRepeat.recentIntimate.slice(-2);
+    state.threads = state.threads.slice(0, 3).map((t) => ({ ...t, note: short(t.note, 48) }));
+    state.queue = state.queue.map((c) => ({ ...c, cue: short(c.cue, 160) }));
+    state.choices = state.choices.slice(0, LIMITS.choicesMax).map((c) => ({
+        ...c,
+        text: short(c.text, 80),
+        check: c.check ? { ...c.check, stakes: short(c.check.stakes, 48) } : null,
+    }));
+    state.offscreen = short(state.offscreen, 80);
+    state.wish = short(state.wish, 48);
+    state.arc.l1 = state.arc.l1.map((n) => ({ ...n, goal: short(n.goal, 120) }));
+    state.arc.l2 = state.arc.l2.slice(0, LIMITS.l2).map((n) => ({ ...n, text: short(n.text, 80) }));
+    state.arc.secrets = state.arc.secrets.slice(0, LIMITS.secrets).map((s) => short(s, 100));
+    state.arc.l0 = short(state.arc.l0, 80);
+    state.arc.endgame = short(state.arc.endgame, 80);
     state.arc.customFit = normalizeCustomFit({
         ...state.arc.customFit,
-        tropeBlend: short(state.arc.customFit.tropeBlend || state.arc.customFit.coreTwist, 16),
-        coreTwist: short(state.arc.customFit.coreTwist || state.arc.customFit.tropeBlend, 16),
-        pacingStyle: short(state.arc.customFit.pacingStyle, 16),
-        castAngle: short(state.arc.customFit.castAngle, 16),
-        surpriseSlot: short(state.arc.customFit.surpriseSlot, 16),
+        tropeBlend: short(state.arc.customFit.tropeBlend || state.arc.customFit.coreTwist, 80),
+        coreTwist: short(state.arc.customFit.coreTwist || state.arc.customFit.tropeBlend, 80),
+        pacingStyle: short(state.arc.customFit.pacingStyle, 80),
+        castAngle: short(state.arc.customFit.castAngle, 80),
+        surpriseSlot: short(state.arc.customFit.surpriseSlot, 80),
     });
-    choicesSqueeze(state, { count: 3, label: 8, text: 32, checkLabel: 8, stakes: 0 });
-    state.antiRepeat.recentScenes = state.antiRepeat.recentScenes.slice(-1);
-    state.antiRepeat.recentIntimate = [];
-    state.turn = null;
-    if (state.pendingCheck) state.pendingCheck.stakes = short(state.pendingCheck.stakes, 24);
-    if (state.lastRoll) state.lastRoll.label = short(state.lastRoll.label, 10);
     if (snapshotBytes(state) <= budgetBytes) return state;
 
-    // Tier 3 — strip everything non-essential while keeping state playable.
-    castSqueeze(state, { voice: 10, mask: '', vibe: '', gate: 14, flaw: 14, truth: 16, memo: 0, aspects: 0 });
-    state.threads = [];
-    state.queue = [];
-    state.arc.l2 = [];
-    state.arc.customFit = { ...emptyCustomFit(), locked: state.arc.customFit?.locked === true };
-    state.arc.secrets = [];
-    state.arc.authorIntent = {
-        ...state.arc.authorIntent,
-        premise: short(state.arc.authorIntent.premise, 26),
-        tone: short(state.arc.authorIntent.tone, 10),
-        hookSeeds: [],
-    };
-    state.arc.l0 = short(state.arc.l0, 28);
-    state.arc.endgame = short(state.arc.endgame, 28);
-    state.arc.l1 = state.arc.l1.slice(0, 4).map((n) => ({ ...n, goal: short(n.goal, 22) }));
-    state.offscreen = '';
-    state.wish = '';
-    state.optionalReplies = [];
-    roadmapSqueeze(state, { title: 8, spoiler: 14, past: 2, forecast: 3, label: 6, links: 4 });
-    state.antiRepeat = { recentScenes: [], recentIntimate: [], recentEvents: (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents) };
-    choicesSqueeze(state, { count: 3, label: 7, text: 24, checkLabel: 6, stakes: 0 });
-    if (state.pendingCheck) state.pendingCheck.stakes = '';
-    if (state.lastRoll) state.lastRoll.label = short(state.lastRoll.label, 8);
-    if (snapshotBytes(state) <= budgetBytes) return state;
-
-    // Tier 4 — drop non-essential edge data, shrink cast count.
+    // Second non-critical compaction pass; critical state remains untouched.
+    state.threads = state.threads.slice(0, 2).map((t) => ({ ...t, note: short(t.note, 32) }));
+    state.queue = state.queue.map((c) => ({ ...c, cue: short(c.cue, 100) }));
     state.choices = state.choices.slice(0, 3).map((c) => ({
         ...c,
-        label: short(c.label, 6),
-        text: short(c.text, 18),
-        check: c.check ? { ...c.check, label: short(c.check.label, 6), stakes: '' } : null,
-    })).filter((c) => c.label && c.text);
-    state.arc.l1 = state.arc.l1.map((n) => ({ ...n, goal: short(n.goal, 18) }));
-    state.arc.l0 = short(state.arc.l0, 22);
-    state.arc.endgame = short(state.arc.endgame, 22);
-    state.arc.authorIntent.premise = short(state.arc.authorIntent.premise, 20);
-    state.arc.authorIntent.tone = short(state.arc.authorIntent.tone, 8);
-    roadmapSqueeze(state, { title: 6, spoiler: 10, past: 1, forecast: 2, label: 4, links: 2 });
-    if (state.pendingCheck) {
-        state.pendingCheck.label = short(state.pendingCheck.label, 6);
-        state.pendingCheck.stakes = '';
-    }
-    castSqueeze(state, { voice: 8, mask: '', vibe: '', gate: 12, flaw: 12, truth: 12, memo: 0, aspects: 0 });
-    while (snapshotBytes(state) > budgetBytes && Object.keys(state.cast).length > 1) {
-        const keys = Object.keys(state.cast);
-        delete state.cast[keys[keys.length - 1]];
-    }
+        text: short(c.text, 56),
+        check: c.check ? { ...c.check, stakes: short(c.check.stakes, 28) } : null,
+    }));
+    state.arc.l1 = state.arc.l1.map((n) => ({ ...n, goal: short(n.goal, 80) }));
+    state.arc.l2 = state.arc.l2.slice(0, 2).map((n) => ({ ...n, text: short(n.text, 56) }));
+    state.arc.secrets = state.arc.secrets.slice(0, 3).map((s) => short(s, 64));
+    state.arc.l0 = short(state.arc.l0, 56);
+    state.arc.endgame = short(state.arc.endgame, 56);
+    state.offscreen = short(state.offscreen, 48);
+    state.wish = short(state.wish, 32);
     if (snapshotBytes(state) <= budgetBytes) return state;
 
-    // Tier 5 — last-resort compaction. Never exceeds the byte budget.
-    state.choices = state.choices.slice(0, 3).map((c) => ({ ...c, label: short(c.label, 4), text: short(c.text, 12), check: c.check ? { ...c.check, label: short(c.check.label, 4) } : null })).filter((c) => c.label && c.text);
-    state.arc.l1 = state.arc.l1.slice(0, 4).map((n) => ({ ...n, goal: short(n.goal, 12) }));
-    state.arc.authorIntent.premise = short(state.arc.authorIntent.premise, 14);
-    castSqueeze(state, { voice: 4, mask: '', vibe: '', gate: 8, flaw: 8, truth: 8, memo: 0, aspects: 0 });
-    if (state.lastRoll) {
-        state.lastRoll.label = short(state.lastRoll.label, 6);
-        state.lastRoll.target = short(state.lastRoll.target, 8);
-    }
-    while (snapshotBytes(state) > budgetBytes && Object.keys(state.cast).length > 0) {
-        const keys = Object.keys(state.cast);
-        delete state.cast[keys[keys.length - 1]];
-    }
-    if (snapshotBytes(state) > budgetBytes) {
-        state.choices = state.choices.map((c) => ({ ...c, check: null })).slice(0, 3);
-    }
-    if (snapshotBytes(state) > budgetBytes) {
-        state.choices = [];
-    }
-    if (snapshotBytes(state) > budgetBytes) {
-        state.arc.l1 = [];
-        state.arc.authorIntent = normalizeAuthorIntent({});
-    }
-    if (snapshotBytes(state) > budgetBytes) {
-        state.arc.l0 = '';
-        state.arc.endgame = '';
-        state.pendingCheck = null;
-        state.lastRoll = null;
-        state.offscreen = '';
-    }
+    // Last pass: drop only optional UI conveniences. If the authored state is
+    // still above budget, return it intact instead of damaging story data.
+    state.optionalReplies = [];
+    state.threads = state.threads.slice(0, 1).map((t) => ({ ...t, note: short(t.note, 20) }));
+    state.choices = state.choices.slice(0, 2).map((c) => ({ ...c, text: short(c.text, 40), check: c.check ? { ...c.check, stakes: '' } : null }));
+    state.antiRepeat.recentScenes = state.antiRepeat.recentScenes.slice(-2);
+    state.antiRepeat.recentIntimate = state.antiRepeat.recentIntimate.slice(-1);
+    state.arc.customFit = normalizeCustomFit({ locked: state.arc.customFit?.locked === true });
     return state;
 }
-
 export function isValidSnapshot(raw) {
     return isPlainObject(raw) && isPlainObject(raw.arc) && Array.isArray(raw.arc.l1);
 }

@@ -7,6 +7,7 @@ import { needsEventRefill } from '../src/engine.js';
 
 register('./mock-loader.mjs', import.meta.url);
 const { AutoDirectorApp } = await import('../src/index.js');
+const { createUI } = await import('../src/ui.js');
 const { __resetMock, __getMock } = await import('./mock-adapter.js');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -656,4 +657,106 @@ test('controller mock: temporary director note outranks a queued auto event, def
     await app.finalizeMessage(mock.chat.length - 1, 'normal');
     assert.equal(app.hot.directorNotes.length, 0, '1-turn note expires after finalization');
     assert.equal(app.cold.eventDeck.find((e) => e.id === 'ev_auto_q').used, false);
+});
+
+test('UI regression: five-character card renders full titles/theme, one detail card, true Git Graph lanes and no false merges', async () => {
+    const names = ['沈曼青', '顾婉婷', '顾雅琳', '顾诗涵', '顾语汐'];
+    const lines = [
+        { id: 'main', type: 'main', label: '主线', color: '#e2a856' },
+        ...names.map((name, i) => ({ id: `char:${name}`, type: 'char', label: name, color: ['#7aa8e8', '#e9a4c6', '#8fd3b0', '#e2c070', '#b9a4e8'][i] })),
+    ];
+    const preview = '完整摘要内容，必须原样显示且不能截断。';
+    const nodes = [
+        { id: 'm1', order: 1, title: '午后的双人游', spoiler: '', status: 'past', lineIds: ['main'], origin: 'extract', fromNodeIds: [] },
+        { id: 'c1', order: 2, title: '电话成了挡箭牌', spoiler: '', status: 'past', lineIds: ['main', 'char:顾语汐'], origin: 'extract', fromNodeIds: ['m1'] },
+        { id: 'cur', order: 3, title: '晚宴前的空白', spoiler: '', status: 'current', lineIds: ['main', 'char:顾语汐'], origin: 'extract', fromNodeIds: ['c1'], isPivot: true, fateRoll: { span: 4, d6: 5, mode: 'right', targetLineId: 'char:顾婉婷', kind: 'expose', vibe: 'pressure_clash' } },
+        { id: 'f1', order: 4, title: '第一次违抗的试探', spoiler: '', status: 'forecast', lineIds: ['char:顾婉婷'], origin: 'extract', fromNodeIds: ['cur'] },
+        { id: 'f2', order: 5, title: '门被推开的瞬间', spoiler: '', status: 'forecast', lineIds: ['char:顾雅琳'], origin: 'extract', fromNodeIds: ['cur'] },
+        { id: 'f3', order: 6, title: '话术与坦白', spoiler: '', status: 'forecast', lineIds: ['char:顾诗涵'], origin: 'extract', fromNodeIds: ['cur'] },
+        { id: 'f4', order: 7, title: '摊牌之后的结算', spoiler: '', status: 'forecast', lineIds: ['char:沈曼青', 'char:顾语汐'], origin: 'extract', fromNodeIds: ['f1', 'f2', 'f3'] },
+    ];
+    const textFields = Object.fromEntries(nodes.map((n) => [n.id, { title: n.title, spoiler: `${n.title}：${preview}`, triggerHint: `${n.title}的触发提示`, doneWhen: `${n.title}的达成条件` }]));
+    const premise = '顾家独子顾宁被母亲与四位姐姐的畸形家规供养成绝对中心，姐姐们婚恋各有羁绊却仍以身相侍，玩家在掌控、禁忌与暴露风险间游走。';
+    const tone = '奢靡温婉、禁忌暧昧、暗流张力、掌控快感、随时会被撞破的紧张';
+    const hooks = ['开场午茶中顾婉婷借整理衣领试探，赵立峰书房门随时会开', '沈曼青用现代话术包装家规，亲自策划并监控女儿服务儿子'];
+    const hot = {
+        castFocus: 'ensemble',
+        cast: Object.fromEntries(names.map((name) => [name, { rel: 'guarded', relRole: name === '沈曼青' ? 'elder_authority' : 'peer_ally', aff: 20, guard: 80 }])),
+        arc: { authorIntent: { premise: '顾家独子顾宁被母亲与四位姐姐的畸形家', tone: '奢靡温婉、禁忌暧', hookSeeds: ['开场午茶中顾婉婷'], locked: false }, customFit: {} },
+        roadmap: { lines, nodes, crossLinks: [{ id: 'x-m1-f4', fromId: 'm1', toId: 'f4', kind: 'expose', label: '暗线浮出' }] },
+        directorNotes: [],
+        choices: [], queue: [], threads: [],
+    };
+    const view = {
+        hot,
+        cold: { storyBible: { authorIntent: { premise, tone, hookSeeds: hooks, locked: false } }, roadmapTexts: textFields, lastRoadmapUndo: null },
+        settings: { spoilerBlur: false, enabled: true, globalTaste: {}, narrativePace: 'standard', pauseRoadmap: false },
+        cardTaste: {}, roadmapTexts: textFields, busyKind: null, apiError: null,
+        characters: { characters: [{ name: '顾语汐' }], primary: { name: '顾语汐' }, isGroup: false, hasActiveChat: true },
+    };
+    const ui = createUI({ getView: () => view });
+    const html = ui._roadmapHtml();
+    assert.match(html, /午后的双人游/);
+    assert.match(html, /电话成了挡箭牌/);
+    assert.match(html, /门被推开的瞬间/);
+    assert.match(html, /摊牌之后的结算/);
+    assert.match(html, new RegExp(premise.slice(0, 30)));
+    assert.match(html, /奢靡温婉、禁忌暧昧/);
+    assert.match(html, /开场午茶中顾婉婷/);
+    assert.doesNotMatch(html, /题材融合|节奏取舍|角色魅力|意外留白/);
+    assert.doesNotMatch(html, /来自：/);
+    assert.equal((html.match(/class="ad-rm-node /g) || []).length, 1, 'only one node detail card may be expanded');
+    assert.match(html, /晚宴前的空白：完整摘要内容/, 'the default detail card is the current node with its full cold summary');
+    assert.doesNotMatch(html, /尚未展开/);
+    assert.doesNotMatch(html, /摘要已遮罩/);
+    ui.local.roadmapOpenId = 'c1';
+    const pastHtml = ui._roadmapHtml();
+    assert.match(pastHtml, /电话成了挡箭牌：完整摘要内容/, 'selecting a past node shows its full cold summary');
+
+    const lineById = Object.fromEntries(lines.map((l) => [l.id, l]));
+    const tree = ui._roadmapTreeHtml(nodes, {
+        statusLabel: { past: '已发生', current: '进行中', forecast: '预测延伸' }, lineById,
+        filterLine: 'all', selectedId: 'cur', crossLinks: hot.roadmap.crossLinks, lines,
+    });
+    const xs = new Set([...tree.matchAll(/data-x="([-\d.]+)"/g)].map((m) => Number(m[1])));
+    assert.ok(xs.size >= 3, `expected >=3 distinct node x positions, got ${[...xs]}`);
+    const pk = [...tree.matchAll(/d="M ([-\d.]+) [-\d.]+ C [-\d.]+ [-\d.]+, [-\d.]+ [-\d.]+, ([-\d.]+) [-\d.]+"/g)];
+    assert.ok(pk.some((m) => m[1] !== m[2]), 'expected a non-vertical Bézier edge');
+    assert.match(tree, /ad-git-edge/);
+    assert.match(tree, /ad-git-cross/);
+    const curCard = tree.match(/<button[^>]*data-id="cur"[^>]*>[\s\S]*?<\/button>/);
+    assert.ok(curCard);
+    assert.doesNotMatch(curCard[0], /交汇/, 'main + single character line is not a merge');
+    const mergeCard = tree.match(/<button[^>]*data-id="f4"[^>]*>[\s\S]*?<\/button>/);
+    assert.ok(mergeCard);
+    assert.match(mergeCard[0], /交汇/);
+});
+
+test('old snapshot repair: cold spine log restores full titles/summaries/theme without touching cast or lanes', () => {
+    __resetMock({ settings: fixtureSettings(), chat: baseChat() });
+    const app = new AutoDirectorApp();
+    app.cold = {
+        storyBible: { authorIntent: { premise: '顾家独子顾宁被母亲与四位姐姐的畸形家规供养成绝对中心', tone: '奢靡温婉、禁忌暧昧、暗流张力', hookSeeds: ['开场午茶中顾婉婷借整理衣领试探'] } },
+        roadmapTexts: {}, runLog: [{
+            kind: 'spine', status: 'ok', output: JSON.stringify({
+                roadmap: { nodes: [{ id: 'st2', title: '电话成了挡箭牌', spoiler: '顾语汐开免提拿弟弟当理由谢绝陈子昂。', triggerHint: '陈子昂的来电', doneWhen: '她把电话挂断并继续黏着顾宁。' }] },
+            }),
+        }],
+    };
+    app.hot = normalizeHotState({
+        v: 8, castFocus: 'solo', cast: { 顾语汐: { rel: 'tangle', aff: 40, guard: 50 } },
+        arc: { authorIntent: { premise: '顾家独子顾宁被母亲与四位姐姐的畸形家', tone: '奢靡温婉、禁忌暧', hookSeeds: ['开场午茶中顾婉婷'] } },
+        roadmap: {
+            lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:顾语汐', type: 'char', label: '顾语汐' }],
+            nodes: [{ id: 'st2', order: 2, title: '电话成了挡箭', status: 'past', lineIds: ['char:顾语汐'], fromNodeIds: [] }],
+        },
+    });
+    assert.equal(app.recoverRoadmapFromSpineLog(), true);
+    const node = app.hot.roadmap.nodes.find((n) => n.id === 'st2');
+    assert.equal(node.title, '电话成了挡箭牌');
+    assert.equal(app.cold.roadmapTexts.st2.spoiler, '顾语汐开免提拿弟弟当理由谢绝陈子昂。');
+    assert.equal(app.cold.roadmapTexts.st2.doneWhen, '她把电话挂断并继续黏着顾宁。');
+    assert.equal(app.hot.arc.authorIntent.premise, '顾家独子顾宁被母亲与四位姐姐的畸形家规供养成绝对中心');
+    assert.equal(Object.keys(app.hot.cast).length, 1, 'repair must not invent or drop cast');
+    assert.equal(app.hot.roadmap.lines.length, 2);
 });

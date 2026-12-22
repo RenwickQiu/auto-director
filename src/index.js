@@ -7,7 +7,7 @@ import * as adapter from './adapter.js';
 import { createUI } from './ui.js';
 import {
     normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, isPlainObject,
-    LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node,
+    LIMITS, ROADMAP_LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node,
     normalizeRoadmap, rerollRoadmapNode as rerollRoadmapNodePure, rerollRoadmapFuture as rerollRoadmapFuturePure,
     makeRoadmapUndo, undoRoadmap as undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes, applyRoadmapForecastPlan,
 } from './schema.js';
@@ -16,7 +16,7 @@ import {
     shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue,
     canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices,
     makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent,
-    availableCastNames, isFocusSceneLocked, arbitrateDramaticBudget,
+    availableCastNames, isFocusSceneLocked, arbitrateDramaticBudget, inferCoreCastCountFromWorld,
 } from './engine.js';
 import {
     buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
@@ -555,7 +555,9 @@ export class AutoDirectorApp {
         this.cold.turnsSinceProfile = reconciled.turnsSinceProfile;
         this.cold.turnsSinceLearn = reconciled.turnsSinceProfile;
         const found = findLatestSnapshot(chat);
-        this.hot = this.fitHot(found ? found.snapshot : defaultHotState());
+        this.hot = found ? normalizeHotState(found.snapshot) : defaultHotState();
+        try { this.recoverRoadmapFromSpineLog(); } catch { /* recovery is best-effort */ }
+        this.hot = this.fitHot(this.hot);
         this.hot.castFocus = resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
         this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
         this.syncEventDeckUsageFromHot();
@@ -660,6 +662,56 @@ export class AutoDirectorApp {
         if (!Array.isArray(this.cold?.eventDeck)) return;
         const used = new Set(this.hot?.usedEventIds || []);
         for (const card of this.cold.eventDeck) card.used = used.has(card.id);
+    }
+
+    // One-time recovery for chats built by older builds that truncated the hot
+    // snapshot (titles/summaries) while the complete spine output survived in
+    // the cold run log. Never overwrites longer, newer cold text with a shorter
+    // fragment.
+    recoverRoadmapFromSpineLog() {
+        const log = Array.isArray(this.cold?.runLog) ? this.cold.runLog : [];
+        const entry = [...log].reverse().find((r) => /spine/i.test(String(r?.kind || '')) && r?.status === 'ok' && r?.output);
+        if (!entry) return false;
+        let obj = null;
+        try { obj = JSON.parse(entry.output); } catch { obj = repairJson(entry.output); }
+        if (!isPlainObject(obj)) return false;
+        const rawNodes = Array.isArray(obj.roadmap?.nodes) ? obj.roadmap.nodes : [];
+        const rawById = new Map(rawNodes.filter(isPlainObject).map((n) => [String(n.id || ''), n]));
+        if (!rawById.size) return false;
+        const hot = this.hot;
+        let changed = false;
+        const sbAi = this.cold.storyBible?.authorIntent;
+        if (isPlainObject(sbAi)) {
+            const ai = hot.arc.authorIntent;
+            const repaired = { ...ai };
+            for (const [key, max] of [['premise', 80], ['tone', 40]]) {
+                const full = cleanString(sbAi[key], max, '');
+                if (full && (!repaired[key] || (full.length > repaired[key].length && full.startsWith(repaired[key])))) repaired[key] = full;
+            }
+            const fullHooks = Array.isArray(sbAi.hookSeeds) ? sbAi.hookSeeds.map((h) => cleanString(h, 60, '')).filter(Boolean) : [];
+            if (fullHooks.length && (!Array.isArray(repaired.hookSeeds) || !repaired.hookSeeds.length
+                || (repaired.hookSeeds.length === 1 && fullHooks.length > 1 && repaired.hookSeeds.every((h) => fullHooks.some((f) => f === h || f.startsWith(h)))))) repaired.hookSeeds = fullHooks;
+            if (JSON.stringify(repaired) !== JSON.stringify(ai)) { hot.arc.authorIntent = repaired; changed = true; }
+        }
+        if (!this.cold.roadmapTexts || typeof this.cold.roadmapTexts !== 'object') this.cold.roadmapTexts = {};
+        for (const node of hot.roadmap.nodes || []) {
+            const raw = rawById.get(String(node.id || ''));
+            if (!raw) continue;
+            const fullTitle = cleanString(raw.title, ROADMAP_LIMITS.title, '');
+            if (fullTitle && (!node.title || (fullTitle.length > node.title.length && fullTitle.startsWith(node.title)))) {
+                node.title = fullTitle;
+                changed = true;
+            }
+            const prev = this.cold.roadmapTexts[node.id] || {};
+            for (const [field, max] of [['spoiler', ROADMAP_LIMITS.spoiler], ['triggerHint', ROADMAP_LIMITS.spoiler], ['doneWhen', 80]]) {
+                const full = cleanString(raw[field], max, '');
+                if (!full) continue;
+                if (!prev[field] || (full.length > prev[field].length && full.startsWith(prev[field]))) prev[field] = full;
+                if (!node[field]) { node[field] = full; changed = true; }
+            }
+            if (Object.keys(prev).length) this.cold.roadmapTexts[node.id] = prev;
+        }
+        return changed;
     }
 
     addDirectorNote(text, ttl = 1) {
@@ -834,8 +886,11 @@ export class AutoDirectorApp {
             ...positiveStyleRules(this.cardTaste, this.settings.globalTaste, 2),
             ...tastePolicy.styleTags,
         ])].slice(0, 2);
+        // Long roadmap text (doneWhen/spoiler/triggerHint) lives in cold storage;
+        // hydrate a prompt-only copy so the stage can see the current node goal.
+        const promptHot = { ...hotForTurn, roadmap: this.roadmapWithTexts(hotForTurn.roadmap) };
         let prompt = buildActorPrompt({
-            cue: cue?.cue || '', hot: hotForTurn, settings: this.settings, actorName: actor?.name || null,
+            cue: cue?.cue || '', hot: promptHot, settings: this.settings, actorName: actor?.name || null,
             futureQueue: hotForTurn.queue, baguNote: this.baguNote, roll: decision.roll,
             shortInput: shortInput || autoRound, autoRound, intimateRest: restEval.active,
             stylePrefs, dislikes, tastePolicy, dramaticPlan,
@@ -2142,10 +2197,16 @@ export class AutoDirectorApp {
             this.charInfo = adapter.readCharacterCards();
             this.coreCastCount = this.charInfo.coreCastCount;
             const info = this.charInfo;
-            const focus = resolveCastFocus({ settings, coreCastCount: info.coreCastCount });
             const entries = await adapter.readWorldEntries();
             this.lastWorldEntries = entries;
             if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+            const inferredCoreCount = inferCoreCastCountFromWorld(entries);
+            const effectiveCoreCount = Math.max(Number(info.coreCastCount) || 1, inferredCoreCount || 0);
+            const effectiveFocus = settings.castFocusMode === 'solo'
+                ? 'solo'
+                : (settings.castFocusMode === 'ensemble' || effectiveCoreCount > 1
+                    ? 'ensemble'
+                    : resolveCastFocus({ settings, coreCastCount: effectiveCoreCount }));
             const deep = buildDeepRead({
                 character: info.primary, entries, maxChars: settings.memorySources.deepReadMaxChars,
                 filterKeywords: settings.loreFilterKeywords || [],
@@ -2164,7 +2225,7 @@ export class AutoDirectorApp {
                     if (!out || out.stale || out.aborted) return false;
                     if (out.error) {
                         if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
-                            this.applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor: ctx.floorId, settings });
+                            this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings });
                         }
                         return false;
                     }
@@ -2172,7 +2233,7 @@ export class AutoDirectorApp {
                     if (!parsed) {
                         if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
                             this.markBackgroundError({ name: 'BadResponse' }, '精读分批');
-                            this.applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor: ctx.floorId, settings });
+                            this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings });
                         }
                         return false;
                     }
@@ -2190,8 +2251,8 @@ export class AutoDirectorApp {
                 maxChars: 12000,
             });
             const spineReq = buildSpineMessages({
-                deepRead: deep, chunkNotes, playerName: info.playerName, settings, focus,
-                coreCastCount: info.coreCastCount, sourceHash: deep.sourceHash,
+                deepRead: deep, chunkNotes, playerName: info.playerName, settings, focus: effectiveFocus,
+                coreCastCount: effectiveCoreCount, sourceHash: deep.sourceHash,
                 taste: this.getTasteContext(), profileContext: this.getProfileContext(), chatHistory,
             });
             const finalOut = await this.runDailyRequest({
@@ -2201,24 +2262,24 @@ export class AutoDirectorApp {
             if (!finalOut || finalOut.stale || finalOut.aborted) return false;
             if (finalOut.error) {
                 if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
-                    this.applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor: ctx.floorId, settings });
+                    this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings });
                 }
                 return false;
             }
             const parsed = parseSpineResponse(finalOut.result, {
-                sourceHash: deep.sourceHash, focus, chunkCount: deep.chunkCount,
+                sourceHash: deep.sourceHash, focus: effectiveFocus, chunkCount: deep.chunkCount,
                 coreNames: (info.characters || []).map((c) => c.name),
             });
             if (!parsed) {
                 this.markBackgroundError({ name: 'BadResponse' }, '建档');
                 if (initial && this.isContext(ctx.chatId, ctx.floorId)) {
-                    this.applyBootstrapFallback({ info, deep, focus, skeleton, targetFloor: ctx.floorId, settings });
+                    this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings });
                 }
                 return false;
             }
             if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
             const applied = this.applyBootstrap({
-                parsed, deep, skeleton, focus, targetFloor: ctx.floorId, reread, initial, settings,
+                parsed, deep, skeleton, focus: effectiveFocus, targetFloor: ctx.floorId, reread, initial, settings,
             });
             if (!applied) return false;
             this.wishDirty = false;
@@ -2793,20 +2854,41 @@ export class AutoDirectorApp {
         };
     }
 
+    roadmapWithTexts(roadmap) {
+        const rm = normalizeRoadmap(roadmap || {});
+        const texts = this.cold?.roadmapTexts || {};
+        return {
+            ...rm,
+            nodes: rm.nodes.map((n) => ({
+                ...n,
+                title: n.title || texts[n.id]?.title || '',
+                spoiler: n.spoiler || texts[n.id]?.spoiler || '',
+                triggerHint: n.triggerHint || texts[n.id]?.triggerHint || '',
+                doneWhen: n.doneWhen || texts[n.id]?.doneWhen || '',
+            })),
+        };
+    }
+
     stashRoadmapTexts(roadmap) {
         if (!this.cold.roadmapTexts || typeof this.cold.roadmapTexts !== 'object') this.cold.roadmapTexts = {};
         const nodes = Array.isArray(roadmap?.nodes) ? roadmap.nodes : [];
         for (const n of nodes) {
             if (!n?.id) continue;
+            const title = String(n.title ?? '').trim();
             const spoiler = String(n.spoiler ?? '').trim();
             const triggerHint = String(n.triggerHint ?? '').trim();
-            if (!spoiler && !triggerHint) continue;
+            const doneWhen = String(n.doneWhen ?? '').trim();
+            if (!title && !spoiler && !triggerHint && !doneWhen) continue;
             const prev = this.cold.roadmapTexts[n.id] || {};
             this.cold.roadmapTexts[n.id] = {
-                spoiler: spoiler || prev.spoiler || '',
-                triggerHint: triggerHint || prev.triggerHint || '',
+                ...prev,
+                ...(title ? { title } : {}),
+                ...(spoiler ? { spoiler } : prev.spoiler ? { spoiler: prev.spoiler } : {}),
+                ...(triggerHint ? { triggerHint } : prev.triggerHint ? { triggerHint: prev.triggerHint } : {}),
+                ...(doneWhen ? { doneWhen } : prev.doneWhen ? { doneWhen: prev.doneWhen } : {}),
             };
         }
+        // Keep existing entries even when a node is temporarily compacted.
         const keys = Object.keys(this.cold.roadmapTexts);
         if (keys.length > LIMITS.roadmapTexts) {
             for (const key of keys.slice(0, keys.length - LIMITS.roadmapTexts)) delete this.cold.roadmapTexts[key];
@@ -2816,7 +2898,7 @@ export class AutoDirectorApp {
     fitHot(rawHot) {
         const normalized = normalizeHotState(rawHot);
         this.stashRoadmapTexts(normalized.roadmap);
-        const nodes = normalized.roadmap.nodes.map((n) => ({ ...n, spoiler: '', triggerHint: '' }));
+        const nodes = normalized.roadmap.nodes.map((n) => ({ ...n, spoiler: '', triggerHint: '', doneWhen: '' }));
         return fitSnapshot({ ...normalized, roadmap: { ...normalized.roadmap, nodes } });
     }
 
