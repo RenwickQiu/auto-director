@@ -1780,6 +1780,9 @@ const __ad_modules = {
         intimates: 4,
         eventDeck: 120,
         recentEvents: 6,
+        blindspots: 8,
+        directorNotes: 3,
+        usedEventIds: 120,
         roadmapTexts: 600,
         directorChat: 20,
         archivedThreads: 20,
@@ -1799,6 +1802,8 @@ const __ad_modules = {
         storyMode: 'plot',
         intimacyMode: 'balanced',
         storyTone: 'auto',
+        narrativePace: 'standard',
+        pauseRoadmap: false,
         romancePace: 'auto',
         showChoicesBar: false,
         showQuickReplies: false,
@@ -2176,12 +2181,15 @@ const __ad_modules = {
         const cue = cleanString(raw.cue, 200, '');
         if (!cue) return null;
         const allowed = ['tease', 'brake', 'anti_rush', 'compress', 'daily_echo', 'world_hook', 'twist', 'solo_spark'];
-        return {
+        const out = {
             type: allowed.includes(raw.type) ? raw.type : 'tease',
             cue,
             stop: raw.stop === true,
             eventId: cleanString(raw.eventId, 24, ''),
         };
+        if (raw.manual === true) out.manual = true;
+        if (['low', 'mid', 'high'].includes(raw.intensity)) out.intensity = raw.intensity;
+        return out;
     }
     
     function normalizeEventCard(raw) {
@@ -2231,7 +2239,9 @@ const __ad_modules = {
         const type = ROADMAP_LINE_TYPES.includes(raw.type) ? raw.type : (id === 'main' ? 'main' : 'side');
         const label = cleanString(raw.label, 24, type === 'main' ? '主线' : type === 'char' ? '角色线' : '支线');
         if (!label) return null;
-        return { id, type, label, color: cleanString(raw.color, 16, type === 'main' ? '#e2a856' : ROADMAP_PALETTE[index % ROADMAP_PALETTE.length]) || '#e2a856' };
+        const line = { id, type, label, color: cleanString(raw.color, 16, type === 'main' ? '#e2a856' : ROADMAP_PALETTE[index % ROADMAP_PALETTE.length]) || '#e2a856' };
+        if (['dormant', 'exited'].includes(raw.lifecycle)) line.lifecycle = raw.lifecycle;
+        return line;
     }
     
     function normalizeFateRoll(raw) {
@@ -2283,6 +2293,12 @@ const __ad_modules = {
         const doneWhen = typeof raw.doneWhen === 'string' ? cleanString(raw.doneWhen, 80, '') : '';
         if (doneWhen) node.doneWhen = doneWhen;
         if (raw.doneWhenMet === true || raw.doneWhen === true || raw.done === true) node.doneWhenMet = true;
+        if (raw.stay !== undefined) {
+            const stay = clampInt(raw.stay, 0, 99, 0);
+            if (stay > 0) node.stay = stay;
+        }
+        if (raw.fateSuspended === true) node.fateSuspended = true;
+        if (raw.bypassed === true) node.bypassed = true;
         return node;
     }
     
@@ -2750,6 +2766,57 @@ const __ad_modules = {
         return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes, crossLinks: nextCrossLinks }), rejected };
     }
     
+    function normalizeBlindspots(raw) {
+        if (!Array.isArray(raw)) return [];
+        const out = [];
+        const ids = new Set();
+        for (let i = 0; i < raw.length && out.length < LIMITS.blindspots; i++) {
+            const item = raw[i];
+            if (!isPlainObject(item)) continue;
+            const fact = cleanString(item.fact, 100, '');
+            if (!fact) continue;
+            let id = cleanString(item.id, 24, '') || `b${i + 1}`;
+            while (ids.has(id)) id = `${id}_${out.length + 1}`;
+            ids.add(id);
+            const knownBy = cleanStringArray(item.knownBy, { maxItems: 6, maxLen: 24 });
+            const blindTo = cleanStringArray(item.blindTo, { maxItems: 6, maxLen: 24 });
+            const knownSet = new Set(knownBy);
+            out.push({ id, fact, knownBy, blindTo: blindTo.filter((n) => !knownSet.has(n)) });
+        }
+        return out;
+    }
+    
+    function normalizeDirectorNotes(raw) {
+        if (!Array.isArray(raw)) return [];
+        const out = [];
+        const ids = new Set();
+        for (let i = 0; i < raw.length; i++) {
+            const item = raw[i];
+            if (!isPlainObject(item) && typeof item !== 'string') continue;
+            const text = cleanString(typeof item === 'string' ? item : item.text, 160, '');
+            if (!text) continue;
+            let id = cleanString(isPlainObject(item) ? item.id : '', 24, '') || `note${i + 1}`;
+            while (ids.has(id)) id = `${id}_${out.length + 1}`;
+            ids.add(id);
+            const ttl = clampInt(isPlainObject(item) ? item.ttl : 1, 1, 3, 1);
+            out.push({ id, text, ttl });
+        }
+        return out.slice(-LIMITS.directorNotes);
+    }
+    
+    function normalizeUsedEventIds(raw) {
+        if (!Array.isArray(raw)) return [];
+        const out = [];
+        const seen = new Set();
+        for (const value of raw) {
+            const id = cleanString(value, 24, '');
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            out.push(id);
+        }
+        return out.slice(-LIMITS.usedEventIds);
+    }
+    
     function normalizeHotState(raw) {
         const r = isPlainObject(raw) ? raw : {};
         const p = isPlainObject(r.pace) ? r.pace : {};
@@ -2826,6 +2893,9 @@ const __ad_modules = {
                 recentIntimate: normalizeRecentIntimates(ar.recentIntimate),
                 recentEvents: normalizeRecentEvents(ar.recentEvents),
             },
+            blindspots: normalizeBlindspots(r.blindspots),
+            directorNotes: normalizeDirectorNotes(r.directorNotes),
+            usedEventIds: normalizeUsedEventIds(r.usedEventIds),
             threads,
             queue,
             choices,
@@ -3027,6 +3097,8 @@ const __ad_modules = {
         const api = isPlainObject(r.api) ? r.api : {};
         const memory = isPlainObject(r.memorySources) ? r.memorySources : {};
         const storyTone = ['auto', 'daily', 'twist', 'chaos'].includes(r.storyTone) ? r.storyTone : d.storyTone;
+        const narrativePace = ['slow_cook', 'standard', 'chaos'].includes(r.narrativePace) ? r.narrativePace : d.narrativePace;
+        const pauseRoadmap = r.pauseRoadmap === true || r.pauseMainPlot === true;
         const romancePace = ['auto', 'slow', 'balanced', 'direct'].includes(r.romancePace) ? r.romancePace : d.romancePace;
         const storyFromTone = { daily: 'daily', twist: 'plot', chaos: 'tease' }[storyTone];
         const paceFromRomance = romancePace === 'auto' ? null : romancePace;
@@ -3041,6 +3113,8 @@ const __ad_modules = {
             storyMode,
             intimacyMode,
             storyTone,
+            narrativePace,
+            pauseRoadmap,
             romancePace,
             showChoicesBar: showQuickReplies || r.showChoicesBar === true,
             showQuickReplies,
@@ -3206,6 +3280,9 @@ const __ad_modules = {
         state.optionalReplies = [];
         roadmapSqueeze(state, { title: 6, spoiler: 0, past: 6, forecast: 6, label: 6, links: 12, hint: 0, linkLabel: 0 });
         state.antiRepeat.recentEvents = (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents);
+        if (!state.blindspots?.length) delete state.blindspots;
+        if (!state.directorNotes?.length) delete state.directorNotes;
+        if (!state.usedEventIds?.length) delete state.usedEventIds;
         state.arc.customFit = normalizeCustomFit({ locked: state.arc.customFit?.locked === true });
         if (state.turn) {
             state.turn = {
@@ -3990,6 +4067,9 @@ const __ad_modules = {
     exports.undoRoadmap = undoRoadmap;
     exports.rerollRoadmapNode = rerollRoadmapNode;
     exports.rerollRoadmapFuture = rerollRoadmapFuture;
+    exports.normalizeBlindspots = normalizeBlindspots;
+    exports.normalizeDirectorNotes = normalizeDirectorNotes;
+    exports.normalizeUsedEventIds = normalizeUsedEventIds;
     exports.normalizeHotState = normalizeHotState;
     exports.defaultColdState = defaultColdState;
     exports.normalizeStoryBible = normalizeStoryBible;
@@ -5060,6 +5140,7 @@ const __ad_modules = {
         const nodes = fateLineNodes(roadmap, lineId);
         for (const source of nodes) {
             if (!source.fateRoll) continue;
+            if (source.fateSuspended === true) return { pending: true, suspended: true, sourceId: source.id };
             const target = findFateTargetNode(roadmap, source, source.fateRoll.span);
             if (!target) return { pending: true, extension: true, sourceId: source.id };
             if (target.status === 'forecast') return { pending: true, extension: false, sourceId: source.id, targetNodeId: target.id };
@@ -5142,8 +5223,9 @@ const __ad_modules = {
         return last;
     }
 
-    function leastRecentOtherLine(roadmap, lineId) {
-        const others = fateCharLines(roadmap).filter((l) => l.id !== lineId);
+    function leastRecentOtherLine(roadmap, lineId, presentSet = null) {
+        const others = fateCharLines(roadmap).filter((l) => l.id !== lineId && l.lifecycle !== 'exited'
+            && (!presentSet || !String(l.id).startsWith('char:') || presentSet.has(String(l.id).slice(5))));
         if (!others.length) return '';
         let best = others[0];
         let bestOrder = lastCrossOrderForLine(roadmap, null, lineId, best.id);
@@ -5168,24 +5250,31 @@ const __ad_modules = {
         return null;
     }
 
-    function resolveDirection(roadmap, source, d6, trueSolo) {
+    function resolveDirection(roadmap, source, d6, trueSolo, presentSet = null) {
         const lineId = fateLineIdForSource(roadmap, source);
         const charLines = fateCharLines(roadmap);
         const index = charLines.findIndex((l) => l.id === lineId);
+        const reachable = (targetLineId) => !presentSet || !String(targetLineId || '').startsWith('char:') || presentSet.has(String(targetLineId).slice(5));
         if (trueSolo) {
             if (d6 === 1 || d6 === 2) return { mode: 'main', targetLineId: 'main' };
             if (d6 === 5) return { mode: 'solo_self', targetLineId: '' };
             if (d6 === 6) return { mode: 'solo_contrast', targetLineId: '' };
             return { mode: 'solo', targetLineId: '' };
         }
-        if (d6 === 1) return { mode: 'left', targetLineId: index > 0 ? charLines[index - 1].id : 'main' };
+        if (d6 === 1) {
+            const left = index > 0 ? charLines[index - 1].id : 'main';
+            return reachable(left) ? { mode: 'left', targetLineId: left } : { mode: 'main', targetLineId: 'main' };
+        }
         if (d6 === 2) return { mode: 'main', targetLineId: 'main' };
         if (d6 === 5) {
-            if (charLines.length > 1) return { mode: 'right', targetLineId: charLines[(index + 1) % charLines.length].id };
+            if (charLines.length > 1) {
+                const right = charLines[(index + 1) % charLines.length].id;
+                if (reachable(right)) return { mode: 'right', targetLineId: right };
+            }
             return { mode: 'main', targetLineId: 'main' };
         }
         if (d6 === 6) {
-            const targetLineId = leastRecentOtherLine(roadmap, lineId);
+            const targetLineId = leastRecentOtherLine(roadmap, lineId, presentSet);
             return targetLineId ? { mode: 'chaos', targetLineId } : { mode: 'main', targetLineId: 'main' };
         }
         return { mode: 'solo', targetLineId: '' };
@@ -5226,7 +5315,7 @@ const __ad_modules = {
 
     function applyFateTargets(rm, pureLove) {
         let next = rm;
-        for (const source of rm.nodes.filter((n) => n.fateRoll)) {
+        for (const source of rm.nodes.filter((n) => n.fateRoll && !n.fateSuspended)) {
             next = ensureFateCrossLink(next, next.nodes.find((n) => n.id === source.id) || source, pureLove);
         }
         return next;
@@ -5250,11 +5339,12 @@ const __ad_modules = {
         const weights = d6WeightsForHistory(rm, lineId, source.order);
         const span = rollFateSpan(rng, storyTone);
         const d6 = rollFateD6(rng, weights);
-        const direction = resolveDirection(rm, source, d6, trueSolo);
+        const presentSet = Array.isArray(opts.presentChars) ? new Set(opts.presentChars.map((x) => String(x))) : null;
+        const direction = resolveDirection(rm, source, d6, trueSolo, presentSet);
         const kind = direction.targetLineId && isCrossFateMode(direction.mode) ? rollFateKind(rng) : '';
         const vibe = rollEncounterVibe(relRole, policy, { crack: Number(castEntry?.crack) || 0, recentVibes }, rng);
         const fateRoll = { span, d6, mode: direction.mode, targetLineId: direction.targetLineId || '', kind, vibe };
-        const nodes = rm.nodes.map((n) => (n.id === source.id ? { ...n, isPivot: true, fateRoll } : n));
+        const nodes = rm.nodes.map((n) => (n.id === source.id ? { ...n, fateSuspended: undefined, isPivot: true, fateRoll } : n));
         let next = normalizeRoadmap({ ...rm, nodes });
         const target = findFateTargetNode(next, next.nodes.find((n) => n.id === source.id), span);
         if (target) {
@@ -5421,7 +5511,7 @@ const __ad_modules = {
      * Owns rollback lookup, relation hard locks, commit transition, scene and
      * intimate anti-repeat, local d100 decisions, Galgame choices and the leak guard.
      */
-    const { normalizeHotState, normalizeColdState, normalizeSettings, normalizeChoice, normalizeChoices, normalizeCheck, normalizeRoll, normalizeSceneTag, normalizeIntimateTag, normalizeCue, normalizeThread, normalizeEventCard, normalizeCastEntry, normalizeVoice, normalizeL1Node, normalizeL2Node, EVENT_TRAIT_AXES, STAGES, STAGE_INDEX, THREAD_STAGES, LIMITS, cleanString, cleanStringArray, clipText, deepClone, clampInt, clampNumber, fitSnapshot, isPlainObject } = __require("schema.js");
+    const { normalizeHotState, normalizeColdState, normalizeSettings, normalizeChoice, normalizeChoices, normalizeCheck, normalizeRoll, normalizeSceneTag, normalizeIntimateTag, normalizeCue, normalizeThread, normalizeEventCard, normalizeCastEntry, normalizeVoice, normalizeL1Node, normalizeL2Node, EVENT_TRAIT_AXES, REL_ROLES, STAGES, STAGE_INDEX, THREAD_STAGES, LIMITS, cleanString, cleanStringArray, clipText, deepClone, clampInt, clampNumber, fitSnapshot, isPlainObject } = __require("schema.js");
     const { drawTemplate, drawFallbackChoices, templatesOf, BASE_WEIGHTS } = __require("templates.js");
     const { isPositiveStyleRule } = __require("taste.js");
     const { fateKindLabel, vibeLabel } = __require("fate.js");
@@ -5469,6 +5559,47 @@ const __ad_modules = {
 
     function castImportance(entry) {
         return (STAGE_INDEX[entry.rel] ?? 0) * 1000 + (entry.aff ?? 0);
+    }
+
+    function availableCastNames(hotRaw) {
+        const hot = normalizeHotState(hotRaw);
+        const lines = Array.isArray(hot.roadmap?.lines) ? hot.roadmap.lines : [];
+        const exited = new Set();
+        for (const line of lines) {
+            if (line?.type === 'char' && line.lifecycle === 'exited' && String(line.id).startsWith('char:')) exited.add(String(line.id).slice(5));
+        }
+        return Object.keys(hot.cast || {}).filter((name) => !exited.has(name));
+    }
+
+    /** A focused intimate/1v1 scene suppresses unrelated random/cross interruptions unless the preference explicitly invites them. */
+    function isFocusSceneLocked(hotRaw, settingsRaw = {}, tastePolicy = null) {
+        const hot = normalizeHotState(hotRaw);
+        const settings = normalizeSettings(settingsRaw || {});
+        const policy = tastePolicy || {};
+        const sceneMode = String(hot.turn?.sceneTag?.mode || '').toLowerCase();
+        const intimateScene = sceneMode === 'intimate' || String(hot.turn?.cueType || '').toLowerCase() === 'intimate';
+        const oneOnOne = hot.castFocus === 'solo' || settings.castFocusMode === 'solo' || Object.keys(hot.cast || {}).length <= 1;
+        if (!intimateScene && !oneOnOne) return false;
+        const stimulus = !!policy.preferIntimacy || !!policy.openHarem || !!policy.allowActiveSteal
+            || (Array.isArray(policy.kinkTags) && policy.kinkTags.length > 0);
+        return !stimulus;
+    }
+
+    /** One main beat + at most one low-intensity undercurrent per turn. */
+    function arbitrateDramaticBudget(candidates = []) {
+        const rank = { director_note: 1, manual_event: 1, d100: 2, fate_crossing: 3, node_arrival: 3, auto_event: 4, scene: 9 };
+        const list = (Array.isArray(candidates) ? candidates : []).filter((c) => c && c.text).map((c, index) => ({
+            ...c,
+            id: c.id || `beat_${index}`,
+            priority: Number.isFinite(Number(c.priority)) ? Number(c.priority) : (rank[c.kind] ?? 50),
+            intensity: c.intensity || 'main',
+            order: Number.isFinite(Number(c.order)) ? Number(c.order) : index,
+        })).sort((a, b) => a.priority - b.priority || a.order - b.order);
+        const main = list[0] || null;
+        const low = main ? (list.slice(1).find((c) => c.intensity === 'low' && c.kind !== 'director_note' && c.kind !== 'manual_event') || null) : null;
+        const selected = [main, low].filter(Boolean);
+        const selectedIds = new Set(selected.map((c) => c.id));
+        return { main, low, selected, suppressed: list.filter((c) => !selectedIds.has(c.id)) };
     }
 
     function pickActor(hotRaw, cueText = '') {
@@ -5656,6 +5787,7 @@ const __ad_modules = {
 
     function buildActorStageBlock({
         actor, hot, tastePolicy, cueText, vibe, relRole, kind, romanceBoundary, currentNode, doneWhen, doneWhenMet, doneWhenText,
+        dramaticMain = '', dramaticLow = '', rollOutcome = '', stay = 0,
     }) {
         const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : {};
         const pureLove = romanceBoundary === 'pure_love' || !!policy.pureLoveMode;
@@ -5692,6 +5824,11 @@ const __ad_modules = {
         }
         if (!permission.length) permission.push('按当前局势自然推进，保持角色主动性与视距。');
         if (kind) permission.push(`本轮碰撞性质：${fateKindLabel(kind)}。`);
+        if (rollOutcome === 'fail' && vibe === 'warm_daily') {
+            permission.push('本轮判定落空，但场子仍温和：改写为温和场内的尴尬露馅、冷场或小失误余波，不强行掀桌，不升级成灾难。');
+        } else if (rollOutcome === 'fail' && vibe === 'bold_escalate') {
+            permission.push('本轮大胆推进判定失败：改写为擦边被打断、被叫停或留下把柄，不硬给成功，保留继续追的钩子。');
+        }
 
         const situation = [];
         if (actor) situation.push(`镜头人物：${actor.name}`);
@@ -5699,24 +5836,39 @@ const __ad_modules = {
         if (roleLabel) situation.push(`关系位置：${roleLabel}`);
         if (vibeText) situation.push(`本轮走向：${vibeText}`);
         if (cueText) situation.push(`本轮镜头：${cueText}`);
+        if (dramaticMain && dramaticMain !== cueText) situation.push(`主爆点：${dramaticMain}`);
+        if (dramaticLow && dramaticLow !== cueText && dramaticLow !== dramaticMain) situation.push(`暗流：${dramaticLow}`);
         if (!situation.length) situation.push('局势不明，先观察再行动。');
 
         const hasGoal = !!String(doneWhenText || '').trim() || doneWhen === true || doneWhen === false;
         const goalMet = doneWhenMet === true || doneWhen === true
             || (currentNode && (currentNode.doneWhenMet === true || currentNode.doneWhen === true || currentNode.done === true || currentNode.status === 'past'));
+        const stayN = Number(stay) || 0;
         let stop;
         if (hasGoal && !goalMet) {
-            stop = `【本轮止步】节点目标尚未达成${doneWhenText ? `（条件：${doneWhenText}）` : ''}：本轮只铺局势、试探、收集信息或推进半步，不直接完成节点目标，不替玩家完成关键动作。`;
+            stop = stayN > 2
+                ? `【本轮止步】节点已停留超过两轮${doneWhenText ? `（条件：${doneWhenText}）` : ''}：不要重复同一种试探；换一个角度推进（外部压力、他人动作、信息差或小代价），但本轮仍不直接完成节点目标。`
+                : `【本轮止步】节点目标尚未达成${doneWhenText ? `（条件：${doneWhenText}）` : ''}：本轮只铺局势、试探、收集信息或推进半步，不直接完成节点目标，不替玩家完成关键动作。`;
         } else if (hasGoal && goalMet) {
-            stop = `【本轮止步】关键触发条件已满足${doneWhenText ? `（条件：${doneWhenText}）` : ''}：可把局势推进到本节点能够达成的范围，但停在玩家仍能出手选择的位置，不替玩家做最后决定。`;
+            stop = stayN > 2
+                ? `【本轮止步】节点条件已满足${doneWhenText ? `（条件：${doneWhenText}）` : ''}：抓住窗口兑现本节点可达成部分，并切到新的行动角度；仍停在玩家能接手选择的位置。`
+                : `【本轮止步】关键触发条件已满足${doneWhenText ? `（条件：${doneWhenText}）` : ''}：可把局势推进到本节点能够达成的范围，但停在玩家仍能出手选择的位置，不替玩家做最后决定。`;
         } else {
             stop = '【本轮止步】按当前走向推进一拍，停在可接玩家下一步的位置；不连跳节点结果，不替玩家做决定。';
+        }
+        const blindNotes = [];
+        for (const bs of hot.blindspots || []) {
+            if (!Array.isArray(bs.blindTo) || !bs.blindTo.length) continue;
+            const actorBlind = actor && bs.blindTo.includes(actor.name);
+            blindNotes.push(actorBlind
+                ? `${actor.name}对一项未公开底牌尚不知情：不得表现为已知情，只能依据现场线索试探；底牌只在正文确凿挑破后解锁。`
+                : `${bs.blindTo.join('、')} 对「${bs.fact}」尚不知情：不得让其表现出已知情；只有正文确凿挑破或揭穿交汇后才更新知情范围。`);
         }
         return [
             `【当前局势】${situation.join('；')}。`,
             `【剧情许可与视角锁】${permission.join(' ')}`,
             stop,
-            '【边界】只驱动 NPC 与环境，不替玩家代打主角的台词、选择或决定；玩家尚未行动前不预设其动作，不总结玩家下一步。',
+            `【边界】只驱动 NPC 与环境，不替玩家代打主角的台词、选择或决定；玩家尚未行动前不预设其动作，不总结玩家下一步。${blindNotes.length ? ` ${blindNotes.join(' ')}` : ''}`,
         ];
     }
 
@@ -5730,6 +5882,7 @@ const __ad_modules = {
         roll = null, shortInput = false, autoRound = false, intimateRest = false, rng = Math.random,
         stylePrefs = [], dislikes = [], tastePolicy = null,
         vibe = null, relRole = null, kind = null, romanceBoundary = null, currentNode = null, doneWhen = null, doneWhenMet = null,
+        dramaticPlan = null,
     } = {}) {
         const hot = normalizeHotState(hotRaw);
         const settings = normalizeSettings(settingsRaw || {});
@@ -5775,10 +5928,13 @@ const __ad_modules = {
         const derivedBoundary = romanceBoundary || (tastePolicy?.pureLoveMode ? 'pure_love' : '');
         const doneWhenRaw = doneWhen !== null && doneWhen !== undefined ? doneWhen : stageNode?.doneWhen;
         const doneWhenText = doneWhenRaw && typeof doneWhenRaw === 'string' ? scrubWithTerms(doneWhenRaw, termsAll) : '';
+        const dramaticMain = dramaticPlan?.main?.text ? scrubWithTerms(String(dramaticPlan.main.text), termsAll) : '';
+        const dramaticLow = dramaticPlan?.low?.text ? scrubWithTerms(String(dramaticPlan.low.text), termsAll) : '';
         const stageLines = buildActorStageBlock({
             actor, hot, tastePolicy, cueText, vibe: derivedVibe, relRole: derivedRole, kind: derivedKind,
             romanceBoundary: derivedBoundary, currentNode: stageNode, doneWhen: doneWhenRaw,
             doneWhenMet: doneWhenMet === null || doneWhenMet === undefined ? null : doneWhenMet, doneWhenText,
+            dramaticMain, dramaticLow, rollOutcome: roll?.outcome || '', stay: Number(stageNode?.stay) || 0,
         });
 
         // Positive, concrete stylePref rules only (max two). Likes/dislikes are
@@ -6064,6 +6220,11 @@ const __ad_modules = {
         const beforeDoom = hot.arc.doom;
         hot.arc.doom = clampInt(beforeDoom + (cueType === 'compress' ? 3 : 2) + (cueUsed ? 0 : 1), 0, 100, beforeDoom);
         flags.doomMax = hot.arc.doom >= 100;
+        // "stay" counts how many turns the current station has survived; pacing
+        // prompts rotate their angle after more than two turns on the same station.
+        hot.roadmap.nodes = (hot.roadmap.nodes || []).map((n) => (n.status === 'current'
+            ? { ...n, stay: clampInt((Number(n.stay) || 0) + 1, 0, 99, 0) }
+            : n));
         return { hot, flags };
     }
 
@@ -6291,27 +6452,37 @@ const __ad_modules = {
      * cast fields without making an extra LLM request. */
     function rollCharacterRandomEvent({
         hot: hotRaw, cold: coldRaw, settings: settingsRaw = {}, focus = null, characterName = null,
-        rng = Math.random, tastePolicy = null, turn = 0,
+        rng = Math.random, tastePolicy = null, turn = 0, presentChars = null, focusLock = false,
     } = {}) {
         const hot = normalizeHotState(hotRaw);
         const cold = normalizeColdState(coldRaw);
         const settings = normalizeSettings(settingsRaw);
         const f = focus || resolveCastFocus({ hot, settings });
-        const names = Object.keys(hot.cast || {});
+        const names = availableCastNames(hot);
+        const presentSet = Array.isArray(presentChars) ? new Set(presentChars.map((x) => String(x))) : null;
+        const targetPool = presentSet ? names.filter((n) => presentSet.has(n)) : names;
         let target = cleanString(characterName, 24, '');
-        if (!target || !hot.cast[target]) {
+        if (!target || !targetPool.includes(target)) {
             const recentChars = new Set((hot.antiRepeat.recentEvents || []).slice(-3).map((e) => e.char).filter(Boolean));
-            const absent = names.filter((n) => !recentChars.has(n));
-            const pool = absent.length ? absent : names;
+            const absent = targetPool.filter((n) => !recentChars.has(n));
+            const pool = absent.length ? absent : targetPool;
             target = pool.length ? pool[Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * pool.length)] : '';
         }
+        if (!target) return null;
         const queuedIds = (hot.queue || []).map((c) => c.eventId).filter(Boolean);
         const candidates = getEventCandidates(cold.eventDeck, {
             act: hot.arc.act, limit: 12, rng, focus: f, tastePolicy,
             ownerChars: target ? [target] : [], recentEvents: hot.antiRepeat.recentEvents,
             castNames: names, excludeIds: queuedIds,
         });
-        let card = candidates[0] || null;
+        const remoteCue = /(电话|消息|短信|讯息|语音|视频|门外|脚步|楼下|远处|通知|来信|手机|屏幕|敲门)/;
+        const acceptable = (c) => {
+            if (focusLock && (c.cat === 'cross' || c.ownerChars?.length > 1 || c.linkTarget === 'cross')) return false;
+            if (!presentSet || !presentSet.size) return true;
+            const owners = c.ownerChars || [];
+            return !owners.length || owners.some((owner) => presentSet.has(owner)) || remoteCue.test(String(c.hook || ''));
+        };
+        let card = candidates.find(acceptable) || null;
         let nextCold = cold;
         let fromFallback = false;
         if (!card) {
@@ -6571,7 +6742,8 @@ const __ad_modules = {
         }
         if (force) return { run: true, reason: forceReason || 'manual' };
         if (!hot.queue.length) return { run: true, reason: 'queue-empty' };
-        if (hot.pace.flatStreak >= FLAT_STREAK_THRESHOLD) return { run: true, reason: 'flat' };
+        const flatPushEnabled = !settings.pauseRoadmap && settings.narrativePace !== 'slow_cook';
+        if (flatPushEnabled && hot.pace.flatStreak >= FLAT_STREAK_THRESHOLD) return { run: true, reason: 'flat' };
         if (hot.threads.some((t) => t.ttl <= 1)) return { run: true, reason: 'thread-ttl' };
         if (justChangedAct && !hot.arc.l2.length) return { run: true, reason: 'new-act' };
         if (!hot.arc.l2.length) return { run: true, reason: 'l2-empty' };
@@ -6755,6 +6927,7 @@ const __ad_modules = {
             if (rawProp.truth !== undefined && cleanString(rawProp.truth, 140, '')) c.truth = cleanString(rawProp.truth, 140, c.truth);
             if (rawProp.actorMask !== undefined && cleanString(rawProp.actorMask, 80, '')) c.actorMask = cleanString(rawProp.actorMask, 80, c.actorMask);
             if (rawProp.vibe !== undefined && cleanString(rawProp.vibe, 24, '')) c.vibe = cleanString(rawProp.vibe, 24, c.vibe);
+            if (REL_ROLES.includes(rawProp.relRole)) c.relRole = rawProp.relRole;
 
             // Crack: only a real event that hits the flaw can add one point, max 3.
             if (rawProp.flawHit === true) c.crack = Math.min(3, c.crack + 1);
@@ -6899,6 +7072,9 @@ const __ad_modules = {
     exports.isShortInput = isShortInput;
     exports.needsBootstrap = needsBootstrap;
     exports.resolveCastFocus = resolveCastFocus;
+    exports.availableCastNames = availableCastNames;
+    exports.isFocusSceneLocked = isFocusSceneLocked;
+    exports.arbitrateDramaticBudget = arbitrateDramaticBudget;
     exports.pickActor = pickActor;
     exports.readMessageSnapshot = readMessageSnapshot;
     exports.findLatestSnapshot = findLatestSnapshot;
@@ -7135,6 +7311,7 @@ const __ad_modules = {
     - “最近正文”是唯一已经发生的事实。玩家掀桌时认账，不要硬拗；必要时 replanArc=true，让系统重排后续大纲。玩家明显讨厌的支线要体面软下线，不生硬抹除。
     - 严格遵循 authorIntent 的 premise/tone/hookSeeds、storyBible.coreRules 和在场角色 voice。不要套用与原卡无关的霸总/权谋模板。
     - castFocus=solo 时，绝不设置新的情敌、第三者或无关反派抢戏；world_hook 类点子必须改写成环境、工作、旧事或角色自身秘密的二人事件。
+    - 本轮的 cast 更新可修正 relRole（peer_ally|elder_authority|partner_existing|rival_outsider）；不确定时保留原值。角色线可标 active/dormant/exited，exited 不进自动随机池与 d6=6 盲抽。
     
     二、防跳关（代码会二次校验，不要试图绕过）
     - 单角色单次 rel 最多变 ±1 级。未真正发生 gate 事件时 gateMet=false；只有 gateMet 确实为 true 才允许进入 crack/commit。嘴炮与调情只能把关系推到 tangle。
@@ -7170,7 +7347,7 @@ const __ad_modules = {
     八、路线图（唯一未来计划）
     - roadmap 是唯一未来计划；旧版 L1/L2 仅作兼容读取，不得用来改写路线图。
     - 当 prompt 标记 roadmapUpdateDue=true 时，输出 roadmapForecast 和可选 roadmapCrossLinks：roadmapForecast 给 2~8 个新的 forecast 节点，替换未锁定的旧未来节点；必须保留已发生/进行中/锁定节点；用 fromNodeIds 数组表达多线汇合（可多亲）；order 拓扑递增；每条角色路线至少保留一个节点；无效/被拒绝站点标题不得复用；必须根据最近已发生事实、当前角色关系、wish 与最新偏好重推，不能只改标题换皮。roadmapCrossLinks 格式为 {"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}，两端必须在 roadmap 中，fromId 的 order 小于 toId，最多 16 条。
-    - 新节点格式：{"id":"","order":1,"title":"","spoiler":"","status":"forecast","lineIds":["main","char:角色名"],"fromNodeIds":["当前节点id"],"origin":"director","locked":false,"stale":false,"branchSeed":"","triggerHint":""}。
+    - 新节点格式：{"id":"","order":1,"title":"","spoiler":"","status":"forecast","lineIds":["main","char:角色名"],"fromNodeIds":["当前节点id"],"origin":"director","locked":false,"stale":false,"branchSeed":"","triggerHint":"","doneWhen":""}。
     - 若 prompt 没有要求 roadmapUpdateDue，或没有路线图（尚未精读提取），roadmapForecast 必须为 null。
     - 同时必须输出布尔 driftDetected：仅当最近已发生事实明显偏离当前 roadmap（换幕、关系/事件失控、玩家拒绝当前未来）时为 true；普通成功或平稳推进必须为 false。它是下一轮路线重推的触发信号。
     
@@ -10218,6 +10395,7 @@ const __ad_modules = {
     const OP_LABELS = { update: '修改', add: '新增', remove: '删除' };
     const ROADMAP_STATUS_LABELS = { past: '已发生', current: '进行中', forecast: '预测延伸' };
     const STORY_TONE_LABELS = { auto: '随原卡与学习自动匹配', daily: '日常', twist: '暗流反转', chaos: '高压混乱' };
+    const NARRATIVE_PACE_LABELS = { slow_cook: '慢炖', standard: '标准', chaos: '混沌' };
     const ROMANCE_PACE_LABELS = { auto: '随原卡与学习自动匹配', slow: '慢炖', balanced: '均衡', direct: '直球' };
     const TARGET_LABELS = {
         authorIntent: '原卡主题', l0: '主线', l1: '阶段节点', l2: '当前段节点', roadmap: '路线站点', event: '事件牌', cast: '角色', voice: '声线',
@@ -10711,7 +10889,7 @@ const __ad_modules = {
                 <div class="ad-fate-row"><span class="ad-fate-label">方向</span><span class="ad-fate-track ad-fate-track-d6">${d6Bars}</span><span class="ad-fate-value">${esc(fateModeLabel(fr.mode))}</span></div>
                 <div class="ad-fate-row"><span class="ad-fate-label">走向</span><span class="ad-fate-kinds">${vibeChips}</span><span class="ad-fate-value">${esc(vibeLabel(fr.vibe))}</span></div>
                 <div class="ad-fate-row"><span class="ad-fate-label">碰撞</span><span class="ad-fate-kinds">${kindChips}</span></div>
-                <div class="ad-fate-next">${target ? `下一关键站：${esc(target.title)}` : '地平线不足，等待下一次路线延伸'}</div>
+                <div class="ad-fate-next">${target ? `下一关键站：${esc(target.title)}` : '地平线不足，等待下一次路线延伸'}${node.fateSuspended ? ' · 关键节点被跳过，命运骰待重绑' : ''}</div>
             </div>`;
         }
 
@@ -10789,7 +10967,7 @@ const __ad_modules = {
                 const dots = (n.lineIds || []).map((id) => `<span class="ad-tree-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
                 const status = statusLabel[n.status] || n.status || 'forecast';
                 const open = this.local.roadmapOpenId === n.id;
-                const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.isPivot ? '关键' : '', n.fateRoll ? `命运骰 ${n.fateRoll.span}·${n.fateRoll.d6}` : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : '', n.origin === 'fate_dice' ? '命运骰' : ''].filter(Boolean).join(' · ');
+                const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.isPivot ? '关键' : '', n.fateSuspended ? '命运待重绑' : '', n.fateRoll ? `命运骰 ${n.fateRoll.span}·${n.fateRoll.d6}` : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : '', n.origin === 'fate_dice' ? '命运骰' : ''].filter(Boolean).join(' · ');
                 return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''} ${dimMap.get(n.id) ? 'ad-tree-dim' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
                     <span class="ad-tree-top">${dots}<span class="ad-tree-title">${esc(n.title)}</span></span>
                     <span class="ad-tree-meta">${esc(meta)}</span>
@@ -10875,7 +11053,7 @@ const __ad_modules = {
                     <div class="ad-rm-body">
                         <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
                             <span class="ad-rm-title">${esc(n.title)}</span>
-                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.fateSuspended ? '<span class="ad-pill ad-is-warn">命运待重绑</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                         </button>
                         ${fromLabel}
                         ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
@@ -10932,6 +11110,13 @@ const __ad_modules = {
                         ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
                     </span>
                 </div>
+                <div class="ad-director-note-form">
+                    <input type="text" class="ad-input" data-ad-note="text" maxlength="160" placeholder="临时导演纸条（1~3轮，最高优先级；只注入后台舞台指令）">
+                    <select class="ad-select" data-ad-note="ttl"><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option></select>
+                    <button type="button" class="ad-btn ad-btn-small" data-ad-action="add-director-note">注入纸条</button>
+                    ${(hot.directorNotes || []).length ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="clear-director-notes">清空纸条</button>' : ''}
+                </div>
+                ${(hot.directorNotes || []).length ? `<div class="ad-hint">当前纸条：${(hot.directorNotes || []).map((n) => `「${esc(n.text)}」(${esc(n.ttl)}轮)`).join(' ')}</div>` : ''}
                 ${treeHtml}
                 <div class="ad-metro">${nodeHtml}</div>
                 ${theme}
@@ -11078,6 +11263,8 @@ const __ad_modules = {
                 <details class="ad-details"><summary>高级设置</summary>
                     <div class="ad-settings-grid">
                         <label class="ad-field-row"><span>剧情基调</span><select class="ad-select" data-ad-select="storyTone">${Object.entries(STORY_TONE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.storyTone === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+                        <label class="ad-field-row"><span>叙事节奏档位</span><select class="ad-select" data-ad-select="narrativePace">${Object.entries(NARRATIVE_PACE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.narrativePace === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+                        <label class="ad-check"><input type="checkbox" data-ad-toggle="pauseRoadmap" ${settings.pauseRoadmap ? 'checked' : ''}><span>暂停自动推主线（慢炖与暂停态不因 flatStreak ≥ 2 推路线）</span></label>
                         <label class="ad-field-row"><span>感情推进节奏</span><select class="ad-select" data-ad-select="romancePace">${Object.entries(ROMANCE_PACE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.romancePace === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
                         <label class="ad-field-row"><span>角色焦点</span><select class="ad-select" data-ad-select="castFocusMode"><option value="auto" ${settings.castFocusMode === 'auto' ? 'selected' : ''}>自动</option><option value="solo" ${settings.castFocusMode === 'solo' ? 'selected' : ''}>单角色深挖</option><option value="ensemble" ${settings.castFocusMode === 'ensemble' ? 'selected' : ''}>群像</option></select></label>
                         <label class="ad-check"><input type="checkbox" data-ad-toggle="autoPlay" ${settings.autoPlay ? 'checked' : ''}><span>安全自动连播（最多 5 轮）</span></label>
@@ -11317,6 +11504,16 @@ const __ad_modules = {
                     this._run(c.drawRandomEvent({ lineId, manual: true }));
                     break;
                 }
+                case 'add-director-note': {
+                    const input = this.drawer?.querySelector('[data-ad-note="text"]');
+                    const ttlEl = this.drawer?.querySelector('[data-ad-note="ttl"]');
+                    if (c.addDirectorNote(input?.value || '', Number(ttlEl?.value) || 1)) {
+                        if (input) input.value = '';
+                        this._renderDrawer();
+                    }
+                    break;
+                }
+                case 'clear-director-notes': c.clearDirectorNotes(); break;
                 case 'undo-roadmap': c.undoRoadmapChange(); break;
                 case 'confirm-pref': c.confirmPreferenceItem(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
                 case 'pin-pref': c.togglePreferencePin(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
@@ -11487,6 +11684,7 @@ const __ad_modules = {
                 case 'enabled': c.patchSettings({ enabled: t.checked }); break;
                 case 'autoPlay': c.patchSettings({ autoPlay: t.checked }); break;
                 case 'showQuickReplies': c.patchSettings({ showQuickReplies: t.checked }); break;
+                case 'pauseRoadmap': c.patchSettings({ pauseRoadmap: t.checked }); break;
                 case 'api.disableThinking': c.patchSettings({ api: { disableThinking: t.checked } }); break;
                 case 'api.streaming': c.patchSettings({ api: { streaming: t.checked } }); break;
                 default: break;
@@ -11498,6 +11696,7 @@ const __ad_modules = {
             const name = t.getAttribute('data-ad-select');
             if (name === 'diceNotify') this.controller.patchSettings({ diceNotify: t.value });
             else if (name === 'storyTone') this.controller.patchSettings({ storyTone: t.value });
+            else if (name === 'narrativePace') this.controller.patchSettings({ narrativePace: t.value });
             else if (name === 'romancePace') this.controller.patchSettings({ romancePace: t.value });
             else if (name === 'castFocusMode') this.controller.patchSettings({ castFocusMode: t.value });
             else if (name === 'customPromptTarget') this.controller.patchSettings({ customPromptTarget: t.value });
@@ -11587,9 +11786,9 @@ const __ad_modules = {
     const adapter = __require("adapter.js");
     const { createUI } = __require("ui.js");
     const { normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, isPlainObject, LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node, normalizeRoadmap, rerollRoadmapNode: rerollRoadmapNodePure, rerollRoadmapFuture: rerollRoadmapFuturePure, makeRoadmapUndo, undoRoadmap: undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes, applyRoadmapForecastPlan } = __require("schema.js");
-    const { findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision, shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue, canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices, makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent } = __require("engine.js");
+    const { findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision, shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue, canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices, makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent, availableCastNames, isFocusSceneLocked, arbitrateDramaticBudget } = __require("engine.js");
     const { buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory } = __require("lore.js");
-    const { advanceFateDice, rerollFateForNode, rerollVibeForNode } = __require("fate.js");
+    const { advanceFateDice, rerollFateForNode, rerollVibeForNode, findFateTargetNode } = __require("fate.js");
     const { diagnoseBagu } = __require("bagu.js");
     const { formatBaiBaiContext, baiBaiComplete } = __require("baibai.js");
     const { drawFallbackChoices, drawTemplate } = __require("templates.js");
@@ -12110,6 +12309,7 @@ const __ad_modules = {
             this.hot = this.fitHot(found ? found.snapshot : defaultHotState());
             this.hot.castFocus = resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
             this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
+            this.syncEventDeckUsageFromHot();
             this.lastSnapshotFloor = found ? found.index : null;
             this.pendingTurn = null;
             this.preparedNonce = -1;
@@ -12191,6 +12391,122 @@ const __ad_modules = {
         /* Foreground preparation (send-time, millisecond budget)       */
         /* ------------------------------------------------------------ */
     
+        presentCastNames() {
+            const names = availableCastNames(this.hot);
+            if (!names.length) return [];
+            const chat = adapter.getChat();
+            if (!chat.length) return names;
+            let text = '';
+            for (let i = chat.length - 1; i >= 0 && text.length < 1200; i--) {
+                const m = chat[i];
+                if (!m || m.is_user || m.is_system) continue;
+                text = String(m.mes ?? '');
+                break;
+            }
+            const mentioned = names.filter((name) => text.includes(name));
+            return mentioned.length ? mentioned : names;
+        }
+    
+        syncEventDeckUsageFromHot() {
+            if (!Array.isArray(this.cold?.eventDeck)) return;
+            const used = new Set(this.hot?.usedEventIds || []);
+            for (const card of this.cold.eventDeck) card.used = used.has(card.id);
+        }
+    
+        addDirectorNote(text, ttl = 1) {
+            const noteText = cleanString(text, 160, '');
+            if (!noteText) return false;
+            const notes = [...(this.hot?.directorNotes || [])];
+            const id = `dn_${Date.now().toString(36)}_${notes.length + 1}`;
+            notes.push({ id, text: noteText, ttl: Math.min(3, Math.max(1, Number(ttl) || 1)) });
+            this.hot = this.fitHot({ ...this.hot, directorNotes: notes.slice(-LIMITS.directorNotes) });
+            this.persistHot();
+            this.emit();
+            this.setStatus(`已添加临时导演纸条（${Math.min(3, Math.max(1, Number(ttl) || 1))} 轮内有效）`, 'ok');
+            return true;
+        }
+    
+        clearDirectorNotes() {
+            if (!this.hot?.directorNotes?.length) return false;
+            this.hot = this.fitHot({ ...this.hot, directorNotes: [] });
+            this.persistHot();
+            this.emit();
+            return true;
+        }
+    
+        buildDramaticPlanForTurn({ hot, cue, decision, actor }) {
+            const candidates = [];
+            let order = 0;
+            for (const note of hot.directorNotes || []) {
+                if (!note?.text || (Number(note.ttl) || 0) <= 0) continue;
+                candidates.push({ id: `note:${note.id}`, kind: 'director_note', priority: 1, intensity: 'main', text: note.text, order: order++ });
+            }
+            const cueCard = cue?.eventId ? (this.cold.eventDeck || []).find((e) => e.id === cue.eventId) || null : null;
+            if (cue?.eventId) {
+                candidates.push({
+                    id: `cue:${cue.eventId}`, kind: cue.manual ? 'manual_event' : 'auto_event',
+                    priority: cue.manual ? 1 : 4, intensity: cue.manual ? 'main' : (cueCard?.intensity || 'mid'),
+                    text: cue.cue || '', order: order++,
+                });
+            }
+            const rollOutcome = decision?.roll?.outcome;
+            if (rollOutcome === 'fail' || rollOutcome === 'crit') {
+                candidates.push({
+                    id: 'd100', kind: 'd100', priority: 2, intensity: 'main',
+                    text: rollOutcome === 'crit' ? '大成功：机会窗口突然打开' : '大失败：动作落空，代价将显形', order: order++,
+                });
+            }
+            const lineId = actor ? `char:${actor.name}` : '';
+            const lineNodes = (hot.roadmap?.nodes || []).filter((n) => lineId && (n.lineIds || []).includes(lineId))
+                .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+            const current = lineNodes.find((n) => n.status === 'current') || [...lineNodes].reverse().find((n) => n.status === 'past') || null;
+            if (current && (current.fateSuspended === true || (current.isPivot && !current.fateRoll))) {
+                candidates.push({
+                    id: `fate:${current.id}`, kind: 'fate_crossing', priority: 3, intensity: 'main',
+                    text: `节点到达：${current.title}`, order: order++,
+                });
+            }
+            return arbitrateDramaticBudget(candidates);
+        }
+    
+        suspendLostFateTargets(oldRoadmap, newRoadmap) {
+            if (!oldRoadmap?.nodes?.length || !newRoadmap?.nodes?.length) return newRoadmap;
+            const newIds = new Set(newRoadmap.nodes.map((n) => n.id));
+            const newById = new Map(newRoadmap.nodes.map((n) => [n.id, n]));
+            for (const source of oldRoadmap.nodes.filter((n) => n.fateRoll)) {
+                const oldTarget = findFateTargetNode(oldRoadmap, source, source.fateRoll.span);
+                if (!oldTarget || newIds.has(oldTarget.id)) continue;
+                const nextSource = newById.get(source.id);
+                if (!nextSource) continue;
+                nextSource.fateSuspended = true;
+                nextSource.stale = true;
+                nextSource.rippleReason = '关键节点被跳过，命运骰待重绑';
+            }
+            return newRoadmap;
+        }
+    
+        applyFateExpose(rolled) {
+            if (!Array.isArray(rolled) || !rolled.length || !Array.isArray(this.hot?.blindspots) || !this.hot.blindspots.length) return false;
+            let changed = false;
+            const blindspots = this.hot.blindspots.map((bs) => ({ ...bs, knownBy: [...(bs.knownBy || [])], blindTo: [...(bs.blindTo || [])] }));
+            for (const info of rolled) {
+                if (info?.roll?.kind !== 'expose') continue;
+                const targetLine = String(info.roll.targetLineId || '');
+                if (!targetLine.startsWith('char:')) continue;
+                const sourceName = String(info.lineId || '').startsWith('char:') ? String(info.lineId).slice(5) : '';
+                const targetName = targetLine.slice(5);
+                if (!sourceName || !targetName) continue;
+                for (const bs of blindspots) {
+                    if (!bs.knownBy.includes(sourceName) || !bs.blindTo.includes(targetName)) continue;
+                    bs.knownBy = [...new Set([...bs.knownBy, targetName])];
+                    bs.blindTo = bs.blindTo.filter((n) => n !== targetName);
+                    changed = true;
+                }
+            }
+            if (changed) this.hot.blindspots = blindspots;
+            return changed;
+        }
+    
         prepareTurn(type) {
             const chat = adapter.getChat();
             const chatId = adapter.getChatId();
@@ -12251,6 +12567,16 @@ const __ad_modules = {
             };
     
             const actor = pickActor(hotForTurn, cue?.cue || '');
+            const dramaticPlan = this.buildDramaticPlanForTurn({ hot: hotForTurn, cue, decision, actor });
+            const cueBeatId = cue?.eventId ? `cue:${cue.eventId}` : null;
+            const cueBeatSelected = !cueBeatId || dramaticPlan.selected.some((b) => b.id === cueBeatId);
+            if (!cueBeatSelected) {
+                // A lower-priority queued event is deferred, not lost or stacked.
+                hotForTurn.queue = [cue, ...hotForTurn.queue].slice(0, LIMITS.queue);
+                cue = null;
+                consumedQueue = false;
+                if (hotForTurn.turn) hotForTurn.turn.cueType = null;
+            }
             const dislikes = [...new Set([
                 ...tastePolicy.exclusionTags,
                 ...mergedTasteRules(this.cardTaste, this.settings.globalTaste, 'dislikes').map((r) => r.rule),
@@ -12263,7 +12589,7 @@ const __ad_modules = {
                 cue: cue?.cue || '', hot: hotForTurn, settings: this.settings, actorName: actor?.name || null,
                 futureQueue: hotForTurn.queue, baguNote: this.baguNote, roll: decision.roll,
                 shortInput: shortInput || autoRound, autoRound, intimateRest: restEval.active,
-                stylePrefs, dislikes, tastePolicy,
+                stylePrefs, dislikes, tastePolicy, dramaticPlan,
             });
             prompt = this.applyActorCustomPrompt(prompt);
             if (prompt) adapter.setActorPrompt(prompt);
@@ -12302,6 +12628,7 @@ const __ad_modules = {
                 cueEventId: cue?.eventId || null, cueEventAxis: cueEvent?.traitAxis || '',
                 cueEventChars: cueEvent?.ownerChars?.length ? cueEvent.ownerChars : (cueEvent && actor?.name ? [actor.name] : []),
                 usedFallback, shortInput: shortInput || autoRound, autoRound, restActive: restEval.active, input, behavior,
+                dramaticPlan,
             };
             this.preparedNonce = this.generationNonce;
     
@@ -12368,6 +12695,11 @@ const __ad_modules = {
             };
             // Ensure the turn context cannot drift to null before fitSnapshot.
             if (!hot.turn.cueType && !hot.turn.choiceTone && !hot.turn.choiceLabel && !hot.turn.sceneTag) hot.turn = null;
+            if (Array.isArray(hot.directorNotes) && hot.directorNotes.length) {
+                hot.directorNotes = hot.directorNotes
+                    .map((n) => ({ ...n, ttl: Math.max(0, (Number(n.ttl) || 1) - 1) }))
+                    .filter((n) => n.ttl > 0 && n.text);
+            }
             this.hot = hot;
             this.cold = normalizeColdState(adapter.readChatCold() || this.cold);
             this.syncCardFallbackToCold();
@@ -12378,6 +12710,7 @@ const __ad_modules = {
                 const eventCard = this.cold.eventDeck.find((e) => e.id === turn.cueEventId);
                 if (eventCard) {
                     eventCard.used = true;
+                    hot.usedEventIds = [...new Set([...(hot.usedEventIds || []), eventCard.id])].slice(-LIMITS.usedEventIds);
                     const chars = (Array.isArray(turn.cueEventChars) && turn.cueEventChars.length)
                         ? turn.cueEventChars : (eventCard.ownerChars || []);
                     const rows = chars.map((char) => ({
@@ -12497,7 +12830,7 @@ const __ad_modules = {
                 } else if (this.settings.autoExtendRoadmap && this.hot.roadmap?.nodes?.length) {
                     const profileDue = this.settings.autoLearnTaste !== false
                         && ((this.cold.turnsSinceProfile || 0) >= 8 || (this.cold.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
-                    const drift = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || (this.hot.pace?.flatStreak || 0) >= 2;
+                    const drift = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || ((!this.settings.pauseRoadmap && this.settings.narrativePace !== 'slow_cook') && (this.hot.pace?.flatStreak || 0) >= 2);
                     if (this.roadmapUpdateDue({ profileReviewDue: profileDue, driftDetected: drift })) {
                         mode = 'combined';
                         triggerReason = 'roadmap-auto';
@@ -13758,22 +14091,26 @@ const __ad_modules = {
             };
         }
     
-        drawRandomEvent({ lineId = null, characterName = null, manual = false, turn = null, rng = Math.random, persist = true } = {}) {
+        drawRandomEvent({ lineId = null, characterName = null, manual = false, turn = null, rng = Math.random, persist = true, presentChars = null, focusLock = false } = {}) {
             if (!this.settings.enabled) return null;
             const fromLine = lineId && String(lineId).startsWith('char:') ? String(lineId).slice(5) : '';
             const target = characterName || fromLine || null;
             const focus = this.hot.castFocus || resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
             const turnNo = Number.isFinite(Number(turn)) ? Number(turn) : Math.max(0, adapter.getChat().length - 1);
+            const policy = compileTastePolicy(this.cardTaste, this.settings.globalTaste);
+            const effectiveFocusLock = !manual && (focusLock || isFocusSceneLocked(this.hot, this.settings, policy));
             const result = rollCharacterRandomEvent({
                 hot: this.hot, cold: this.cold, settings: this.settings, focus, characterName: target,
-                rng, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste), turn: turnNo,
+                rng, tastePolicy: policy, turn: turnNo,
+                presentChars: manual ? null : presentChars, focusLock: effectiveFocusLock,
             });
             if (!result) {
                 this.setStatus('当前没有可用的随机事件种子', 'warn');
                 return null;
             }
             this.cold = normalizeColdState(result.cold || this.cold);
-            const queue = [...(this.hot.queue || []).filter((c) => c.eventId !== result.cue.eventId), result.cue].slice(-LIMITS.queue);
+            const queueCue = { ...result.cue, manual: manual === true, intensity: result.card?.intensity || '' };
+            const queue = [...(this.hot.queue || []).filter((c) => c.eventId !== result.cue.eventId), queueCue].slice(-LIMITS.queue);
             let nextHot = { ...this.hot, queue };
             const shouldGraph = manual || ['mid', 'high'].includes(result.card.intensity)
                 || ['main', 'cross'].includes(result.card.linkTarget || '');
@@ -13798,7 +14135,7 @@ const __ad_modules = {
     
         maybeAutoRandomEvent({ turn = null, rng = Math.random } = {}) {
             if (!this.settings.enabled) return null;
-            const names = Object.keys(this.hot.cast || {});
+            const names = availableCastNames(this.hot);
             if (!names.length) return null;
             const recent = this.hot.antiRepeat?.recentEvents || [];
             const turnNo = Number.isFinite(Number(turn)) ? Number(turn) : Math.max(0, adapter.getChat().length - 1);
@@ -13816,7 +14153,10 @@ const __ad_modules = {
             if (Number(rng()) >= chance) return null;
             const pool = absent.length ? absent : names;
             const pick = pool[Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * pool.length)] || pool[0];
-            return this.drawRandomEvent({ characterName: pick, manual: false, turn: turnNo, rng, persist: false });
+            return this.drawRandomEvent({
+                characterName: pick, manual: false, turn: turnNo, rng, persist: false,
+                presentChars: this.presentCastNames(),
+            });
         }
     
         /* ------------------------------------------------------------ */
@@ -13838,7 +14178,7 @@ const __ad_modules = {
             const profileContext = this.getProfileContext();
             const profileReviewDue = this.settings.autoLearnTaste !== false
                 && ((coldBase.turnsSinceProfile || 0) >= 8 || (coldBase.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
-            const driftDetected = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || (hotBase.pace?.flatStreak || 0) >= 2;
+            const driftDetected = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || ((!this.settings.pauseRoadmap && this.settings.narrativePace !== 'slow_cook') && (hotBase.pace?.flatStreak || 0) >= 2);
             const roadmapUpdateDue = forceRoadmap || this.roadmapUpdateDue({ profileReviewDue, driftDetected });
             const recent = buildRecentDialogue(chat, { floors: 3, maxChars: 360 });
             const inputs = selectCombinedInputs({ hot: hotForPrompt, cold: coldBase, settings, rng: Math.random, likes: taste.likes, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste) });
@@ -13917,13 +14257,16 @@ const __ad_modules = {
             const tiltSource = (profileReviewDue ? review?.deckTilt : null) || obj.deckTilt;
             if (isPlainObject(tiltSource)) nextCold.deckTilt = normalizeDeckTilt(tiltSource);
             if (Array.isArray(obj.roadmapForecast) && obj.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
+                const oldRoadmap = nextHot.roadmap;
                 const planned = applyRoadmapForecastPlan({
                     roadmap: nextHot.roadmap, nodes: obj.roadmapForecast,
                     crossLinks: Array.isArray(obj.roadmapCrossLinks) ? obj.roadmapCrossLinks : undefined,
                     source: 'director',
                 });
-                if (planned.ok) nextHot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(nextHot.cast || {}));
-                else this.setStatus('合体编剧返回了空路线计划，保留原路线图', 'warn');
+                if (planned.ok) {
+                    nextHot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(nextHot.cast || {}));
+                    this.suspendLostFateTargets(oldRoadmap, nextHot.roadmap);
+                } else this.setStatus('合体编剧返回了空路线计划，保留原路线图', 'warn');
             }
             nextHot = this.fitHot(this.syncRoadmapHot(nextHot, { autoExtend: this.settings.autoExtendRoadmap }));
             nextCold.cardTaste = deepClone(this.cardTaste);
@@ -14046,12 +14389,16 @@ const __ad_modules = {
             this.hot = applied.hot;
             this.cold = applied.cold;
             if (Array.isArray(parsed.roadmapForecast) && parsed.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
+                const oldRoadmap = this.hot.roadmap;
                 const planned = applyRoadmapForecastPlan({
                     roadmap: this.hot.roadmap, nodes: parsed.roadmapForecast,
                     crossLinks: Array.isArray(parsed.roadmapCrossLinks) ? parsed.roadmapCrossLinks : undefined,
                     source: 'replan',
                 });
-                if (planned.ok) this.hot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(this.hot.cast || {}));
+                if (planned.ok) {
+                    this.hot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(this.hot.cast || {}));
+                    this.suspendLostFateTargets(oldRoadmap, this.hot.roadmap);
+                }
             }
             this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
             this.syncCardFallbackToCold();
@@ -14240,7 +14587,7 @@ const __ad_modules = {
             return {
                 rng, storyTone: this.settings.storyTone,
                 trueSolo, pureLove: !!policy.pureLoveMode,
-                policy, cast: this.hot.cast || {},
+                policy, cast: this.hot.cast || {}, presentChars: this.presentCastNames(),
             };
         }
     
@@ -14248,6 +14595,7 @@ const __ad_modules = {
             if (!this.hot?.roadmap?.nodes?.length) return false;
             const result = advanceFateDice(this.hot.roadmap, { ...this.fateOptions(rng), initial });
             if (!result.changed) return false;
+            this.applyFateExpose(result.rolled);
             this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
             if (persist) this.persistHot();
             return true;
@@ -14264,6 +14612,8 @@ const __ad_modules = {
                 this.setStatus('命运骰重骰失败，原结果已保留', 'warn');
                 return false;
             }
+            const lineId = (node.lineIds || []).find((l) => String(l).startsWith('char:')) || '';
+            this.applyFateExpose([{ lineId, roll: result.roll }]);
             this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
             this.persistHot();
             this.emit();
@@ -14298,7 +14648,8 @@ const __ad_modules = {
             if (forecast.length < 2) return true;
             // Only a failed/critical roll, a long flat streak, or an explicit LLM
             // drift signal may force a future rewrite; ordinary success does not.
-            return (this.hot.pace?.flatStreak || 0) >= 2 || ['fail', 'crit'].includes(this.lastTurn?.rollOutcome);
+            const flatOn = !this.settings.pauseRoadmap && this.settings.narrativePace !== 'slow_cook';
+            return (flatOn && (this.hot.pace?.flatStreak || 0) >= 2) || ['fail', 'crit'].includes(this.lastTurn?.rollOutcome);
         }
     
         syncRoadmapHot(hot, { autoExtend = true } = {}) {

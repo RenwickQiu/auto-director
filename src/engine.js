@@ -7,7 +7,7 @@ import {
     normalizeHotState, normalizeColdState, normalizeSettings, normalizeChoice, normalizeChoices,
     normalizeCheck, normalizeRoll, normalizeSceneTag, normalizeIntimateTag, normalizeCue, normalizeThread,
     normalizeEventCard, normalizeCastEntry, normalizeVoice, normalizeL1Node, normalizeL2Node,
-    EVENT_TRAIT_AXES,
+    EVENT_TRAIT_AXES, REL_ROLES,
     STAGES, STAGE_INDEX, THREAD_STAGES, LIMITS, cleanString, cleanStringArray, clipText, deepClone,
     clampInt, clampNumber, fitSnapshot, isPlainObject,
 } from './schema.js';
@@ -61,6 +61,47 @@ export function resolveCastFocus({ hot = null, settings = {}, coreCastCount = nu
 
 function castImportance(entry) {
     return (STAGE_INDEX[entry.rel] ?? 0) * 1000 + (entry.aff ?? 0);
+}
+
+export function availableCastNames(hotRaw) {
+    const hot = normalizeHotState(hotRaw);
+    const lines = Array.isArray(hot.roadmap?.lines) ? hot.roadmap.lines : [];
+    const exited = new Set();
+    for (const line of lines) {
+        if (line?.type === 'char' && line.lifecycle === 'exited' && String(line.id).startsWith('char:')) exited.add(String(line.id).slice(5));
+    }
+    return Object.keys(hot.cast || {}).filter((name) => !exited.has(name));
+}
+
+/** A focused intimate/1v1 scene suppresses unrelated random/cross interruptions unless the preference explicitly invites them. */
+export function isFocusSceneLocked(hotRaw, settingsRaw = {}, tastePolicy = null) {
+    const hot = normalizeHotState(hotRaw);
+    const settings = normalizeSettings(settingsRaw || {});
+    const policy = tastePolicy || {};
+    const sceneMode = String(hot.turn?.sceneTag?.mode || '').toLowerCase();
+    const intimateScene = sceneMode === 'intimate' || String(hot.turn?.cueType || '').toLowerCase() === 'intimate';
+    const oneOnOne = hot.castFocus === 'solo' || settings.castFocusMode === 'solo' || Object.keys(hot.cast || {}).length <= 1;
+    if (!intimateScene && !oneOnOne) return false;
+    const stimulus = !!policy.preferIntimacy || !!policy.openHarem || !!policy.allowActiveSteal
+        || (Array.isArray(policy.kinkTags) && policy.kinkTags.length > 0);
+    return !stimulus;
+}
+
+/** One main beat + at most one low-intensity undercurrent per turn. */
+export function arbitrateDramaticBudget(candidates = []) {
+    const rank = { director_note: 1, manual_event: 1, d100: 2, fate_crossing: 3, node_arrival: 3, auto_event: 4, scene: 9 };
+    const list = (Array.isArray(candidates) ? candidates : []).filter((c) => c && c.text).map((c, index) => ({
+        ...c,
+        id: c.id || `beat_${index}`,
+        priority: Number.isFinite(Number(c.priority)) ? Number(c.priority) : (rank[c.kind] ?? 50),
+        intensity: c.intensity || 'main',
+        order: Number.isFinite(Number(c.order)) ? Number(c.order) : index,
+    })).sort((a, b) => a.priority - b.priority || a.order - b.order);
+    const main = list[0] || null;
+    const low = main ? (list.slice(1).find((c) => c.intensity === 'low' && c.kind !== 'director_note' && c.kind !== 'manual_event') || null) : null;
+    const selected = [main, low].filter(Boolean);
+    const selectedIds = new Set(selected.map((c) => c.id));
+    return { main, low, selected, suppressed: list.filter((c) => !selectedIds.has(c.id)) };
 }
 
 export function pickActor(hotRaw, cueText = '') {
@@ -248,6 +289,7 @@ function actorStageSource(hot, actor, currentNodeOverride = null) {
 
 function buildActorStageBlock({
     actor, hot, tastePolicy, cueText, vibe, relRole, kind, romanceBoundary, currentNode, doneWhen, doneWhenMet, doneWhenText,
+    dramaticMain = '', dramaticLow = '', rollOutcome = '', stay = 0,
 }) {
     const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : {};
     const pureLove = romanceBoundary === 'pure_love' || !!policy.pureLoveMode;
@@ -284,6 +326,11 @@ function buildActorStageBlock({
     }
     if (!permission.length) permission.push('按当前局势自然推进，保持角色主动性与视距。');
     if (kind) permission.push(`本轮碰撞性质：${fateKindLabel(kind)}。`);
+    if (rollOutcome === 'fail' && vibe === 'warm_daily') {
+        permission.push('本轮判定落空，但场子仍温和：改写为温和场内的尴尬露馅、冷场或小失误余波，不强行掀桌，不升级成灾难。');
+    } else if (rollOutcome === 'fail' && vibe === 'bold_escalate') {
+        permission.push('本轮大胆推进判定失败：改写为擦边被打断、被叫停或留下把柄，不硬给成功，保留继续追的钩子。');
+    }
 
     const situation = [];
     if (actor) situation.push(`镜头人物：${actor.name}`);
@@ -291,24 +338,39 @@ function buildActorStageBlock({
     if (roleLabel) situation.push(`关系位置：${roleLabel}`);
     if (vibeText) situation.push(`本轮走向：${vibeText}`);
     if (cueText) situation.push(`本轮镜头：${cueText}`);
+    if (dramaticMain && dramaticMain !== cueText) situation.push(`主爆点：${dramaticMain}`);
+    if (dramaticLow && dramaticLow !== cueText && dramaticLow !== dramaticMain) situation.push(`暗流：${dramaticLow}`);
     if (!situation.length) situation.push('局势不明，先观察再行动。');
 
     const hasGoal = !!String(doneWhenText || '').trim() || doneWhen === true || doneWhen === false;
     const goalMet = doneWhenMet === true || doneWhen === true
         || (currentNode && (currentNode.doneWhenMet === true || currentNode.doneWhen === true || currentNode.done === true || currentNode.status === 'past'));
+    const stayN = Number(stay) || 0;
     let stop;
     if (hasGoal && !goalMet) {
-        stop = `【本轮止步】节点目标尚未达成${doneWhenText ? `（条件：${doneWhenText}）` : ''}：本轮只铺局势、试探、收集信息或推进半步，不直接完成节点目标，不替玩家完成关键动作。`;
+        stop = stayN > 2
+            ? `【本轮止步】节点已停留超过两轮${doneWhenText ? `（条件：${doneWhenText}）` : ''}：不要重复同一种试探；换一个角度推进（外部压力、他人动作、信息差或小代价），但本轮仍不直接完成节点目标。`
+            : `【本轮止步】节点目标尚未达成${doneWhenText ? `（条件：${doneWhenText}）` : ''}：本轮只铺局势、试探、收集信息或推进半步，不直接完成节点目标，不替玩家完成关键动作。`;
     } else if (hasGoal && goalMet) {
-        stop = `【本轮止步】关键触发条件已满足${doneWhenText ? `（条件：${doneWhenText}）` : ''}：可把局势推进到本节点能够达成的范围，但停在玩家仍能出手选择的位置，不替玩家做最后决定。`;
+        stop = stayN > 2
+            ? `【本轮止步】节点条件已满足${doneWhenText ? `（条件：${doneWhenText}）` : ''}：抓住窗口兑现本节点可达成部分，并切到新的行动角度；仍停在玩家能接手选择的位置。`
+            : `【本轮止步】关键触发条件已满足${doneWhenText ? `（条件：${doneWhenText}）` : ''}：可把局势推进到本节点能够达成的范围，但停在玩家仍能出手选择的位置，不替玩家做最后决定。`;
     } else {
         stop = '【本轮止步】按当前走向推进一拍，停在可接玩家下一步的位置；不连跳节点结果，不替玩家做决定。';
+    }
+    const blindNotes = [];
+    for (const bs of hot.blindspots || []) {
+        if (!Array.isArray(bs.blindTo) || !bs.blindTo.length) continue;
+        const actorBlind = actor && bs.blindTo.includes(actor.name);
+        blindNotes.push(actorBlind
+            ? `${actor.name}对一项未公开底牌尚不知情：不得表现为已知情，只能依据现场线索试探；底牌只在正文确凿挑破后解锁。`
+            : `${bs.blindTo.join('、')} 对「${bs.fact}」尚不知情：不得让其表现出已知情；只有正文确凿挑破或揭穿交汇后才更新知情范围。`);
     }
     return [
         `【当前局势】${situation.join('；')}。`,
         `【剧情许可与视角锁】${permission.join(' ')}`,
         stop,
-        '【边界】只驱动 NPC 与环境，不替玩家代打主角的台词、选择或决定；玩家尚未行动前不预设其动作，不总结玩家下一步。',
+        `【边界】只驱动 NPC 与环境，不替玩家代打主角的台词、选择或决定；玩家尚未行动前不预设其动作，不总结玩家下一步。${blindNotes.length ? ` ${blindNotes.join(' ')}` : ''}`,
     ];
 }
 
@@ -322,6 +384,7 @@ export function buildActorPrompt({
     roll = null, shortInput = false, autoRound = false, intimateRest = false, rng = Math.random,
     stylePrefs = [], dislikes = [], tastePolicy = null,
     vibe = null, relRole = null, kind = null, romanceBoundary = null, currentNode = null, doneWhen = null, doneWhenMet = null,
+    dramaticPlan = null,
 } = {}) {
     const hot = normalizeHotState(hotRaw);
     const settings = normalizeSettings(settingsRaw || {});
@@ -367,10 +430,13 @@ export function buildActorPrompt({
     const derivedBoundary = romanceBoundary || (tastePolicy?.pureLoveMode ? 'pure_love' : '');
     const doneWhenRaw = doneWhen !== null && doneWhen !== undefined ? doneWhen : stageNode?.doneWhen;
     const doneWhenText = doneWhenRaw && typeof doneWhenRaw === 'string' ? scrubWithTerms(doneWhenRaw, termsAll) : '';
+    const dramaticMain = dramaticPlan?.main?.text ? scrubWithTerms(String(dramaticPlan.main.text), termsAll) : '';
+    const dramaticLow = dramaticPlan?.low?.text ? scrubWithTerms(String(dramaticPlan.low.text), termsAll) : '';
     const stageLines = buildActorStageBlock({
         actor, hot, tastePolicy, cueText, vibe: derivedVibe, relRole: derivedRole, kind: derivedKind,
         romanceBoundary: derivedBoundary, currentNode: stageNode, doneWhen: doneWhenRaw,
         doneWhenMet: doneWhenMet === null || doneWhenMet === undefined ? null : doneWhenMet, doneWhenText,
+        dramaticMain, dramaticLow, rollOutcome: roll?.outcome || '', stay: Number(stageNode?.stay) || 0,
     });
 
     // Positive, concrete stylePref rules only (max two). Likes/dislikes are
@@ -656,6 +722,11 @@ export function postGenerationUpdate(hotRaw, { cueUsed = false, cueType = null }
     const beforeDoom = hot.arc.doom;
     hot.arc.doom = clampInt(beforeDoom + (cueType === 'compress' ? 3 : 2) + (cueUsed ? 0 : 1), 0, 100, beforeDoom);
     flags.doomMax = hot.arc.doom >= 100;
+    // "stay" counts how many turns the current station has survived; pacing
+    // prompts rotate their angle after more than two turns on the same station.
+    hot.roadmap.nodes = (hot.roadmap.nodes || []).map((n) => (n.status === 'current'
+        ? { ...n, stay: clampInt((Number(n.stay) || 0) + 1, 0, 99, 0) }
+        : n));
     return { hot, flags };
 }
 
@@ -883,27 +954,37 @@ function fallbackRandomEventCard({ hot, characterName, settings, focus, turn = 0
  * cast fields without making an extra LLM request. */
 export function rollCharacterRandomEvent({
     hot: hotRaw, cold: coldRaw, settings: settingsRaw = {}, focus = null, characterName = null,
-    rng = Math.random, tastePolicy = null, turn = 0,
+    rng = Math.random, tastePolicy = null, turn = 0, presentChars = null, focusLock = false,
 } = {}) {
     const hot = normalizeHotState(hotRaw);
     const cold = normalizeColdState(coldRaw);
     const settings = normalizeSettings(settingsRaw);
     const f = focus || resolveCastFocus({ hot, settings });
-    const names = Object.keys(hot.cast || {});
+    const names = availableCastNames(hot);
+    const presentSet = Array.isArray(presentChars) ? new Set(presentChars.map((x) => String(x))) : null;
+    const targetPool = presentSet ? names.filter((n) => presentSet.has(n)) : names;
     let target = cleanString(characterName, 24, '');
-    if (!target || !hot.cast[target]) {
+    if (!target || !targetPool.includes(target)) {
         const recentChars = new Set((hot.antiRepeat.recentEvents || []).slice(-3).map((e) => e.char).filter(Boolean));
-        const absent = names.filter((n) => !recentChars.has(n));
-        const pool = absent.length ? absent : names;
+        const absent = targetPool.filter((n) => !recentChars.has(n));
+        const pool = absent.length ? absent : targetPool;
         target = pool.length ? pool[Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * pool.length)] : '';
     }
+    if (!target) return null;
     const queuedIds = (hot.queue || []).map((c) => c.eventId).filter(Boolean);
     const candidates = getEventCandidates(cold.eventDeck, {
         act: hot.arc.act, limit: 12, rng, focus: f, tastePolicy,
         ownerChars: target ? [target] : [], recentEvents: hot.antiRepeat.recentEvents,
         castNames: names, excludeIds: queuedIds,
     });
-    let card = candidates[0] || null;
+    const remoteCue = /(电话|消息|短信|讯息|语音|视频|门外|脚步|楼下|远处|通知|来信|手机|屏幕|敲门)/;
+    const acceptable = (c) => {
+        if (focusLock && (c.cat === 'cross' || c.ownerChars?.length > 1 || c.linkTarget === 'cross')) return false;
+        if (!presentSet || !presentSet.size) return true;
+        const owners = c.ownerChars || [];
+        return !owners.length || owners.some((owner) => presentSet.has(owner)) || remoteCue.test(String(c.hook || ''));
+    };
+    let card = candidates.find(acceptable) || null;
     let nextCold = cold;
     let fromFallback = false;
     if (!card) {
@@ -1163,7 +1244,8 @@ export function shouldRunDirector({ hot: hotRaw, cold: coldRaw = null, settings:
     }
     if (force) return { run: true, reason: forceReason || 'manual' };
     if (!hot.queue.length) return { run: true, reason: 'queue-empty' };
-    if (hot.pace.flatStreak >= FLAT_STREAK_THRESHOLD) return { run: true, reason: 'flat' };
+    const flatPushEnabled = !settings.pauseRoadmap && settings.narrativePace !== 'slow_cook';
+    if (flatPushEnabled && hot.pace.flatStreak >= FLAT_STREAK_THRESHOLD) return { run: true, reason: 'flat' };
     if (hot.threads.some((t) => t.ttl <= 1)) return { run: true, reason: 'thread-ttl' };
     if (justChangedAct && !hot.arc.l2.length) return { run: true, reason: 'new-act' };
     if (!hot.arc.l2.length) return { run: true, reason: 'l2-empty' };
@@ -1347,6 +1429,7 @@ export function applyDirectorResponse({
         if (rawProp.truth !== undefined && cleanString(rawProp.truth, 140, '')) c.truth = cleanString(rawProp.truth, 140, c.truth);
         if (rawProp.actorMask !== undefined && cleanString(rawProp.actorMask, 80, '')) c.actorMask = cleanString(rawProp.actorMask, 80, c.actorMask);
         if (rawProp.vibe !== undefined && cleanString(rawProp.vibe, 24, '')) c.vibe = cleanString(rawProp.vibe, 24, c.vibe);
+        if (REL_ROLES.includes(rawProp.relRole)) c.relRole = rawProp.relRole;
 
         // Crack: only a real event that hits the flaw can add one point, max 3.
         if (rawProp.flawHit === true) c.crack = Math.min(3, c.crack + 1);

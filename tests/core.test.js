@@ -23,6 +23,7 @@ import {
     isActorPromptClean, sanitizeActorCue, sanitizeChoices, applyChoiceToDraft, findLatestSnapshot, evaluateIntimateRest,
     resolveCastFocus, shouldRunDirector, getEventCandidates, getEventDeficits, needsEventRefill, appendEventCards,
     getAutoTurnLimit, buildTemplateVars, makeFallbackCue, isShortInput, readMessageSnapshot, rollCharacterRandomEvent,
+    arbitrateDramaticBudget, availableCastNames, isFocusSceneLocked,
 } from '../src/engine.js';
 import {
     detectRiskCheck, synthesizeAlwaysCheck, resolveCheck, evaluateChance, rollD100, isSubstantiveInput,
@@ -2465,4 +2466,112 @@ test('vibe reroll changes only vibe and marks downstream stale while preserving 
     assert.equal(after.kind, before.kind);
     assert.equal(after.vibe, 'banter_tension', 'no-crack intimate 6 downgrades even on a single vibe reroll');
     assert.ok(res.roadmap.nodes.some((n) => n.status === 'forecast' && n.stale === true));
+});
+
+test('arbitrator: four simultaneous main beats collapse to one main + at most one low undercurrent', () => {
+    const base = [
+        { id: 'note', kind: 'director_note', priority: 1, intensity: 'main', text: '导演纸条：让雨夜更紧' },
+        { id: 'manual', kind: 'manual_event', priority: 1, intensity: 'main', text: '手动随机事件：门外有脚步' },
+        { id: 'crit', kind: 'd100', priority: 2, intensity: 'main', text: '大失败：动作落空' },
+        { id: 'fate', kind: 'fate_crossing', priority: 3, intensity: 'main', text: '命运交汇：她撞见旧账' },
+        { id: 'auto-1', kind: 'auto_event', priority: 4, intensity: 'high', text: '自动事件：第二个人闯进来' },
+    ];
+    const plan = arbitrateDramaticBudget(base);
+    assert.equal(plan.selected.length, 1);
+    assert.equal(plan.main.id, 'note');
+    assert.equal(plan.suppressed.length, 4);
+    assert.equal(plan.selected.some((c) => c.id === 'manual' || c.id === 'fate' || c.id === 'crit'), false);
+
+    const withLow = arbitrateDramaticBudget([
+        ...base,
+        { id: 'low', kind: 'auto_event', priority: 4, intensity: 'low', text: '暗流：走廊灯闪了一下' },
+    ]);
+    assert.equal(withLow.main.id, 'note');
+    assert.equal(withLow.low.id, 'low');
+    assert.equal(withLow.selected.length, 2);
+    assert.equal(withLow.suppressed.length, 4);
+});
+
+test('actor stage prompt: warm_daily + crit fail and bold_escalate + fail keep their own registers; blindTo and stay rotate boundaries', () => {
+    const hot = makeHot({
+        castOverride: { 林晚: cast(), 沈砚: cast({ rel: 'guarded', aff: 40 }) },
+        roadmap: {
+            lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:林晚', type: 'char', label: '林晚' }],
+            nodes: [{
+                id: 'n1', order: 1, title: '钟楼门前', status: 'current', lineIds: ['main', 'char:林晚'], origin: 'extract',
+                fromNodeIds: [], locked: false, stale: false, stay: 3, doneWhen: '拿到备用钥匙', doneWhenMet: false,
+                fateRoll: { span: 1, d6: 1, mode: 'left', targetLineId: 'main', kind: 'conflict', vibe: 'warm_daily' },
+            }],
+        },
+        blindspots: [{ id: 'b1', fact: '备用钥匙是假的', knownBy: ['林晚'], blindTo: ['沈砚'] }],
+    });
+    const warm = buildActorPrompt({
+        hot, settings: quietSettings(), actorName: '林晚', vibe: 'warm_daily', roll: { outcome: 'fail' },
+    });
+    assert.match(warm, /温和场内的尴尬露馅/);
+    assert.match(warm, /不强行掀桌/);
+    assert.match(warm, /节点已停留超过两轮/);
+    assert.match(warm, /沈砚 对「备用钥匙是假的」尚不知情/);
+    assert.match(warm, /换一个角度推进/);
+    const bold = buildActorPrompt({
+        hot, settings: quietSettings(), actorName: '林晚', vibe: 'bold_escalate', roll: { outcome: 'fail' },
+    });
+    assert.match(bold, /擦边被打断/);
+    assert.match(bold, /不硬给成功/);
+    assert.doesNotMatch(warm, /protagonist_victim|allowActiveSteal/);
+});
+
+test('presence/lifecycle: exited lanes are not offered to d6=6 or automatic random events', () => {
+    const base = fateRoadmap();
+    const exited = normalizeRoadmap({
+        ...base,
+        lines: base.lines.map((l) => (l.id === 'char:C' ? { ...l, lifecycle: 'exited' } : l)),
+        nodes: base.nodes.map((n) => (n.id === 'a0' ? { ...n, fateRoll: { span: 1, d6: 1, mode: 'left', targetLineId: 'char:B', kind: 'merge', vibe: 'warm_daily' } } : n)),
+    });
+    const chaos = rollFateForNode(exited, 'a0', { rng: fixedRng(0.1, (6 - 0.5) / 6, 0.2, 0.1), storyTone: 'auto', trueSolo: false });
+    assert.equal(chaos.roll.mode, 'chaos');
+    assert.equal(chaos.roll.targetLineId, 'char:B', 'exited char:C is never picked even though it is the least-recent lane');
+    const hot = makeHot({
+        castOverride: { 林晚: cast(), 沈砚: cast({ rel: 'guarded' }), 路人: cast({ rel: 'guarded' }) },
+        roadmap: { lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:林晚', type: 'char', label: '林晚' }, { id: 'char:沈砚', type: 'char', label: '沈砚' }, { id: 'char:路人', type: 'char', label: '路人', lifecycle: 'exited' }], nodes: [] },
+    });
+    assert.deepEqual(availableCastNames(hot).sort(), ['沈砚', '林晚'].sort());
+});
+
+test('pacing: slow_cook and pauseRoadmap suppress flatStreak flat route push', () => {
+    const hot = makeHot({ queue: [{ type: 'tease', cue: '她在门口等', stop: false }], castOverride: { 林晚: cast() } });
+    hot.pace.flatStreak = 2;
+    const cold = baseCold();
+    const standard = shouldRunDirector({ hot, cold, settings: quietSettings({ narrativePace: 'standard' }) });
+    assert.equal(standard.reason, 'flat');
+    const slow = shouldRunDirector({ hot, cold, settings: quietSettings({ narrativePace: 'slow_cook' }) });
+    assert.notEqual(slow.reason, 'flat');
+    const paused = shouldRunDirector({ hot, cold, settings: quietSettings({ pauseRoadmap: true }) });
+    assert.notEqual(paused.reason, 'flat');
+});
+
+test('presence gate and relRole: absent target is not teleported; combined director can update relRole', () => {
+    const hot = makeHot({
+        castOverride: { 林晚: cast(), 沈砚: cast({ rel: 'guarded', aff: 30 }) },
+        castFocus: 'ensemble',
+    });
+    const cold = baseCold({ eventDeck: [{
+        id: 'ev_absent', cat: 'bond', act: [1], hook: '沈砚在雨夜推门进来', used: false,
+        ownerChars: ['沈砚'], traitAxis: 'flaw', intensity: 'high', linkTarget: 'main', tags: [],
+    }] });
+    const res = rollCharacterRandomEvent({
+        hot, cold, settings: quietSettings(), focus: 'ensemble', characterName: '沈砚',
+        presentChars: ['林晚'], rng: () => 0.1, turn: 2,
+    });
+    assert.ok(res);
+    assert.equal(res.ownerChars.includes('林晚'), true);
+    assert.equal(res.ownerChars.includes('沈砚'), false, 'absent target must not appear by teleportation');
+    assert.equal(isFocusSceneLocked(hot, quietSettings({ castFocusMode: 'solo' }), {}), true);
+    assert.equal(isFocusSceneLocked(hot, quietSettings({ castFocusMode: 'solo' }), { preferIntimacy: true }), false);
+
+    const updated = applyDirectorResponse({
+        hot, cold: baseCold(), settings: quietSettings(),
+        response: { cast: { 沈砚: { relRole: 'elder_authority' } } }, rng: () => 0.5,
+    });
+    assert.equal(updated.hot.cast['沈砚'].relRole, 'elder_authority');
 });

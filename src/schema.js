@@ -56,6 +56,9 @@ export const LIMITS = Object.freeze({
     intimates: 4,
     eventDeck: 120,
     recentEvents: 6,
+    blindspots: 8,
+    directorNotes: 3,
+    usedEventIds: 120,
     roadmapTexts: 600,
     directorChat: 20,
     archivedThreads: 20,
@@ -75,6 +78,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
     storyMode: 'plot',
     intimacyMode: 'balanced',
     storyTone: 'auto',
+    narrativePace: 'standard',
+    pauseRoadmap: false,
     romancePace: 'auto',
     showChoicesBar: false,
     showQuickReplies: false,
@@ -452,12 +457,15 @@ export function normalizeCue(raw) {
     const cue = cleanString(raw.cue, 200, '');
     if (!cue) return null;
     const allowed = ['tease', 'brake', 'anti_rush', 'compress', 'daily_echo', 'world_hook', 'twist', 'solo_spark'];
-    return {
+    const out = {
         type: allowed.includes(raw.type) ? raw.type : 'tease',
         cue,
         stop: raw.stop === true,
         eventId: cleanString(raw.eventId, 24, ''),
     };
+    if (raw.manual === true) out.manual = true;
+    if (['low', 'mid', 'high'].includes(raw.intensity)) out.intensity = raw.intensity;
+    return out;
 }
 
 export function normalizeEventCard(raw) {
@@ -507,7 +515,9 @@ function normalizeRoadmapLine(raw, index) {
     const type = ROADMAP_LINE_TYPES.includes(raw.type) ? raw.type : (id === 'main' ? 'main' : 'side');
     const label = cleanString(raw.label, 24, type === 'main' ? '主线' : type === 'char' ? '角色线' : '支线');
     if (!label) return null;
-    return { id, type, label, color: cleanString(raw.color, 16, type === 'main' ? '#e2a856' : ROADMAP_PALETTE[index % ROADMAP_PALETTE.length]) || '#e2a856' };
+    const line = { id, type, label, color: cleanString(raw.color, 16, type === 'main' ? '#e2a856' : ROADMAP_PALETTE[index % ROADMAP_PALETTE.length]) || '#e2a856' };
+    if (['dormant', 'exited'].includes(raw.lifecycle)) line.lifecycle = raw.lifecycle;
+    return line;
 }
 
 function normalizeFateRoll(raw) {
@@ -559,6 +569,12 @@ function normalizeRoadmapNode(raw, index, lineIds) {
     const doneWhen = typeof raw.doneWhen === 'string' ? cleanString(raw.doneWhen, 80, '') : '';
     if (doneWhen) node.doneWhen = doneWhen;
     if (raw.doneWhenMet === true || raw.doneWhen === true || raw.done === true) node.doneWhenMet = true;
+    if (raw.stay !== undefined) {
+        const stay = clampInt(raw.stay, 0, 99, 0);
+        if (stay > 0) node.stay = stay;
+    }
+    if (raw.fateSuspended === true) node.fateSuspended = true;
+    if (raw.bypassed === true) node.bypassed = true;
     return node;
 }
 
@@ -1026,6 +1042,57 @@ export function rerollRoadmapFuture({ roadmap, seeds = [], crossLinks = undefine
     return { ok: true, roadmap: normalizeRoadmap({ ...rm, nodes, crossLinks: nextCrossLinks }), rejected };
 }
 
+export function normalizeBlindspots(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const ids = new Set();
+    for (let i = 0; i < raw.length && out.length < LIMITS.blindspots; i++) {
+        const item = raw[i];
+        if (!isPlainObject(item)) continue;
+        const fact = cleanString(item.fact, 100, '');
+        if (!fact) continue;
+        let id = cleanString(item.id, 24, '') || `b${i + 1}`;
+        while (ids.has(id)) id = `${id}_${out.length + 1}`;
+        ids.add(id);
+        const knownBy = cleanStringArray(item.knownBy, { maxItems: 6, maxLen: 24 });
+        const blindTo = cleanStringArray(item.blindTo, { maxItems: 6, maxLen: 24 });
+        const knownSet = new Set(knownBy);
+        out.push({ id, fact, knownBy, blindTo: blindTo.filter((n) => !knownSet.has(n)) });
+    }
+    return out;
+}
+
+export function normalizeDirectorNotes(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const ids = new Set();
+    for (let i = 0; i < raw.length; i++) {
+        const item = raw[i];
+        if (!isPlainObject(item) && typeof item !== 'string') continue;
+        const text = cleanString(typeof item === 'string' ? item : item.text, 160, '');
+        if (!text) continue;
+        let id = cleanString(isPlainObject(item) ? item.id : '', 24, '') || `note${i + 1}`;
+        while (ids.has(id)) id = `${id}_${out.length + 1}`;
+        ids.add(id);
+        const ttl = clampInt(isPlainObject(item) ? item.ttl : 1, 1, 3, 1);
+        out.push({ id, text, ttl });
+    }
+    return out.slice(-LIMITS.directorNotes);
+}
+
+export function normalizeUsedEventIds(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const value of raw) {
+        const id = cleanString(value, 24, '');
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+    }
+    return out.slice(-LIMITS.usedEventIds);
+}
+
 export function normalizeHotState(raw) {
     const r = isPlainObject(raw) ? raw : {};
     const p = isPlainObject(r.pace) ? r.pace : {};
@@ -1102,6 +1169,9 @@ export function normalizeHotState(raw) {
             recentIntimate: normalizeRecentIntimates(ar.recentIntimate),
             recentEvents: normalizeRecentEvents(ar.recentEvents),
         },
+        blindspots: normalizeBlindspots(r.blindspots),
+        directorNotes: normalizeDirectorNotes(r.directorNotes),
+        usedEventIds: normalizeUsedEventIds(r.usedEventIds),
         threads,
         queue,
         choices,
@@ -1303,6 +1373,8 @@ export function normalizeSettings(raw) {
     const api = isPlainObject(r.api) ? r.api : {};
     const memory = isPlainObject(r.memorySources) ? r.memorySources : {};
     const storyTone = ['auto', 'daily', 'twist', 'chaos'].includes(r.storyTone) ? r.storyTone : d.storyTone;
+    const narrativePace = ['slow_cook', 'standard', 'chaos'].includes(r.narrativePace) ? r.narrativePace : d.narrativePace;
+    const pauseRoadmap = r.pauseRoadmap === true || r.pauseMainPlot === true;
     const romancePace = ['auto', 'slow', 'balanced', 'direct'].includes(r.romancePace) ? r.romancePace : d.romancePace;
     const storyFromTone = { daily: 'daily', twist: 'plot', chaos: 'tease' }[storyTone];
     const paceFromRomance = romancePace === 'auto' ? null : romancePace;
@@ -1317,6 +1389,8 @@ export function normalizeSettings(raw) {
         storyMode,
         intimacyMode,
         storyTone,
+        narrativePace,
+        pauseRoadmap,
         romancePace,
         showChoicesBar: showQuickReplies || r.showChoicesBar === true,
         showQuickReplies,
@@ -1482,6 +1556,9 @@ export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
     state.optionalReplies = [];
     roadmapSqueeze(state, { title: 6, spoiler: 0, past: 6, forecast: 6, label: 6, links: 12, hint: 0, linkLabel: 0 });
     state.antiRepeat.recentEvents = (state.antiRepeat.recentEvents || []).slice(-LIMITS.recentEvents);
+    if (!state.blindspots?.length) delete state.blindspots;
+    if (!state.directorNotes?.length) delete state.directorNotes;
+    if (!state.usedEventIds?.length) delete state.usedEventIds;
     state.arc.customFit = normalizeCustomFit({ locked: state.arc.customFit?.locked === true });
     if (state.turn) {
         state.turn = {

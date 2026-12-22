@@ -2850,3 +2850,13 @@ input.ad-input {
 .ad-fate-kind.ad-is-muted { opacity: .65; }
 .ad-fate-next { margin-top: 6px; opacity: .72; font-size: 10px; }
 @media (prefers-reduced-motion: reduce) { .ad-fate-seg { transition: none; } }
+
+.ad-director-note-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    margin: 8px 0 4px;
+}
+.ad-director-note-form .ad-input { flex: 1 1 260px; min-width: 180px; }
+.ad-director-note-form .ad-select { flex: 0 0 auto; }

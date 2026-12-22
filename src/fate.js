@@ -108,6 +108,7 @@ export function fatePendingForLine(roadmap, lineId) {
     const nodes = fateLineNodes(roadmap, lineId);
     for (const source of nodes) {
         if (!source.fateRoll) continue;
+        if (source.fateSuspended === true) return { pending: true, suspended: true, sourceId: source.id };
         const target = findFateTargetNode(roadmap, source, source.fateRoll.span);
         if (!target) return { pending: true, extension: true, sourceId: source.id };
         if (target.status === 'forecast') return { pending: true, extension: false, sourceId: source.id, targetNodeId: target.id };
@@ -190,8 +191,9 @@ function lastCrossOrderForLine(roadmap, currentNodeId, currentLineId, otherLineI
     return last;
 }
 
-function leastRecentOtherLine(roadmap, lineId) {
-    const others = fateCharLines(roadmap).filter((l) => l.id !== lineId);
+function leastRecentOtherLine(roadmap, lineId, presentSet = null) {
+    const others = fateCharLines(roadmap).filter((l) => l.id !== lineId && l.lifecycle !== 'exited'
+        && (!presentSet || !String(l.id).startsWith('char:') || presentSet.has(String(l.id).slice(5))));
     if (!others.length) return '';
     let best = others[0];
     let bestOrder = lastCrossOrderForLine(roadmap, null, lineId, best.id);
@@ -216,24 +218,31 @@ function d6WeightsForHistory(roadmap, lineId, sourceOrder) {
     return null;
 }
 
-function resolveDirection(roadmap, source, d6, trueSolo) {
+function resolveDirection(roadmap, source, d6, trueSolo, presentSet = null) {
     const lineId = fateLineIdForSource(roadmap, source);
     const charLines = fateCharLines(roadmap);
     const index = charLines.findIndex((l) => l.id === lineId);
+    const reachable = (targetLineId) => !presentSet || !String(targetLineId || '').startsWith('char:') || presentSet.has(String(targetLineId).slice(5));
     if (trueSolo) {
         if (d6 === 1 || d6 === 2) return { mode: 'main', targetLineId: 'main' };
         if (d6 === 5) return { mode: 'solo_self', targetLineId: '' };
         if (d6 === 6) return { mode: 'solo_contrast', targetLineId: '' };
         return { mode: 'solo', targetLineId: '' };
     }
-    if (d6 === 1) return { mode: 'left', targetLineId: index > 0 ? charLines[index - 1].id : 'main' };
+    if (d6 === 1) {
+        const left = index > 0 ? charLines[index - 1].id : 'main';
+        return reachable(left) ? { mode: 'left', targetLineId: left } : { mode: 'main', targetLineId: 'main' };
+    }
     if (d6 === 2) return { mode: 'main', targetLineId: 'main' };
     if (d6 === 5) {
-        if (charLines.length > 1) return { mode: 'right', targetLineId: charLines[(index + 1) % charLines.length].id };
+        if (charLines.length > 1) {
+            const right = charLines[(index + 1) % charLines.length].id;
+            if (reachable(right)) return { mode: 'right', targetLineId: right };
+        }
         return { mode: 'main', targetLineId: 'main' };
     }
     if (d6 === 6) {
-        const targetLineId = leastRecentOtherLine(roadmap, lineId);
+        const targetLineId = leastRecentOtherLine(roadmap, lineId, presentSet);
         return targetLineId ? { mode: 'chaos', targetLineId } : { mode: 'main', targetLineId: 'main' };
     }
     return { mode: 'solo', targetLineId: '' };
@@ -274,7 +283,7 @@ function ensureFateCrossLink(rm, source, pureLove) {
 
 function applyFateTargets(rm, pureLove) {
     let next = rm;
-    for (const source of rm.nodes.filter((n) => n.fateRoll)) {
+    for (const source of rm.nodes.filter((n) => n.fateRoll && !n.fateSuspended)) {
         next = ensureFateCrossLink(next, next.nodes.find((n) => n.id === source.id) || source, pureLove);
     }
     return next;
@@ -298,11 +307,12 @@ function rollForNode(rmInput, nodeId, opts = {}) {
     const weights = d6WeightsForHistory(rm, lineId, source.order);
     const span = rollFateSpan(rng, storyTone);
     const d6 = rollFateD6(rng, weights);
-    const direction = resolveDirection(rm, source, d6, trueSolo);
+    const presentSet = Array.isArray(opts.presentChars) ? new Set(opts.presentChars.map((x) => String(x))) : null;
+    const direction = resolveDirection(rm, source, d6, trueSolo, presentSet);
     const kind = direction.targetLineId && isCrossFateMode(direction.mode) ? rollFateKind(rng) : '';
     const vibe = rollEncounterVibe(relRole, policy, { crack: Number(castEntry?.crack) || 0, recentVibes }, rng);
     const fateRoll = { span, d6, mode: direction.mode, targetLineId: direction.targetLineId || '', kind, vibe };
-    const nodes = rm.nodes.map((n) => (n.id === source.id ? { ...n, isPivot: true, fateRoll } : n));
+    const nodes = rm.nodes.map((n) => (n.id === source.id ? { ...n, fateSuspended: undefined, isPivot: true, fateRoll } : n));
     let next = normalizeRoadmap({ ...rm, nodes });
     const target = findFateTargetNode(next, next.nodes.find((n) => n.id === source.id), span);
     if (target) {

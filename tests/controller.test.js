@@ -571,6 +571,8 @@ test('controller mock: deep read → random event graph → cue used on finalize
     mock.chat.pop();
     app.onChatMutated();
     assert.equal(app.hot.antiRepeat.recentEvents.length, 0);
+    assert.equal(app.hot.usedEventIds.includes('ev_rand'), false);
+    assert.equal(app.cold.eventDeck.find((e) => e.id === 'ev_rand').used, false, 'deleting a turn restores an event card to unused');
     app.settings.storyTone = 'twist';
     app.hot.pace.flatStreak = 1;
     app.cold.eventDeck.push({
@@ -618,4 +620,40 @@ test('controller mock: rerolling a fate die replaces its cross link and marks do
     assert.equal(afterVibe.d6, beforeVibe.d6);
     assert.equal(afterVibe.mode, beforeVibe.mode);
     assert.notEqual(afterVibe.vibe, beforeVibe.vibe);
+});
+
+test('controller mock: temporary director note outranks a queued auto event, defers it, and expires after one turn', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        worldEntries: [{ uid: 'w1', world: '旧钟楼', key: ['钟楼', '钥匙'], content: '旧钟楼在午夜停摆，钥匙被调换。', comment: '', constant: false, disable: false, order: 1, position: 0 }],
+        chat: baseChat(),
+    });
+    mock.llmHandler = (req) => {
+        if (req.purpose === 'spine') return JSON.stringify(spineFixture());
+        if (req.purpose === 'events') return JSON.stringify({ newEvents: [] });
+        throw new Error('unexpected purpose ' + req.purpose);
+    };
+    const app = new AutoDirectorApp();
+    app.start();
+    assert.equal(await app.runDeepRead({ reread: false }), true);
+    app.cold.eventDeck = [{
+        id: 'ev_auto_q', cat: 'bond', act: [1], hook: '林晚听见门外有脚步声', used: false,
+        ownerChars: ['林晚'], traitAxis: 'flaw', intensity: 'high', linkTarget: 'main', tags: [],
+    }];
+    app.hot = app.fitHot({
+        ...app.hot,
+        queue: [{ type: 'tease', cue: '林晚听见门外有脚步声', stop: false, eventId: 'ev_auto_q', manual: false }],
+    });
+    assert.equal(app.addDirectorNote('纸条：先别让钥匙离开她的手', 1), true);
+    app.prepareTurn('normal');
+    assert.ok(app.pendingTurn.dramaticPlan);
+    assert.equal(app.pendingTurn.dramaticPlan.main.kind, 'director_note');
+    assert.match(mock.actorPrompt, /主爆点：纸条：先别让钥匙离开她的手/);
+    assert.equal(app.pendingTurn.consumedQueue, false);
+    assert.ok(app.hot.queue.some((c) => c.eventId === 'ev_auto_q'), 'suppressed auto event is requeued, not lost');
+    mock.chat.push({ is_user: false, is_system: false, mes: '林晚把钥匙压在掌心，没有抬头。', send_date: '3', extra: {}, swipe_id: 0, swipe_info: [{}] });
+    await app.finalizeMessage(mock.chat.length - 1, 'normal');
+    assert.equal(app.hot.directorNotes.length, 0, '1-turn note expires after finalization');
+    assert.equal(app.cold.eventDeck.find((e) => e.id === 'ev_auto_q').used, false);
 });

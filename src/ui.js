@@ -17,6 +17,7 @@ const CAT_LABELS = { main: '主线', bond: '羁绊', world: '外部', daily: '�
 const OP_LABELS = { update: '修改', add: '新增', remove: '删除' };
 const ROADMAP_STATUS_LABELS = { past: '已发生', current: '进行中', forecast: '预测延伸' };
 const STORY_TONE_LABELS = { auto: '随原卡与学习自动匹配', daily: '日常', twist: '暗流反转', chaos: '高压混乱' };
+const NARRATIVE_PACE_LABELS = { slow_cook: '慢炖', standard: '标准', chaos: '混沌' };
 const ROMANCE_PACE_LABELS = { auto: '随原卡与学习自动匹配', slow: '慢炖', balanced: '均衡', direct: '直球' };
 const TARGET_LABELS = {
     authorIntent: '原卡主题', l0: '主线', l1: '阶段节点', l2: '当前段节点', roadmap: '路线站点', event: '事件牌', cast: '角色', voice: '声线',
@@ -510,7 +511,7 @@ class AutoDirectorUI {
             <div class="ad-fate-row"><span class="ad-fate-label">方向</span><span class="ad-fate-track ad-fate-track-d6">${d6Bars}</span><span class="ad-fate-value">${esc(fateModeLabel(fr.mode))}</span></div>
             <div class="ad-fate-row"><span class="ad-fate-label">走向</span><span class="ad-fate-kinds">${vibeChips}</span><span class="ad-fate-value">${esc(vibeLabel(fr.vibe))}</span></div>
             <div class="ad-fate-row"><span class="ad-fate-label">碰撞</span><span class="ad-fate-kinds">${kindChips}</span></div>
-            <div class="ad-fate-next">${target ? `下一关键站：${esc(target.title)}` : '地平线不足，等待下一次路线延伸'}</div>
+            <div class="ad-fate-next">${target ? `下一关键站：${esc(target.title)}` : '地平线不足，等待下一次路线延伸'}${node.fateSuspended ? ' · 关键节点被跳过，命运骰待重绑' : ''}</div>
         </div>`;
     }
 
@@ -588,7 +589,7 @@ class AutoDirectorUI {
             const dots = (n.lineIds || []).map((id) => `<span class="ad-tree-dot" style="--ad-line-color:${esc(lineById[id]?.color || '#7aa8e8')}"></span>`).join('');
             const status = statusLabel[n.status] || n.status || 'forecast';
             const open = this.local.roadmapOpenId === n.id;
-            const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.isPivot ? '关键' : '', n.fateRoll ? `命运骰 ${n.fateRoll.span}·${n.fateRoll.d6}` : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : '', n.origin === 'fate_dice' ? '命运骰' : ''].filter(Boolean).join(' · ');
+            const meta = [status, (n.lineIds || []).length >= 2 ? '交汇' : '', n.isPivot ? '关键' : '', n.fateSuspended ? '命运待重绑' : '', n.fateRoll ? `命运骰 ${n.fateRoll.span}·${n.fateRoll.d6}` : '', n.locked ? '锁定' : '', n.origin === 'placeholder' ? '待展开' : '', n.origin === 'random_event' ? '随机事件' : '', n.origin === 'fate_dice' ? '命运骰' : ''].filter(Boolean).join(' · ');
             return `<button type="button" class="ad-tree-node ad-tree-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''} ${dimMap.get(n.id) ? 'ad-tree-dim' : ''}" style="left:${at.x}px;top:${at.y}px;width:${nodeW}px;height:${nodeH}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" title="${esc(n.title)}">
                 <span class="ad-tree-top">${dots}<span class="ad-tree-title">${esc(n.title)}</span></span>
                 <span class="ad-tree-meta">${esc(meta)}</span>
@@ -674,7 +675,7 @@ class AutoDirectorUI {
                 <div class="ad-rm-body">
                     <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
                         <span class="ad-rm-title">${esc(n.title)}</span>
-                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${(n.lineIds || []).length >= 2 ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.fateSuspended ? '<span class="ad-pill ad-is-warn">命运待重绑</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                     </button>
                     ${fromLabel}
                     ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
@@ -731,6 +732,13 @@ class AutoDirectorUI {
                     ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
                 </span>
             </div>
+            <div class="ad-director-note-form">
+                <input type="text" class="ad-input" data-ad-note="text" maxlength="160" placeholder="临时导演纸条（1~3轮，最高优先级；只注入后台舞台指令）">
+                <select class="ad-select" data-ad-note="ttl"><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option></select>
+                <button type="button" class="ad-btn ad-btn-small" data-ad-action="add-director-note">注入纸条</button>
+                ${(hot.directorNotes || []).length ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="clear-director-notes">清空纸条</button>' : ''}
+            </div>
+            ${(hot.directorNotes || []).length ? `<div class="ad-hint">当前纸条：${(hot.directorNotes || []).map((n) => `「${esc(n.text)}」(${esc(n.ttl)}轮)`).join(' ')}</div>` : ''}
             ${treeHtml}
             <div class="ad-metro">${nodeHtml}</div>
             ${theme}
@@ -877,6 +885,8 @@ class AutoDirectorUI {
             <details class="ad-details"><summary>高级设置</summary>
                 <div class="ad-settings-grid">
                     <label class="ad-field-row"><span>剧情基调</span><select class="ad-select" data-ad-select="storyTone">${Object.entries(STORY_TONE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.storyTone === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+                    <label class="ad-field-row"><span>叙事节奏档位</span><select class="ad-select" data-ad-select="narrativePace">${Object.entries(NARRATIVE_PACE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.narrativePace === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+                    <label class="ad-check"><input type="checkbox" data-ad-toggle="pauseRoadmap" ${settings.pauseRoadmap ? 'checked' : ''}><span>暂停自动推主线（慢炖与暂停态不因 flatStreak ≥ 2 推路线）</span></label>
                     <label class="ad-field-row"><span>感情推进节奏</span><select class="ad-select" data-ad-select="romancePace">${Object.entries(ROMANCE_PACE_LABELS).map(([v, label]) => `<option value="${v}" ${settings.romancePace === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
                     <label class="ad-field-row"><span>角色焦点</span><select class="ad-select" data-ad-select="castFocusMode"><option value="auto" ${settings.castFocusMode === 'auto' ? 'selected' : ''}>自动</option><option value="solo" ${settings.castFocusMode === 'solo' ? 'selected' : ''}>单角色深挖</option><option value="ensemble" ${settings.castFocusMode === 'ensemble' ? 'selected' : ''}>群像</option></select></label>
                     <label class="ad-check"><input type="checkbox" data-ad-toggle="autoPlay" ${settings.autoPlay ? 'checked' : ''}><span>安全自动连播（最多 5 轮）</span></label>
@@ -1116,6 +1126,16 @@ class AutoDirectorUI {
                 this._run(c.drawRandomEvent({ lineId, manual: true }));
                 break;
             }
+            case 'add-director-note': {
+                const input = this.drawer?.querySelector('[data-ad-note="text"]');
+                const ttlEl = this.drawer?.querySelector('[data-ad-note="ttl"]');
+                if (c.addDirectorNote(input?.value || '', Number(ttlEl?.value) || 1)) {
+                    if (input) input.value = '';
+                    this._renderDrawer();
+                }
+                break;
+            }
+            case 'clear-director-notes': c.clearDirectorNotes(); break;
             case 'undo-roadmap': c.undoRoadmapChange(); break;
             case 'confirm-pref': c.confirmPreferenceItem(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
             case 'pin-pref': c.togglePreferencePin(btn.getAttribute('data-scope'), btn.getAttribute('data-category'), btn.getAttribute('data-id')); break;
@@ -1286,6 +1306,7 @@ class AutoDirectorUI {
             case 'enabled': c.patchSettings({ enabled: t.checked }); break;
             case 'autoPlay': c.patchSettings({ autoPlay: t.checked }); break;
             case 'showQuickReplies': c.patchSettings({ showQuickReplies: t.checked }); break;
+            case 'pauseRoadmap': c.patchSettings({ pauseRoadmap: t.checked }); break;
             case 'api.disableThinking': c.patchSettings({ api: { disableThinking: t.checked } }); break;
             case 'api.streaming': c.patchSettings({ api: { streaming: t.checked } }); break;
             default: break;
@@ -1297,6 +1318,7 @@ class AutoDirectorUI {
         const name = t.getAttribute('data-ad-select');
         if (name === 'diceNotify') this.controller.patchSettings({ diceNotify: t.value });
         else if (name === 'storyTone') this.controller.patchSettings({ storyTone: t.value });
+        else if (name === 'narrativePace') this.controller.patchSettings({ narrativePace: t.value });
         else if (name === 'romancePace') this.controller.patchSettings({ romancePace: t.value });
         else if (name === 'castFocusMode') this.controller.patchSettings({ castFocusMode: t.value });
         else if (name === 'customPromptTarget') this.controller.patchSettings({ customPromptTarget: t.value });

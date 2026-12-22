@@ -16,11 +16,12 @@ import {
     shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue,
     canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices,
     makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent,
+    availableCastNames, isFocusSceneLocked, arbitrateDramaticBudget,
 } from './engine.js';
 import {
     buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
 } from './lore.js';
-import { advanceFateDice, rerollFateForNode, rerollVibeForNode } from './fate.js';
+import { advanceFateDice, rerollFateForNode, rerollVibeForNode, findFateTargetNode } from './fate.js';
 import { diagnoseBagu } from './bagu.js';
 import { formatBaiBaiContext, baiBaiComplete } from './baibai.js';
 import { drawFallbackChoices, drawTemplate } from './templates.js';
@@ -557,6 +558,7 @@ export class AutoDirectorApp {
         this.hot = this.fitHot(found ? found.snapshot : defaultHotState());
         this.hot.castFocus = resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
         this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
+        this.syncEventDeckUsageFromHot();
         this.lastSnapshotFloor = found ? found.index : null;
         this.pendingTurn = null;
         this.preparedNonce = -1;
@@ -638,6 +640,122 @@ export class AutoDirectorApp {
     /* Foreground preparation (send-time, millisecond budget)       */
     /* ------------------------------------------------------------ */
 
+    presentCastNames() {
+        const names = availableCastNames(this.hot);
+        if (!names.length) return [];
+        const chat = adapter.getChat();
+        if (!chat.length) return names;
+        let text = '';
+        for (let i = chat.length - 1; i >= 0 && text.length < 1200; i--) {
+            const m = chat[i];
+            if (!m || m.is_user || m.is_system) continue;
+            text = String(m.mes ?? '');
+            break;
+        }
+        const mentioned = names.filter((name) => text.includes(name));
+        return mentioned.length ? mentioned : names;
+    }
+
+    syncEventDeckUsageFromHot() {
+        if (!Array.isArray(this.cold?.eventDeck)) return;
+        const used = new Set(this.hot?.usedEventIds || []);
+        for (const card of this.cold.eventDeck) card.used = used.has(card.id);
+    }
+
+    addDirectorNote(text, ttl = 1) {
+        const noteText = cleanString(text, 160, '');
+        if (!noteText) return false;
+        const notes = [...(this.hot?.directorNotes || [])];
+        const id = `dn_${Date.now().toString(36)}_${notes.length + 1}`;
+        notes.push({ id, text: noteText, ttl: Math.min(3, Math.max(1, Number(ttl) || 1)) });
+        this.hot = this.fitHot({ ...this.hot, directorNotes: notes.slice(-LIMITS.directorNotes) });
+        this.persistHot();
+        this.emit();
+        this.setStatus(`已添加临时导演纸条（${Math.min(3, Math.max(1, Number(ttl) || 1))} 轮内有效）`, 'ok');
+        return true;
+    }
+
+    clearDirectorNotes() {
+        if (!this.hot?.directorNotes?.length) return false;
+        this.hot = this.fitHot({ ...this.hot, directorNotes: [] });
+        this.persistHot();
+        this.emit();
+        return true;
+    }
+
+    buildDramaticPlanForTurn({ hot, cue, decision, actor }) {
+        const candidates = [];
+        let order = 0;
+        for (const note of hot.directorNotes || []) {
+            if (!note?.text || (Number(note.ttl) || 0) <= 0) continue;
+            candidates.push({ id: `note:${note.id}`, kind: 'director_note', priority: 1, intensity: 'main', text: note.text, order: order++ });
+        }
+        const cueCard = cue?.eventId ? (this.cold.eventDeck || []).find((e) => e.id === cue.eventId) || null : null;
+        if (cue?.eventId) {
+            candidates.push({
+                id: `cue:${cue.eventId}`, kind: cue.manual ? 'manual_event' : 'auto_event',
+                priority: cue.manual ? 1 : 4, intensity: cue.manual ? 'main' : (cueCard?.intensity || 'mid'),
+                text: cue.cue || '', order: order++,
+            });
+        }
+        const rollOutcome = decision?.roll?.outcome;
+        if (rollOutcome === 'fail' || rollOutcome === 'crit') {
+            candidates.push({
+                id: 'd100', kind: 'd100', priority: 2, intensity: 'main',
+                text: rollOutcome === 'crit' ? '大成功：机会窗口突然打开' : '大失败：动作落空，代价将显形', order: order++,
+            });
+        }
+        const lineId = actor ? `char:${actor.name}` : '';
+        const lineNodes = (hot.roadmap?.nodes || []).filter((n) => lineId && (n.lineIds || []).includes(lineId))
+            .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+        const current = lineNodes.find((n) => n.status === 'current') || [...lineNodes].reverse().find((n) => n.status === 'past') || null;
+        if (current && (current.fateSuspended === true || (current.isPivot && !current.fateRoll))) {
+            candidates.push({
+                id: `fate:${current.id}`, kind: 'fate_crossing', priority: 3, intensity: 'main',
+                text: `节点到达：${current.title}`, order: order++,
+            });
+        }
+        return arbitrateDramaticBudget(candidates);
+    }
+
+    suspendLostFateTargets(oldRoadmap, newRoadmap) {
+        if (!oldRoadmap?.nodes?.length || !newRoadmap?.nodes?.length) return newRoadmap;
+        const newIds = new Set(newRoadmap.nodes.map((n) => n.id));
+        const newById = new Map(newRoadmap.nodes.map((n) => [n.id, n]));
+        for (const source of oldRoadmap.nodes.filter((n) => n.fateRoll)) {
+            const oldTarget = findFateTargetNode(oldRoadmap, source, source.fateRoll.span);
+            if (!oldTarget || newIds.has(oldTarget.id)) continue;
+            const nextSource = newById.get(source.id);
+            if (!nextSource) continue;
+            nextSource.fateSuspended = true;
+            nextSource.stale = true;
+            nextSource.rippleReason = '关键节点被跳过，命运骰待重绑';
+        }
+        return newRoadmap;
+    }
+
+    applyFateExpose(rolled) {
+        if (!Array.isArray(rolled) || !rolled.length || !Array.isArray(this.hot?.blindspots) || !this.hot.blindspots.length) return false;
+        let changed = false;
+        const blindspots = this.hot.blindspots.map((bs) => ({ ...bs, knownBy: [...(bs.knownBy || [])], blindTo: [...(bs.blindTo || [])] }));
+        for (const info of rolled) {
+            if (info?.roll?.kind !== 'expose') continue;
+            const targetLine = String(info.roll.targetLineId || '');
+            if (!targetLine.startsWith('char:')) continue;
+            const sourceName = String(info.lineId || '').startsWith('char:') ? String(info.lineId).slice(5) : '';
+            const targetName = targetLine.slice(5);
+            if (!sourceName || !targetName) continue;
+            for (const bs of blindspots) {
+                if (!bs.knownBy.includes(sourceName) || !bs.blindTo.includes(targetName)) continue;
+                bs.knownBy = [...new Set([...bs.knownBy, targetName])];
+                bs.blindTo = bs.blindTo.filter((n) => n !== targetName);
+                changed = true;
+            }
+        }
+        if (changed) this.hot.blindspots = blindspots;
+        return changed;
+    }
+
     prepareTurn(type) {
         const chat = adapter.getChat();
         const chatId = adapter.getChatId();
@@ -698,6 +816,16 @@ export class AutoDirectorApp {
         };
 
         const actor = pickActor(hotForTurn, cue?.cue || '');
+        const dramaticPlan = this.buildDramaticPlanForTurn({ hot: hotForTurn, cue, decision, actor });
+        const cueBeatId = cue?.eventId ? `cue:${cue.eventId}` : null;
+        const cueBeatSelected = !cueBeatId || dramaticPlan.selected.some((b) => b.id === cueBeatId);
+        if (!cueBeatSelected) {
+            // A lower-priority queued event is deferred, not lost or stacked.
+            hotForTurn.queue = [cue, ...hotForTurn.queue].slice(0, LIMITS.queue);
+            cue = null;
+            consumedQueue = false;
+            if (hotForTurn.turn) hotForTurn.turn.cueType = null;
+        }
         const dislikes = [...new Set([
             ...tastePolicy.exclusionTags,
             ...mergedTasteRules(this.cardTaste, this.settings.globalTaste, 'dislikes').map((r) => r.rule),
@@ -710,7 +838,7 @@ export class AutoDirectorApp {
             cue: cue?.cue || '', hot: hotForTurn, settings: this.settings, actorName: actor?.name || null,
             futureQueue: hotForTurn.queue, baguNote: this.baguNote, roll: decision.roll,
             shortInput: shortInput || autoRound, autoRound, intimateRest: restEval.active,
-            stylePrefs, dislikes, tastePolicy,
+            stylePrefs, dislikes, tastePolicy, dramaticPlan,
         });
         prompt = this.applyActorCustomPrompt(prompt);
         if (prompt) adapter.setActorPrompt(prompt);
@@ -749,6 +877,7 @@ export class AutoDirectorApp {
             cueEventId: cue?.eventId || null, cueEventAxis: cueEvent?.traitAxis || '',
             cueEventChars: cueEvent?.ownerChars?.length ? cueEvent.ownerChars : (cueEvent && actor?.name ? [actor.name] : []),
             usedFallback, shortInput: shortInput || autoRound, autoRound, restActive: restEval.active, input, behavior,
+            dramaticPlan,
         };
         this.preparedNonce = this.generationNonce;
 
@@ -815,6 +944,11 @@ export class AutoDirectorApp {
         };
         // Ensure the turn context cannot drift to null before fitSnapshot.
         if (!hot.turn.cueType && !hot.turn.choiceTone && !hot.turn.choiceLabel && !hot.turn.sceneTag) hot.turn = null;
+        if (Array.isArray(hot.directorNotes) && hot.directorNotes.length) {
+            hot.directorNotes = hot.directorNotes
+                .map((n) => ({ ...n, ttl: Math.max(0, (Number(n.ttl) || 1) - 1) }))
+                .filter((n) => n.ttl > 0 && n.text);
+        }
         this.hot = hot;
         this.cold = normalizeColdState(adapter.readChatCold() || this.cold);
         this.syncCardFallbackToCold();
@@ -825,6 +959,7 @@ export class AutoDirectorApp {
             const eventCard = this.cold.eventDeck.find((e) => e.id === turn.cueEventId);
             if (eventCard) {
                 eventCard.used = true;
+                hot.usedEventIds = [...new Set([...(hot.usedEventIds || []), eventCard.id])].slice(-LIMITS.usedEventIds);
                 const chars = (Array.isArray(turn.cueEventChars) && turn.cueEventChars.length)
                     ? turn.cueEventChars : (eventCard.ownerChars || []);
                 const rows = chars.map((char) => ({
@@ -944,7 +1079,7 @@ export class AutoDirectorApp {
             } else if (this.settings.autoExtendRoadmap && this.hot.roadmap?.nodes?.length) {
                 const profileDue = this.settings.autoLearnTaste !== false
                     && ((this.cold.turnsSinceProfile || 0) >= 8 || (this.cold.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
-                const drift = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || (this.hot.pace?.flatStreak || 0) >= 2;
+                const drift = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || ((!this.settings.pauseRoadmap && this.settings.narrativePace !== 'slow_cook') && (this.hot.pace?.flatStreak || 0) >= 2);
                 if (this.roadmapUpdateDue({ profileReviewDue: profileDue, driftDetected: drift })) {
                     mode = 'combined';
                     triggerReason = 'roadmap-auto';
@@ -2205,22 +2340,26 @@ export class AutoDirectorApp {
         };
     }
 
-    drawRandomEvent({ lineId = null, characterName = null, manual = false, turn = null, rng = Math.random, persist = true } = {}) {
+    drawRandomEvent({ lineId = null, characterName = null, manual = false, turn = null, rng = Math.random, persist = true, presentChars = null, focusLock = false } = {}) {
         if (!this.settings.enabled) return null;
         const fromLine = lineId && String(lineId).startsWith('char:') ? String(lineId).slice(5) : '';
         const target = characterName || fromLine || null;
         const focus = this.hot.castFocus || resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
         const turnNo = Number.isFinite(Number(turn)) ? Number(turn) : Math.max(0, adapter.getChat().length - 1);
+        const policy = compileTastePolicy(this.cardTaste, this.settings.globalTaste);
+        const effectiveFocusLock = !manual && (focusLock || isFocusSceneLocked(this.hot, this.settings, policy));
         const result = rollCharacterRandomEvent({
             hot: this.hot, cold: this.cold, settings: this.settings, focus, characterName: target,
-            rng, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste), turn: turnNo,
+            rng, tastePolicy: policy, turn: turnNo,
+            presentChars: manual ? null : presentChars, focusLock: effectiveFocusLock,
         });
         if (!result) {
             this.setStatus('当前没有可用的随机事件种子', 'warn');
             return null;
         }
         this.cold = normalizeColdState(result.cold || this.cold);
-        const queue = [...(this.hot.queue || []).filter((c) => c.eventId !== result.cue.eventId), result.cue].slice(-LIMITS.queue);
+        const queueCue = { ...result.cue, manual: manual === true, intensity: result.card?.intensity || '' };
+        const queue = [...(this.hot.queue || []).filter((c) => c.eventId !== result.cue.eventId), queueCue].slice(-LIMITS.queue);
         let nextHot = { ...this.hot, queue };
         const shouldGraph = manual || ['mid', 'high'].includes(result.card.intensity)
             || ['main', 'cross'].includes(result.card.linkTarget || '');
@@ -2245,7 +2384,7 @@ export class AutoDirectorApp {
 
     maybeAutoRandomEvent({ turn = null, rng = Math.random } = {}) {
         if (!this.settings.enabled) return null;
-        const names = Object.keys(this.hot.cast || {});
+        const names = availableCastNames(this.hot);
         if (!names.length) return null;
         const recent = this.hot.antiRepeat?.recentEvents || [];
         const turnNo = Number.isFinite(Number(turn)) ? Number(turn) : Math.max(0, adapter.getChat().length - 1);
@@ -2263,7 +2402,10 @@ export class AutoDirectorApp {
         if (Number(rng()) >= chance) return null;
         const pool = absent.length ? absent : names;
         const pick = pool[Math.floor(Math.min(0.999999, Math.max(0, Number(rng()) || 0)) * pool.length)] || pool[0];
-        return this.drawRandomEvent({ characterName: pick, manual: false, turn: turnNo, rng, persist: false });
+        return this.drawRandomEvent({
+            characterName: pick, manual: false, turn: turnNo, rng, persist: false,
+            presentChars: this.presentCastNames(),
+        });
     }
 
     /* ------------------------------------------------------------ */
@@ -2285,7 +2427,7 @@ export class AutoDirectorApp {
         const profileContext = this.getProfileContext();
         const profileReviewDue = this.settings.autoLearnTaste !== false
             && ((coldBase.turnsSinceProfile || 0) >= 8 || (coldBase.feedbackQueue?.length || 0) >= DISTILL_THRESHOLD);
-        const driftDetected = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || (hotBase.pace?.flatStreak || 0) >= 2;
+        const driftDetected = ['fail', 'crit'].includes(this.lastTurn?.rollOutcome) || ((!this.settings.pauseRoadmap && this.settings.narrativePace !== 'slow_cook') && (hotBase.pace?.flatStreak || 0) >= 2);
         const roadmapUpdateDue = forceRoadmap || this.roadmapUpdateDue({ profileReviewDue, driftDetected });
         const recent = buildRecentDialogue(chat, { floors: 3, maxChars: 360 });
         const inputs = selectCombinedInputs({ hot: hotForPrompt, cold: coldBase, settings, rng: Math.random, likes: taste.likes, tastePolicy: compileTastePolicy(this.cardTaste, this.settings.globalTaste) });
@@ -2364,13 +2506,16 @@ export class AutoDirectorApp {
         const tiltSource = (profileReviewDue ? review?.deckTilt : null) || obj.deckTilt;
         if (isPlainObject(tiltSource)) nextCold.deckTilt = normalizeDeckTilt(tiltSource);
         if (Array.isArray(obj.roadmapForecast) && obj.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
+            const oldRoadmap = nextHot.roadmap;
             const planned = applyRoadmapForecastPlan({
                 roadmap: nextHot.roadmap, nodes: obj.roadmapForecast,
                 crossLinks: Array.isArray(obj.roadmapCrossLinks) ? obj.roadmapCrossLinks : undefined,
                 source: 'director',
             });
-            if (planned.ok) nextHot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(nextHot.cast || {}));
-            else this.setStatus('合体编剧返回了空路线计划，保留原路线图', 'warn');
+            if (planned.ok) {
+                nextHot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(nextHot.cast || {}));
+                this.suspendLostFateTargets(oldRoadmap, nextHot.roadmap);
+            } else this.setStatus('合体编剧返回了空路线计划，保留原路线图', 'warn');
         }
         nextHot = this.fitHot(this.syncRoadmapHot(nextHot, { autoExtend: this.settings.autoExtendRoadmap }));
         nextCold.cardTaste = deepClone(this.cardTaste);
@@ -2493,12 +2638,16 @@ export class AutoDirectorApp {
         this.hot = applied.hot;
         this.cold = applied.cold;
         if (Array.isArray(parsed.roadmapForecast) && parsed.roadmapForecast.length && this.hot.roadmap?.nodes?.length) {
+            const oldRoadmap = this.hot.roadmap;
             const planned = applyRoadmapForecastPlan({
                 roadmap: this.hot.roadmap, nodes: parsed.roadmapForecast,
                 crossLinks: Array.isArray(parsed.roadmapCrossLinks) ? parsed.roadmapCrossLinks : undefined,
                 source: 'replan',
             });
-            if (planned.ok) this.hot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(this.hot.cast || {}));
+            if (planned.ok) {
+                this.hot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(this.hot.cast || {}));
+                this.suspendLostFateTargets(oldRoadmap, this.hot.roadmap);
+            }
         }
         this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
         this.syncCardFallbackToCold();
@@ -2687,7 +2836,7 @@ export class AutoDirectorApp {
         return {
             rng, storyTone: this.settings.storyTone,
             trueSolo, pureLove: !!policy.pureLoveMode,
-            policy, cast: this.hot.cast || {},
+            policy, cast: this.hot.cast || {}, presentChars: this.presentCastNames(),
         };
     }
 
@@ -2695,6 +2844,7 @@ export class AutoDirectorApp {
         if (!this.hot?.roadmap?.nodes?.length) return false;
         const result = advanceFateDice(this.hot.roadmap, { ...this.fateOptions(rng), initial });
         if (!result.changed) return false;
+        this.applyFateExpose(result.rolled);
         this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
         if (persist) this.persistHot();
         return true;
@@ -2711,6 +2861,8 @@ export class AutoDirectorApp {
             this.setStatus('命运骰重骰失败，原结果已保留', 'warn');
             return false;
         }
+        const lineId = (node.lineIds || []).find((l) => String(l).startsWith('char:')) || '';
+        this.applyFateExpose([{ lineId, roll: result.roll }]);
         this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
         this.persistHot();
         this.emit();
@@ -2745,7 +2897,8 @@ export class AutoDirectorApp {
         if (forecast.length < 2) return true;
         // Only a failed/critical roll, a long flat streak, or an explicit LLM
         // drift signal may force a future rewrite; ordinary success does not.
-        return (this.hot.pace?.flatStreak || 0) >= 2 || ['fail', 'crit'].includes(this.lastTurn?.rollOutcome);
+        const flatOn = !this.settings.pauseRoadmap && this.settings.narrativePace !== 'slow_cook';
+        return (flatOn && (this.hot.pace?.flatStreak || 0) >= 2) || ['fail', 'crit'].includes(this.lastTurn?.rollOutcome);
     }
 
     syncRoadmapHot(hot, { autoExtend = true } = {}) {
