@@ -760,3 +760,135 @@ test('old snapshot repair: cold spine log restores full titles/summaries/theme w
     assert.equal(Object.keys(app.hot.cast).length, 1, 'repair must not invent or drop cast');
     assert.equal(app.hot.roadmap.lines.length, 2);
 });
+
+test('deep read seeds father/partners/suitor cast and personal lines from worldbook + BaiBaiBook, even if spine omits them', async () => {
+    const worldEntries = [
+        { uid: 'w1', comment: '母亲 - 沈曼青', content: '顾宁的母亲，顾家女主人。', key: [], constant: true },
+        { uid: 'w2', comment: '大姐 - 顾婉婷', content: '顾宁的大姐，赵立峰的妻子。', key: [], constant: true },
+        { uid: 'w3', comment: '二姐 - 顾雅琳', content: '顾宁的二姐，钱鸿飞的妻子。', key: [], constant: true },
+        { uid: 'w4', comment: '三姐 - 顾诗涵', content: '顾宁的三姐，林宇轩的女友。', key: [], constant: true },
+        { uid: 'w5', comment: '四姐 - 顾语汐', content: '顾宁的四姐，黏人。', key: [], constant: true },
+        { uid: 'w6', comment: '父亲 - 顾正雄', content: '顾宁的父亲，顾氏集团领袖。', key: [], constant: true },
+        { uid: 'w7', comment: '外部角色 - 林宇轩 (初始状态)', content: '三姐顾诗涵的男友。', key: [], constant: true },
+        { uid: 'w8', comment: '外部角色 - 钱鸿飞 (初始状态)', content: '二姐顾雅琳的丈夫。', key: [], constant: true },
+        { uid: 'w9', comment: '外部角色 - 赵立峰 (初始状态)', content: '大姐顾婉婷的丈夫。', key: [], constant: true },
+    ];
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        worldEntries,
+        baiBai: {
+            apiVersion: 1,
+            snapshot: {
+                coverage: { complete: true },
+                npcs: [
+                    { name: '陈子昂', relation: '顾语汐的系里学长，正在追求顾语汐', personality: '殷勤讨好、自我感动', important: false },
+                    { name: '沈曼青', relation: '顾宁的母亲', personality: '优雅理智', important: true },
+                    { name: '顾宁', relation: '主角' },
+                ],
+            },
+        },
+        chat: baseChat(),
+    });
+    mock.llmHandler = (req) => {
+        if (req.purpose === 'spine') return JSON.stringify(spineFixture());
+        if (req.purpose === 'events') return JSON.stringify({ newEvents: [] });
+        throw new Error('unexpected purpose ' + req.purpose);
+    };
+    const app = new AutoDirectorApp();
+    app.start();
+    assert.equal(await app.runDeepRead({ reread: false }), true);
+    const spineCall = mock.calls.find((c) => c.purpose === 'spine');
+    assert.ok(spineCall);
+    assert.match(spineCall.prompt, /已识别候选角色/);
+    assert.match(spineCall.prompt, /沈曼青/);
+    assert.match(spineCall.prompt, /林宇轩/);
+    assert.match(spineCall.prompt, /陈子昂/);
+    assert.equal(app.hot.castFocus, 'ensemble');
+    for (const name of ['沈曼青', '顾婉婷', '顾雅琳', '顾诗涵', '顾语汐', '顾正雄', '林宇轩', '钱鸿飞', '赵立峰', '陈子昂']) {
+        assert.ok(app.hot.cast[name], `missing cast ${name}`);
+        assert.ok(app.hot.roadmap.lines.some((l) => l.id === `char:${name}`), `missing line ${name}`);
+    }
+    assert.ok(app.hot.roadmap.nodes.some((n) => (n.lineIds || []).includes('char:陈子昂')), 'suitor has a personal route node');
+});
+
+test('BaiBaiBook dynamic sync turns newly appearing npcs into cast + personal lines while respecting player/solo', () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '顾语汐' }], coreCastCount: 1, playerName: '顾宁' },
+        baiBai: {
+            apiVersion: 1,
+            snapshot: {
+                coverage: { complete: true },
+                npcs: [
+                    { name: '陈子昂', relation: '顾语汐的学长，正在追求顾语汐', personality: '殷勤', important: false },
+                    { name: '顾思蕊', relation: '顾家下一代', title: '被培养的下一代', personality: '听话', important: true },
+                    { name: '顾宁', relation: '主角' },
+                ],
+            },
+        },
+        chat: baseChat(),
+    });
+    assert.ok(mock);
+    const app = new AutoDirectorApp();
+    app.charInfo = { playerName: '顾宁' };
+    app.hot = normalizeHotState({
+        v: 8, castFocus: 'solo',
+        cast: { 顾语汐: { rel: 'tangle', aff: 60, guard: 30 } },
+        roadmap: {
+            lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:顾语汐', type: 'char', label: '顾语汐' }],
+            nodes: [{ id: 'st1', order: 1, title: '晚宴前的空白', status: 'current', lineIds: ['main', 'char:顾语汐'], origin: 'extract', fromNodeIds: [] }],
+        },
+    });
+    const synced = app.syncKnownCharactersFromBaiBai(app.hot);
+    assert.deepEqual(synced.added.sort(), ['陈子昂', '顾思蕊'].sort());
+    assert.equal(synced.hot.castFocus, 'ensemble', 'auto mode expands when named npcs appear');
+    assert.ok(synced.hot.cast['陈子昂']);
+    assert.ok(synced.hot.cast['顾思蕊']);
+    assert.ok(synced.hot.roadmap.lines.some((l) => l.id === 'char:陈子昂'));
+    assert.ok(synced.hot.roadmap.lines.some((l) => l.id === 'char:顾思蕊'));
+    assert.ok(synced.hot.roadmap.nodes.some((n) => (n.lineIds || []).includes('char:陈子昂')));
+    assert.ok(!synced.hot.cast['顾宁'], 'player must not become a cast lane');
+
+    app.settings.castFocusMode = 'solo';
+    const strictSolo = app.syncKnownCharactersFromBaiBai(app.hot);
+    assert.equal(strictSolo.added.length, 0, 'explicit solo mode is preserved');
+    assert.equal(Object.keys(strictSolo.hot.cast).length, 1);
+});
+
+test('re-read adds newly identified relatives/suitor to an existing single-lane chat without clearing old cast', async () => {
+    const mock = __resetMock({
+        settings: fixtureSettings(),
+        characters: { primary: character(), characters: [{ name: '林晚' }], coreCastCount: 1, playerName: '你' },
+        worldEntries: [{ uid: 'w1', comment: '旧钟楼规则', content: '钟楼午夜停摆。', key: [], constant: true }],
+        chat: baseChat(),
+    });
+    mock.llmHandler = (req) => {
+        if (req.purpose === 'spine') return JSON.stringify(spineFixture());
+        if (req.purpose === 'events') return JSON.stringify({ newEvents: [] });
+        throw new Error('unexpected purpose ' + req.purpose);
+    };
+    const app = new AutoDirectorApp();
+    app.start();
+    assert.equal(await app.runDeepRead({ reread: false }), true);
+    assert.deepEqual(Object.keys(app.hot.cast), ['林晚']);
+
+    mock.worldEntries = [
+        { uid: 'w2', comment: '母亲 - 沈曼青', content: '顾宁的母亲。', key: [], constant: true },
+        { uid: 'w3', comment: '父亲 - 顾正雄', content: '顾宁的父亲。', key: [], constant: true },
+    ];
+    mock.baiBai = {
+        apiVersion: 1,
+        snapshot: {
+            coverage: { complete: true },
+            npcs: [{ name: '陈子昂', relation: '顾语汐的学长，正在追求顾语汐', personality: '殷勤', important: false }],
+        },
+    };
+    assert.equal(await app.runDeepRead({ reread: true }), true);
+    for (const name of ['林晚', '沈曼青', '顾正雄', '陈子昂']) {
+        assert.ok(app.hot.cast[name], `re-read must keep/add ${name}`);
+        assert.ok(app.hot.roadmap.lines.some((l) => l.id === `char:${name}`), `re-read must add line ${name}`);
+        assert.ok(app.hot.roadmap.nodes.some((n) => (n.lineIds || []).includes(`char:${name}`)), `re-read must add node ${name}`);
+    }
+    assert.equal(app.hot.castFocus, 'ensemble');
+});

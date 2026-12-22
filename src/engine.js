@@ -62,22 +62,65 @@ export function resolveCastFocus({ hot = null, settings = {}, coreCastCount = nu
 
 /**
  * A single character card can still carry a multi-person worldbook (mother,
- * sisters, partners...). Count explicitly labelled core persons so auto focus
- * does not silently collapse a five-person household into a solo card.
+ * sisters, father, partners, suitors...). Extract every explicitly labelled
+ * person entry so auto focus does not silently collapse the household into one
+ * lane, and so the deep-read prompt can seed all known personal routes.
  */
-export function inferCoreCastCountFromWorld(entries = []) {
-    const names = new Set();
-    const role = /^(母亲|妈妈|大姐|二姐|三姐|四姐|五姐|六姐|长姐|姐姐|妹妹|女主|女配)\s*[-—:：]\s*(.+)$/;
+export function inferCoreCastSeedsFromWorld(entries = []) {
+    const role = /^(母亲|妈妈|父亲|爸爸|大姐|二姐|三姐|四姐|五姐|六姐|长姐|姐姐|妹妹|哥哥|弟弟|女主|男主|女配|男配|外部角色|角色)\s*[-—:：]\s*(.+)$/;
     const skip = /(<user>|\{\{user\}\}|玩家|用户)/i;
+    const seeds = [];
+    const seen = new Set();
     for (const entry of Array.isArray(entries) ? entries : []) {
         const label = String(entry?.comment || entry?.title || entry?.name || '').trim();
         const m = label.match(role);
         if (!m) continue;
+        const roleLabel = m[1];
         const name = cleanString(m[2].replace(/[（(].*?[）)]/g, '').split(/[，,、/]/)[0], 24, '');
-        if (!name || skip.test(name)) continue;
-        names.add(name);
+        if (!name || skip.test(name) || seen.has(name)) continue;
+        seen.add(name);
+        const content = String(entry?.content ?? '').replace(/\s+/g, ' ').trim();
+        const text = `${roleLabel} ${label} ${content}`;
+        let relRole = 'peer_ally';
+        if (/^(母亲|妈妈|父亲|爸爸)$/.test(roleLabel)) relRole = 'elder_authority';
+        else if (/^(外部角色|角色)$/.test(roleLabel)) {
+            if (/丈夫|妻子|男友|女友|未婚夫|未婚妻|恋人|伴侣|姐夫|妹夫/.test(text)) relRole = 'partner_existing';
+            else if (/追求|学长|学弟|情敌|前男友|前女友|对手/.test(text)) relRole = 'rival_outsider';
+        }
+        seeds.push({
+            name,
+            seed: {
+                rel: 'guarded',
+                relRole,
+                actorMask: cleanString(content, 80, ''),
+                vibe: cleanString(roleLabel, 24, ''),
+            },
+        });
     }
-    return names.size;
+    return seeds;
+}
+
+export function inferCoreCastNamesFromWorld(entries = []) {
+    return inferCoreCastSeedsFromWorld(entries).map((s) => s.name);
+}
+
+export function inferCoreCastCountFromWorld(entries = []) {
+    return inferCoreCastSeedsFromWorld(entries).length;
+}
+
+/**
+ * Merge known cast seeds into an existing cast map. Existing LLM-authored
+ * entries always win; seeds only fill characters the spine model omitted.
+ */
+export function mergeCastSeeds(castRaw, seeds = [], { limit = LIMITS.cast } = {}) {
+    const cast = isPlainObject(castRaw) ? { ...castRaw } : {};
+    for (const item of Array.isArray(seeds) ? seeds : []) {
+        const name = cleanString(item?.name, 24, '');
+        if (!name || cast[name]) continue;
+        if (Object.keys(cast).length >= limit) break;
+        cast[name] = normalizeCastEntry(name, item?.seed || {});
+    }
+    return cast;
 }
 
 function castImportance(entry) {

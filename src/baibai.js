@@ -4,6 +4,85 @@
  * never read or mutated.
  */
 
+function baiBaiClean(value, max = 80) {
+    const s = String(value ?? '').replace(/\s+/g, ' ').trim();
+    return Array.from(s).slice(0, max).join('');
+}
+
+function baiBaiRoleFromNpc(npc) {
+    const relation = String(npc?.relation || '');
+    const title = String(npc?.title || '');
+    const text = `${relation} ${title} ${npc?.personality || ''} ${npc?.desc || ''}`;
+    if (/的?(母亲|父亲|妈妈|爸爸|父母|长辈)/.test(relation) || /母亲|父亲|长辈|家主|家族领袖/.test(title)) return 'elder_authority';
+    if (/的?(大姐|二姐|三姐|四姐|五姐|六姐|姐姐|妹妹|哥哥|弟弟)/.test(relation)) return 'peer_ally';
+    if (/丈夫|妻子|男友|女友|未婚夫|未婚妻|伴侣|恋人|姐夫|妹夫/.test(text)) return 'partner_existing';
+    if (/追求|学长|学弟|情敌|对手|前男友|前女友/.test(text)) return 'rival_outsider';
+    return 'peer_ally';
+}
+
+function baiBaiAffinity(value, fallback) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    const clamped = Math.max(-2, Math.min(2, Math.round(n)));
+    return [10, 25, 40, 55, 70][clamped + 2];
+}
+
+function baiBaiGuard(value, fallback) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    const clamped = Math.max(-2, Math.min(2, Math.round(n)));
+    return [90, 75, 60, 45, 30][clamped + 2];
+}
+
+/**
+ * Convert BaiBaiBook snapshot.npcs into minimal AutoDirector cast seeds.
+ * Only public DTO fields are read. Player/user names are excluded so the
+ * protagonist never becomes a char:* lane by mistake.
+ */
+export function baiBaiCastSeeds(context, { exclude = [] } = {}) {
+    const snapshot = context?.snapshot || {};
+    const raw = Array.isArray(snapshot.npcs)
+        ? snapshot.npcs
+        : (snapshot.npcs && typeof snapshot.npcs === 'object' ? Object.values(snapshot.npcs) : []);
+    if (!raw.length) return [];
+    const excluded = new Set((Array.isArray(exclude) ? exclude : [])
+        .map((n) => baiBaiClean(n, 24)).filter(Boolean));
+    const skip = /^(<user>|\{\{user\}\}|玩家|用户|user)$/i;
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+        const npc = typeof item === 'string' ? { name: item } : item;
+        if (!npc || typeof npc !== 'object') continue;
+        const name = baiBaiClean(npc.name, 24);
+        if (!name || skip.test(name) || excluded.has(name) || seen.has(name)) continue;
+        seen.add(name);
+        const relRole = baiBaiRoleFromNpc(npc);
+        const title = baiBaiClean(npc.title, 24);
+        const desc = baiBaiClean(npc.desc || npc.description, 80);
+        const personality = baiBaiClean(npc.personality, 80);
+        const relation = baiBaiClean(npc.relation, 80);
+        const aspect = baiBaiClean(npc.title || npc.relation, 24);
+        out.push({
+            name,
+            seed: {
+                rel: 'guarded',
+                relRole,
+                aff: baiBaiAffinity(npc.affinityInner, 20),
+                guard: baiBaiGuard(npc.affinityOuter, 85),
+                actorMask: desc || title || personality || relation,
+                vibe: title,
+                voice: { speech: personality || '' },
+                aspects: aspect ? [aspect] : [],
+            },
+        });
+    }
+    return out;
+}
+
+export function baiBaiCharacterNames(context, opts = {}) {
+    return baiBaiCastSeeds(context, opts).map((s) => s.name);
+}
+
 export function baiBaiComplete(context, { requireHistory = true } = {}) {
     if (!context || context.apiVersion !== 1) return false;
     const snapshot = context.snapshot || {};

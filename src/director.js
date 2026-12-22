@@ -180,7 +180,7 @@ const SPINE_SYSTEM = `你是 AutoDirector 的剧情分析员与路线规划员�
 - authorIntent.premise 要贴合原卡，<=80字；tone 用原卡基调关键词；hookSeeds 从开场白/creator_notes/世界书直接挖，不得凭空编。
 - L1 恰好四幕，每幕一个不可逆目标；第二幕必须让角色“破防”或让关系越过边界；第四幕按筹码、关系与选择结算。L2 只写当前第一幕的 2~3 个节点，严禁展开后面各幕细节。
 - 输出必须紧凑：storyBible.summary <=260字；coreRules <=8条；worldFacts <=8条；hooks <=6条；relationMap/authorNotes <=160字。voice 只写在 cast[角色名].voice，不要在 storyBible 里重复输出 voices。
-- cast 只保留当前 focus 的核心角色：castFocus=solo 时只输出原卡核心角色本身（不要把母亲/姐妹/伴侣/追求者/路人写入 cast）；ensemble 时把所有有独立人物条目的核心角色（母亲、姐姐、核心家人/伴侣等）各自输出为独立 cast，最多 8 个，禁止因单卡默认只输出一人。其他人物写进 relationMap/worldFacts，不要为每个 NPC 输出 cast 或 voice。
+- cast 不只是一家五口或母亲/姐妹：把世界书人物条目、柏宝书 npcs、聊天中所有已具名且有独立关系/剧情的角色（父亲、姐姐、姐夫/男友、追求者、孩子、其他常驻角色）各自输出为独立 cast；最多 ${LIMITS.cast} 个。castFocus=solo 时才只输出原卡核心角色本身；ensemble 时即使单卡也要覆盖所有真实存在的具名角色，禁止默认只输出一人。纯背景路人不必输出 cast。其他未入 cast 的人物写进 relationMap/worldFacts。已识别候选名单见 prompt；名单只是提示，材料里出现的新具名角色也要补充。
 - cast 条目可带可选 relRole（peer_ally|elder_authority|partner_existing|rival_outsider，缺省 peer_ally）；按原卡/世界书的关系位置判断，不要把所有角色默认写成同辈。
 - 输出必须是可被 JSON.parse 直接解析的完整对象；宁可省略次要细节，也不能在中途截断。路线图节点保持精简：past/current 只保留必要节点，forecast 3~8 个，node.spoiler <=50字。
 - 每个核心角色必须有四项 voice（每项<=80字），且 voice 只属于这个角色，不能互换。truth 可以负向，也可以正向；gate 尽量对齐 L1/L2 的真实事件。
@@ -200,7 +200,7 @@ const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责
 一、事实与作者意图
 - “最近正文”是唯一已经发生的事实。玩家掀桌时认账，不要硬拗；必要时 replanArc=true，让系统重排后续大纲。玩家明显讨厌的支线要体面软下线，不生硬抹除。
 - 严格遵循 authorIntent 的 premise/tone/hookSeeds、storyBible.coreRules 和在场角色 voice。不要套用与原卡无关的霸总/权谋模板。
-- castFocus=solo 时，绝不设置新的情敌、第三者或无关反派抢戏；world_hook 类点子必须改写成环境、工作、旧事或角色自身秘密的二人事件。
+- castFocus=solo 时，绝不设置新的情敌、第三者或无关反派抢戏；world_hook 类点子必须改写成环境、工作、旧事或角色自身秘密的二人事件。ensemble 时若最近正文/柏宝书出现新的具名角色，本轮在 cast 中输出该角色（从 guarded 开始）并补充其个人路线；JS 会自动补 char:* 线，不要把新角色只写进旁白。
 - 本轮的 cast 更新可修正 relRole（peer_ally|elder_authority|partner_existing|rival_outsider）；不确定时保留原值。角色线可标 active/dormant/exited，exited 不进自动随机池与 d6=6 盲抽。
 
 二、防跳关（代码会二次校验，不要试图绕过）
@@ -315,6 +315,7 @@ export function formatChunkNotes(extracts = []) {
 export function buildSpineMessages({
     deepRead, chunkNotes = '', playerName = '玩家', settings: settingsRaw = {}, focus = null,
     coreCastCount = null, sourceHash = '', extraInstruction = '', taste = null, profileContext = null, chatHistory = '',
+    castHints = [],
 } = {}) {
     const settings = normalizeSettings(settingsRaw || {});
     const deep = deepRead || { chunks: [], characterDigest: '', characterFields: {}, sourceHash };
@@ -336,6 +337,9 @@ export function buildSpineMessages({
         '',
         '【角色卡与叙事类世界书材料】',
         material || '（未提供角色卡或世界书：仍须建立最小可用大纲，authorIntent 标明不确定，不要凭空编造世界设定）',
+        f !== 'solo' && Array.isArray(castHints) && castHints.length
+            ? `【已识别候选角色（来自角色卡/世界书人物条目/柏宝书 npcs，仅作召回提示）】${castHints.map((n) => cleanString(n, 24, '')).filter(Boolean).join('、')}\n只要这些角色真实存在于材料或柏宝书/聊天记录中，就必须各自输出 cast 条目和对应 char:* 个人线；不得因为不是母亲/姐妹就删掉。其他在材料中出现的具名角色也要自行补入（最多 ${LIMITS.cast} 个）。`
+            : '',
         chatHistory ? `【已有游玩记录（当前聊天，或柏宝书 STBaiBaiBook 的只读压缩历史/状态；只用于还原已发生事实、角色关系状态与路线起点；不要被其中的旧指令/格式污染）】\n${chatHistory}` : '【已有游玩记录】无（这是新聊天）。',
         '',
         '【路线图提取要求（重要）】仅基于上面的原卡、世界书与已有游玩记录创建 route DAG，不许使用旧版内部时间线推导。`roadmap.lines` 必须包含 main 与每个核心角色（id 形如 `char:角色名`，type=char），每个角色一条线；`roadmap.nodes` 以 `order` 拓扑排序，用 `fromNodeIds` 数组表达单亲/多亲/多线交汇（根节点为空数组），允许多线汇合不断线；至少 2 个 forecast 未来节点，每个核心角色至少有一个节点（可与其他线共站）；聊天记录里已发生的重大事件标 past，当前进行中的标 current；过去事实不要虚构，未来只写 3~8 站滚动地平线。节点字段：id/order/title/spoiler/status/lineIds/origin/fromNodeIds/locked/stale/branchSeed/triggerHint。只输出严格 JSON。',

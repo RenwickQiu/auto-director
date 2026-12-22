@@ -16,14 +16,15 @@ import {
     shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue,
     canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices,
     makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent,
-    availableCastNames, isFocusSceneLocked, arbitrateDramaticBudget, inferCoreCastCountFromWorld,
+    availableCastNames, isFocusSceneLocked, arbitrateDramaticBudget,
+    inferCoreCastSeedsFromWorld, mergeCastSeeds,
 } from './engine.js';
 import {
     buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
 } from './lore.js';
 import { advanceFateDice, rerollFateForNode, rerollVibeForNode, findFateTargetNode } from './fate.js';
 import { diagnoseBagu } from './bagu.js';
-import { formatBaiBaiContext, baiBaiComplete } from './baibai.js';
+import { formatBaiBaiContext, baiBaiComplete, baiBaiCastSeeds } from './baibai.js';
 import { drawFallbackChoices, drawTemplate } from './templates.js';
 import {
     buildSpineMessages, parseSpineResponse, buildFallbackBootstrap, buildChunkExtractMessages, parseChunkExtractResponse,
@@ -558,6 +559,7 @@ export class AutoDirectorApp {
         this.hot = found ? normalizeHotState(found.snapshot) : defaultHotState();
         try { this.recoverRoadmapFromSpineLog(); } catch { /* recovery is best-effort */ }
         this.hot = this.fitHot(this.hot);
+        try { this.hot = this.syncKnownCharactersFromBaiBai(this.hot).hot; } catch { /* BaiBaiBook is optional */ }
         this.hot.castFocus = resolveCastFocus({ hot: this.hot, settings: this.settings, coreCastCount: this.coreCastCount });
         this.hot = this.fitHot(this.syncRoadmapHot(this.hot, { autoExtend: this.settings.autoExtendRoadmap }));
         this.syncEventDeckUsageFromHot();
@@ -1069,6 +1071,7 @@ export class AutoDirectorApp {
             }
         }
 
+        try { hot = this.syncKnownCharactersFromBaiBai(hot).hot; } catch { /* optional plugin */ }
         this.hot = this.fitHot(this.syncRoadmapHot(
             { ...hot, castFocus: resolveCastFocus({ hot, settings: this.settings, coreCastCount: this.coreCastCount }) },
             { autoExtend: this.settings.autoExtendRoadmap },
@@ -1163,6 +1166,37 @@ export class AutoDirectorApp {
         const ctx = adapter.getBaiBaiBookContext({ before, withHistory });
         if (!baiBaiComplete(ctx, { requireHistory: withHistory })) return '';
         return formatBaiBaiContext(ctx, { includeHistory: withHistory, maxChars });
+    }
+
+    /**
+     * Read BaiBaiBook's public snapshot.npcs and turn newly appearing named
+     * characters into AutoDirector cast + personal char:* routes. This runs on
+     * chat load and after each generated reply; explicit solo mode is respected.
+     */
+    syncKnownCharactersFromBaiBai(hotRaw = this.hot) {
+        const empty = { hot: hotRaw, added: [] };
+        if (!hotRaw || this.settings.useBaiBaiBook === false || this.settings.castFocusMode === 'solo') return empty;
+        if (typeof adapter.getBaiBaiBookContext !== 'function') return empty;
+        let ctx = null;
+        try { ctx = adapter.getBaiBaiBookContext({ withHistory: false }); } catch { /* optional plugin */ }
+        const seeds = ctx ? baiBaiCastSeeds(ctx, { exclude: [this.charInfo?.playerName, '你', '玩家'] }) : [];
+        if (!seeds.length) return empty;
+        const cast = mergeCastSeeds(hotRaw.cast, seeds);
+        const added = Object.keys(cast).filter((name) => !hotRaw.cast?.[name]);
+        if (!added.length) return empty;
+        const hasRoadmap = Array.isArray(hotRaw.roadmap?.nodes) && hotRaw.roadmap.nodes.length > 0;
+        const roadmap = hasRoadmap ? ensureCharacterRoutes(hotRaw.roadmap, Object.keys(cast)) : hotRaw.roadmap;
+        return {
+            hot: {
+                ...hotRaw,
+                cast,
+                roadmap,
+                // An auto-focus chat must expand when new named characters show up;
+                // explicit solo was already returned above.
+                castFocus: hotRaw.castFocus === 'solo' ? 'ensemble' : hotRaw.castFocus,
+            },
+            added,
+        };
     }
 
     getTasteContext() {
@@ -2136,6 +2170,12 @@ export class AutoDirectorApp {
                     if (src[key]) cast.voice[key] = cleanString(src[key], 80, cast.voice[key]);
                 }
             }
+            // Re-read is the migration path for old single-lane chats: keep
+            // existing relationship state, but add every newly extracted cast
+            // (worldbook/BaiBai seeds were merged into parsed.hot.cast above).
+            for (const [name, entry] of Object.entries(parsed.hot.cast || {})) {
+                if (!newHot.cast[name]) newHot.cast[name] = deepClone(entry);
+            }
             newHot.castFocus = focus;
             if (!this.hot.arc.customFit.locked) {
                 const localFit = buildLocalCustomFit({
@@ -2200,8 +2240,27 @@ export class AutoDirectorApp {
             const entries = await adapter.readWorldEntries();
             this.lastWorldEntries = entries;
             if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
-            const inferredCoreCount = inferCoreCastCountFromWorld(entries);
-            const effectiveCoreCount = Math.max(Number(info.coreCastCount) || 1, inferredCoreCount || 0);
+            // Worldbook character entries + BaiBaiBook public npcs are equally
+            // authoritative recall hints: mother/sisters alone are not the cast.
+            const worldCastSeeds = inferCoreCastSeedsFromWorld(entries);
+            let baiBaiCtx = null;
+            try {
+                baiBaiCtx = settings.useBaiBaiBook === false || typeof adapter.getBaiBaiBookContext !== 'function'
+                    ? null : adapter.getBaiBaiBookContext({ withHistory: false });
+            } catch { /* optional plugin */ }
+            const baiBaiCastSeedsList = baiBaiCtx
+                ? baiBaiCastSeeds(baiBaiCtx, { exclude: [info.playerName, '你', '玩家'] }) : [];
+            const castSeeds = [];
+            const seenSeeds = new Set();
+            for (const item of [...worldCastSeeds, ...baiBaiCastSeedsList]) {
+                const name = item?.name;
+                if (!name || seenSeeds.has(name) || name === info.playerName) continue;
+                seenSeeds.add(name);
+                castSeeds.push(item);
+                if (castSeeds.length >= LIMITS.cast) break;
+            }
+            const castHints = castSeeds.map((item) => item.name);
+            const effectiveCoreCount = Math.max(Number(info.coreCastCount) || 1, castHints.length || 0);
             const effectiveFocus = settings.castFocusMode === 'solo'
                 ? 'solo'
                 : (settings.castFocusMode === 'ensemble' || effectiveCoreCount > 1
@@ -2252,7 +2311,7 @@ export class AutoDirectorApp {
             });
             const spineReq = buildSpineMessages({
                 deepRead: deep, chunkNotes, playerName: info.playerName, settings, focus: effectiveFocus,
-                coreCastCount: effectiveCoreCount, sourceHash: deep.sourceHash,
+                coreCastCount: effectiveCoreCount, sourceHash: deep.sourceHash, castHints,
                 taste: this.getTasteContext(), profileContext: this.getProfileContext(), chatHistory,
             });
             const finalOut = await this.runDailyRequest({
@@ -2278,6 +2337,13 @@ export class AutoDirectorApp {
                 return false;
             }
             if (!this.isContext(ctx.chatId, ctx.floorId)) return false;
+            if (effectiveFocus !== 'solo' && castSeeds.length) {
+                parsed.hot.cast = mergeCastSeeds(parsed.hot.cast, castSeeds);
+                if (parsed.hot.roadmap?.nodes?.length) {
+                    parsed.hot.roadmap = ensureCharacterRoutes(parsed.hot.roadmap, Object.keys(parsed.hot.cast));
+                }
+                parsed.hot.castFocus = 'ensemble';
+            }
             const applied = this.applyBootstrap({
                 parsed, deep, skeleton, focus: effectiveFocus, targetFloor: ctx.floorId, reread, initial, settings,
             });
@@ -2477,6 +2543,14 @@ export class AutoDirectorApp {
         if (!this.settings.enabled) return false;
         const ctx = this.prepareContext();
         if (!ctx.ok) return false;
+        // Pick up named characters who appeared in the latest generated reply
+        // before asking the director for the next plan.
+        try {
+            const synced = this.syncKnownCharactersFromBaiBai(this.hot);
+            if (synced.added.length) {
+                this.hot = this.fitHot(this.syncRoadmapHot(synced.hot, { autoExtend: this.settings.autoExtendRoadmap }));
+            }
+        } catch { /* BaiBaiBook is optional */ }
         this.seedChoicesInMemory();
         if (this.settings.showChoicesBar) this.persistHot();
         const settings = this.settings;
@@ -2577,6 +2651,9 @@ export class AutoDirectorApp {
                 nextHot.roadmap = ensureCharacterRoutes(planned.roadmap, Object.keys(nextHot.cast || {}));
                 this.suspendLostFateTargets(oldRoadmap, nextHot.roadmap);
             } else this.setStatus('合体编剧返回了空路线计划，保留原路线图', 'warn');
+        }
+        if (nextHot.roadmap?.nodes?.length && Object.keys(nextHot.cast || {}).length) {
+            nextHot.roadmap = ensureCharacterRoutes(nextHot.roadmap, Object.keys(nextHot.cast));
         }
         nextHot = this.fitHot(this.syncRoadmapHot(nextHot, { autoExtend: this.settings.autoExtendRoadmap }));
         nextCold.cardTaste = deepClone(this.cardTaste);
@@ -2991,7 +3068,11 @@ export class AutoDirectorApp {
         }
         // Roadmap is extraction-produced. Never synthesize a route from old
         // internal timelines: an unextracted chat must legitimately have none.
-        return { ...hot, roadmap: normalizeRoadmap(archived.roadmap) };
+        const nextRoadmap = normalizeRoadmap(archived.roadmap);
+        const ensured = nextRoadmap.nodes.length && Object.keys(hot.cast || {}).length
+            ? ensureCharacterRoutes(nextRoadmap, Object.keys(hot.cast))
+            : nextRoadmap;
+        return { ...hot, roadmap: ensured };
     }
 
     refreshRoadmap({ autoExtend = true, persist = true } = {}) {

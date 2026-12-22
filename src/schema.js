@@ -1,4 +1,4 @@
-﻿/**
+/**
  * AutoDirector schema — pure JS, no host dependencies.
  * Hot snapshot v6 (<= 3.5KB) and cold chat metadata.
  */
@@ -10,10 +10,10 @@ import {
 export const SNAPSHOT_VERSION = 8;
 export const SNAPSHOT_BUDGET_BYTES = 16384;
 
-export const ROADMAP_LIMITS = Object.freeze({ lines: 9, forecast: 8, pastHot: 6, title: 30, spoiler: 80, horizon: 3, crossLinks: 16 });
+export const ROADMAP_LIMITS = Object.freeze({ lines: 13, forecast: 14, pastHot: 6, title: 30, spoiler: 80, horizon: 3, crossLinks: 16 });
 export const ROADMAP_LINE_TYPES = Object.freeze(['main', 'char', 'side']);
 export const ROADMAP_STATUSES = Object.freeze(['past', 'current', 'forecast']);
-export const ROADMAP_PALETTE = Object.freeze(['#7aa8e8', '#7ec49c', '#d995e8', '#e78f8f', '#8fd6d0']);
+export const ROADMAP_PALETTE = Object.freeze(['#7aa8e8', '#7ec49c', '#d995e8', '#e78f8f', '#8fd6d0', '#e2c070', '#b9a4e8', '#ef9f6d', '#83c9e8', '#d7b26d', '#c9a0dc', '#93d6a0']);
 
 export const STAGES = ['guarded', 'probe', 'tangle', 'crack', 'commit'];
 export const STAGE_INDEX = Object.freeze({ guarded: 0, probe: 1, tangle: 2, crack: 3, commit: 4 });
@@ -49,7 +49,7 @@ export const LIMITS = Object.freeze({
     aspectsHot: 3,
     crackMax: 3,
     l2: 3,
-    cast: 8,
+    cast: 12,
     secrets: 6,
     l1: 16,
     scenes: 5,
@@ -771,7 +771,7 @@ export function ensureCharacterRoutes(roadmapRaw, castNames = []) {
         const fromNodeIds = root?.id ? [root.id] : [];
         nodes.push({
             id: `st${nextOrder}`, order: nextOrder, title: `${name}·路线起点`,
-            spoiler: `等待${name}的路线在剧情中展开`, status: 'forecast', lineIds: ['main', lineId],
+            spoiler: `等待${name}的路线在剧情中展开`, status: 'forecast', lineIds: [lineId],
             origin: 'placeholder', fromNodeIds, locked: false, stale: false, branchSeed: '', triggerHint: '',
         });
         nextOrder++;

@@ -24,7 +24,9 @@ import {
     resolveCastFocus, shouldRunDirector, getEventCandidates, getEventDeficits, needsEventRefill, appendEventCards,
     getAutoTurnLimit, buildTemplateVars, makeFallbackCue, isShortInput, readMessageSnapshot, rollCharacterRandomEvent,
     arbitrateDramaticBudget, availableCastNames, isFocusSceneLocked, inferCoreCastCountFromWorld,
+    inferCoreCastSeedsFromWorld, mergeCastSeeds,
 } from '../src/engine.js';
+import { baiBaiCastSeeds } from '../src/baibai.js';
 import {
     detectRiskCheck, synthesizeAlwaysCheck, resolveCheck, evaluateChance, rollD100, isSubstantiveInput,
     previewCheckBadge, DICE_OUTCOME_DIRECTIVE, DICE_OUTCOME_LABEL,
@@ -2634,4 +2636,49 @@ test('five-character worldbook regression: full cast/lanes/titles/theme survive 
     assert.equal(rolled.roll.mode, 'right', 'five-role card must not degrade d6=5 to solo_self');
     assert.equal(rolled.roll.targetLineId, 'char:沈曼青');
     assert.equal(rolled.targetNodeId, 'f4');
+});
+
+test('worldbook + BaiBaiBook npcs seed all named personal characters beyond the five family members', () => {
+    const entries = [
+        { comment: '母亲 - 沈曼青', content: '顾家女主人，顾宁的母亲。' },
+        { comment: '大姐 - 顾婉婷', content: '顾宁的大姐，赵立峰的妻子。' },
+        { comment: '二姐 - 顾雅琳', content: '顾宁的二姐，钱鸿飞的妻子。' },
+        { comment: '三姐 - 顾诗涵', content: '顾宁的三姐，林宇轩的女友。' },
+        { comment: '四姐 - 顾语汐', content: '顾宁的四姐，黏人。' },
+        { comment: '父亲 - 顾正雄', content: '顾宁的父亲，顾氏集团领袖。' },
+        { comment: '外部角色 - 林宇轩 (初始状态)', content: '三姐顾诗涵的男友，正直重情。' },
+        { comment: '外部角色 - 钱鸿飞 (初始状态)', content: '二姐顾雅琳的丈夫，富商。' },
+        { comment: '外部角色 - 赵立峰 (初始状态)', content: '大姐顾婉婷的丈夫，高官。' },
+        { comment: '顾家核心背景与内部法则', content: '这不应当被识别为角色。' },
+    ];
+    const worldSeeds = inferCoreCastSeedsFromWorld(entries);
+    assert.deepEqual(worldSeeds.map((s) => s.name), ['沈曼青', '顾婉婷', '顾雅琳', '顾诗涵', '顾语汐', '顾正雄', '林宇轩', '钱鸿飞', '赵立峰']);
+    assert.equal(worldSeeds.find((s) => s.name === '沈曼青').seed.relRole, 'elder_authority');
+    assert.equal(worldSeeds.find((s) => s.name === '顾正雄').seed.relRole, 'elder_authority');
+    assert.equal(worldSeeds.find((s) => s.name === '林宇轩').seed.relRole, 'partner_existing');
+    assert.equal(worldSeeds.find((s) => s.name === '顾婉婷').seed.relRole, 'peer_ally');
+
+    const bai = baiBaiCastSeeds({
+        snapshot: {
+            npcs: [
+                { name: '陈子昂', relation: '顾语汐的系里学长，正在追求顾语汐', personality: '殷勤讨好、容易自我感动', important: false },
+                { name: '沈曼青', relation: '顾宁的母亲', personality: '优雅理智' },
+                { name: '顾宁', relation: '主角' },
+                { name: '顾思蕊', relation: '家族下一代', important: true },
+            ],
+            coverage: { complete: true },
+        },
+    }, { exclude: ['顾宁'] });
+    assert.deepEqual(bai.map((s) => s.name), ['陈子昂', '沈曼青', '顾思蕊']);
+    assert.equal(bai.find((s) => s.name === '陈子昂').seed.relRole, 'rival_outsider');
+    assert.equal(bai.find((s) => s.name === '沈曼青').seed.relRole, 'elder_authority');
+    assert.match(bai.find((s) => s.name === '陈子昂').seed.voice.speech, /殷勤讨好/);
+
+    const baseCast = { 顾语汐: { rel: 'tangle', aff: 80, guard: 20 } };
+    const merged = mergeCastSeeds(baseCast, [...worldSeeds, ...bai]);
+    assert.equal(Object.keys(merged).length, 11, 'five family + father + three partners + suitor + next-gen');
+    assert.equal(merged.顾语汐.rel, 'tangle', 'existing LLM cast state must win');
+    for (const name of ['沈曼青', '顾婉婷', '顾雅琳', '顾诗涵', '顾语汐', '顾正雄', '林宇轩', '钱鸿飞', '赵立峰', '陈子昂', '顾思蕊']) {
+        assert.ok(merged[name], `${name} must get a cast entry`);
+    }
 });
