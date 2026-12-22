@@ -11020,7 +11020,9 @@ const __ad_modules = {
                 .filter((n) => filter === 'all' || (n.lineIds || []).includes(filter))
                 .sort((a, b) => a.order - b.order);
             const mergeCount = visibleNodes.filter((n) => this._roadmapIsMerge(n, rm.crossLinks || [])).length;
-            const currentVisible = visibleNodes.find((n) => n.status === 'current') || allNodes.find((n) => n.status === 'current') || visibleNodes[0] || allNodes[0] || null;
+            const currentVisible = visibleNodes.find((n) => n.status === 'current')
+                || (filter === 'all' ? allNodes.find((n) => n.status === 'current') : null)
+                || visibleNodes[0] || allNodes[0] || null;
             const detailNode = visibleNodes.find((n) => n.id === this.local.roadmapOpenId)
                 || (this.local.roadmapOpenId && allNodes.find((n) => n.id === this.local.roadmapOpenId))
                 || currentVisible;
@@ -11055,6 +11057,7 @@ const __ad_modules = {
                     `}
                 </div>`;
                 return `<article class="ad-rm-node ad-rm-dag-node ad-rm-${esc(n.status)} ${n.stale ? 'ad-is-stale' : ''} ${n.locked ? 'ad-is-locked' : ''}" data-order="${n.order}" data-id="${esc(n.id)}">
+                    <div class="ad-rm-detail-label">节点详情 · 点击树中任意节点切换</div>
                     <div class="ad-rm-marker">${dots}</div>
                     <div class="ad-rm-body">
                         <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="true">
@@ -11063,6 +11066,7 @@ const __ad_modules = {
                         </button>
                         ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
                         <p class="ad-rm-spoiler ${blurFuture && !isPast ? 'ad-blurred' : ''}">${esc(this._roadmapText(n, 'spoiler') || '待补充摘要')}</p>
+                        ${this._roadmapText(n, 'triggerHint') ? `<p class="ad-rm-condition">触发提示：${esc(this._roadmapText(n, 'triggerHint'))}</p>` : ''}
                         ${this._roadmapText(n, 'doneWhen') ? `<p class="ad-rm-condition">节点条件：${esc(this._roadmapText(n, 'doneWhen'))}</p>` : ''}
                         ${this._fateVisualHtml(n, rm, lineById)}
                         ${isOpen ? actions : ''}
@@ -11110,6 +11114,7 @@ const __ad_modules = {
                     <label class="ad-check"><input type="checkbox" data-ad-toggle="spoilerBlur" ${settings.spoilerBlur ? 'checked' : ''}><span>隐藏未来剧透</span></label>
                     <span class="ad-inline-actions">
                         <button type="button" class="ad-btn ad-btn-small" data-ad-action="roll-random-event" ${this.view.busyKind || !settings.enabled ? 'disabled' : ''}>随机事件</button>
+                        <button type="button" class="ad-btn ad-btn-small" data-ad-action="regenerate-roadmap" ${this.view.busyKind ? 'disabled' : ''}>${this.view.busyKind === 'deep' ? '重新生成中…' : '重新生成路线图'}</button>
                         <button type="button" class="ad-btn ad-btn-small" data-ad-action="reroll-roadmap-future" ${this.view.busyKind ? 'disabled' : ''}>重骰后续</button>
                         ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
                     </span>
@@ -11427,8 +11432,8 @@ const __ad_modules = {
             const btn = event.target.closest('[data-ad-action]');
             if (!btn) return;
             const action = btn.getAttribute('data-ad-action');
-            const value = btn.getAttribute('data-ad-value');
-            const id = btn.getAttribute('data-ad-id');
+            const value = btn.getAttribute('data-ad-value') ?? btn.getAttribute('data-value');
+            const id = btn.getAttribute('data-ad-id') ?? btn.getAttribute('data-id');
             const tab = btn.getAttribute('data-tab');
             const index = btn.getAttribute('data-index');
             const c = this.controller;
@@ -11440,6 +11445,7 @@ const __ad_modules = {
                     this._renderDrawer();
                     break;
                 case 'reread-card': this._run(c.rereadCardAndLore()); break;
+                case 'regenerate-roadmap': this._run(c.regenerateRoadmap()); break;
                 case 'bootstrap-roadmap': this._run(c.startDeepRead()); break;
                 case 'toggle-author-lock': c.toggleAuthorIntentLock(); break;
                 case 'send-director': this._sendDirector(); break;
@@ -11460,13 +11466,17 @@ const __ad_modules = {
                 case 'toggle-customfit-lock': c.toggleCustomFitLock(); break;
                 case 'roadmap-filter':
                     this.local.roadmapLine = value || 'all';
+                    this.local.roadmapOpenId = null;
+                    this.local.roadmapEditId = null;
                     this._renderDrawer();
                     break;
                 case 'roadmap-toggle': {
                     const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);
                     if (node && this.local.roadmapLine !== 'all' && !(node.lineIds || []).includes(this.local.roadmapLine) && (node.lineIds || []).length < 2) this.local.roadmapLine = 'all';
-                    this.local.roadmapOpenId = this.local.roadmapOpenId === id ? null : id;
-                    if (this.local.roadmapOpenId !== id) this.local.roadmapEditId = null;
+                    // Selection is a switch, not a toggle-off: clicking the current
+                    // node again must keep its detail card visible.
+                    this.local.roadmapOpenId = id || null;
+                    this.local.roadmapEditId = null;
                     this._renderDrawer();
                     break;
                 }
@@ -15169,6 +15179,20 @@ const __ad_modules = {
         }
     
         rereadCardAndLore() {
+            return this.runDeepRead({ reread: true });
+        }
+    
+        regenerateRoadmap() {
+            if (!this.settings.enabled) {
+                this.setStatus('AutoDirector 已暂停', 'warn');
+                return false;
+            }
+            if (!this.settings.api?.baseUrl || !this.settings.api?.model) {
+                this.setApiError({ kind: 'config', label: '未配置独立 API', message: '请先到“设置 → 插件 API”填写 Base URL 与 Model。' });
+                return false;
+            }
+            // Full spine extraction again: refreshes card/world/BaiBai cast routes
+            // while the re-read branch keeps existing relationship progression.
             return this.runDeepRead({ reread: true });
         }
     

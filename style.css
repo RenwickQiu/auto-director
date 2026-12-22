@@ -2900,3 +2900,5 @@ input.ad-input {
 .ad-theme-rules { display:flex; flex-wrap:wrap; gap:5px; margin-top:4px; }
 .ad-rm-condition { margin:3px 0; font-size:11px; opacity:.75; }
 .ad-fate-vibe-badge { display:inline-flex; align-items:center; padding:1px 7px; border-radius:999px; border:1px solid rgba(122,168,232,.4); color:#bcd7ff; font-size:10px; white-space:nowrap; }
+
+.ad-rm-detail-label { margin: 0 0 4px; font-size: 10px; letter-spacing: .08em; opacity: .55; }

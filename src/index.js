@@ -3418,6 +3418,20 @@ export class AutoDirectorApp {
         return this.runDeepRead({ reread: true });
     }
 
+    regenerateRoadmap() {
+        if (!this.settings.enabled) {
+            this.setStatus('AutoDirector 已暂停', 'warn');
+            return false;
+        }
+        if (!this.settings.api?.baseUrl || !this.settings.api?.model) {
+            this.setApiError({ kind: 'config', label: '未配置独立 API', message: '请先到“设置 → 插件 API”填写 Base URL 与 Model。' });
+            return false;
+        }
+        // Full spine extraction again: refreshes card/world/BaiBai cast routes
+        // while the re-read branch keeps existing relationship progression.
+        return this.runDeepRead({ reread: true });
+    }
+
     startDeepRead() {
         if (!this.settings.enabled) {
             this.setStatus('AutoDirector 已暂停', 'warn');

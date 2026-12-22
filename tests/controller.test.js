@@ -705,6 +705,20 @@ test('UI regression: five-character card renders full titles/theme, one detail c
     assert.match(html, /开场午茶中顾婉婷/);
     assert.doesNotMatch(html, /题材融合|节奏取舍|角色魅力|意外留白/);
     assert.doesNotMatch(html, /来自：/);
+    assert.match(html, /data-ad-action="regenerate-roadmap"/);
+    assert.match(html, /重新生成路线图/);
+    const clickTarget = (attrs) => ({ target: { closest: (sel) => sel === '[data-ad-action]' ? { getAttribute: (key) => attrs[key] ?? null } : null } });
+    const render = ui._renderDrawer;
+    ui._renderDrawer = () => {};
+    ui._onRootClick(clickTarget({ 'data-ad-action': 'roadmap-filter', 'data-value': 'char:顾婉婷' }));
+    assert.equal(ui.local.roadmapLine, 'char:顾婉婷', 'track click must read rendered data-value');
+    ui._onRootClick(clickTarget({ 'data-ad-action': 'roadmap-toggle', 'data-id': 'f1' }));
+    assert.equal(ui.local.roadmapOpenId, 'f1', 'node click must read rendered data-id');
+    ui._onRootClick(clickTarget({ 'data-ad-action': 'roadmap-toggle', 'data-id': 'f1' }));
+    assert.equal(ui.local.roadmapOpenId, 'f1', 'clicking selected node again keeps detail open');
+    ui._renderDrawer = render;
+    ui.local.roadmapLine = 'all';
+    ui.local.roadmapOpenId = null;
     assert.equal((html.match(/class="ad-rm-node /g) || []).length, 1, 'only one node detail card may be expanded');
     assert.match(html, /晚宴前的空白：完整摘要内容/, 'the default detail card is the current node with its full cold summary');
     assert.doesNotMatch(html, /尚未展开/);
@@ -884,7 +898,7 @@ test('re-read adds newly identified relatives/suitor to an existing single-lane 
             npcs: [{ name: '陈子昂', relation: '顾语汐的学长，正在追求顾语汐', personality: '殷勤', important: false }],
         },
     };
-    assert.equal(await app.runDeepRead({ reread: true }), true);
+    assert.equal(await app.regenerateRoadmap(), true);
     for (const name of ['林晚', '沈曼青', '顾正雄', '陈子昂']) {
         assert.ok(app.hot.cast[name], `re-read must keep/add ${name}`);
         assert.ok(app.hot.roadmap.lines.some((l) => l.id === `char:${name}`), `re-read must add line ${name}`);
