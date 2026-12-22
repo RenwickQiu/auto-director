@@ -52,7 +52,7 @@ import {
 } from '../src/taste.js';
 import { getTasteTilt } from '../src/templates.js';
 import {
-    advanceFateDice, findFateTargetNode, rerollFateForNode, rollFateForNode,
+    advanceFateDice, findFateTargetNode, rerollFateForNode, rerollVibeForNode, rollEncounterVibe, rollFateForNode,
 } from '../src/fate.js';
 
 /* ------------------------------------------------------------------ */
@@ -2276,7 +2276,7 @@ test('fate dice survive hot snapshot fit and snapshot rollback', () => {
     const hot = normalizeHotState({ v: 8, roadmap: rolled, cast: { A: { rel: 'tangle', aff: 1 }, B: { rel: 'guarded', aff: 1 }, C: { rel: 'guarded', aff: 1 } } });
     const fitted = fitSnapshot(hot, 4096);
     const node = fitted.roadmap.nodes.find((n) => n.id === 'a0');
-    assert.deepEqual(node.fateRoll, { span: 1, d6: 1, mode: 'left', targetLineId: 'main', kind: 'conflict' });
+    assert.deepEqual(node.fateRoll, { span: 1, d6: 1, mode: 'left', targetLineId: 'main', kind: 'conflict', vibe: 'warm_daily' });
     assert.equal(node.isPivot, true);
     assert.equal(fitted.roadmap.crossLinks.find((l) => l.id === 'fd_a0').boundary, 'pure_love');
     const swiped = normalizeHotState(JSON.parse(JSON.stringify(fitted)));
@@ -2359,4 +2359,110 @@ test('pure love boundary is injected into backstage prompts, while actor prompt 
     const actor = buildActorPrompt({ hot, settings: quietSettings(), cue: '林晚与林知夏在码头对上差事。', actorName: '林晚', tastePolicy: policy });
     assert.match(actor, /感情线只留在主角与当前对象之间/);
     assert.doesNotMatch(actor, /情敌|第三者|NTR|ntr/);
+});
+
+test('vibe roll: 1d6 mapping, pure love vs open harem at 6, no-crack downgrade, elder guard, high streak recovery', () => {
+    const d6 = (face) => () => (face - 0.5) / 6;
+    assert.equal(rollEncounterVibe('peer_ally', {}, { crack: 1 }, d6(1)), 'warm_daily');
+    assert.equal(rollEncounterVibe('peer_ally', {}, { crack: 1 }, d6(2)), 'warm_daily');
+    assert.equal(rollEncounterVibe('peer_ally', {}, { crack: 1 }, d6(3)), 'banter_tension');
+    assert.equal(rollEncounterVibe('peer_ally', {}, { crack: 1 }, d6(4)), 'banter_tension');
+    assert.equal(rollEncounterVibe('peer_ally', {}, { crack: 1 }, d6(5)), 'pressure_clash');
+
+    const pure = compileTastePolicy(normalizeTaste({ tropes: [{ tag: '纯爱一对一', perspective: 'mutual', polarity: 'prefer' }] }), {});
+    const harem = compileTastePolicy(normalizeTaste({ tropes: [{ tag: 'open_harem', perspective: 'mutual', polarity: 'prefer' }] }), {});
+    assert.equal(pure.pureLoveMode, true);
+    assert.equal(harem.openHarem, true);
+    assert.equal(rollEncounterVibe('peer_ally', pure, { crack: 1 }, d6(6)), 'bold_escalate');
+    assert.equal(rollEncounterVibe('peer_ally', harem, { crack: 1 }, d6(6)), 'bold_escalate');
+    assert.equal(rollEncounterVibe('peer_ally', harem, { crack: 0 }, d6(6)), 'banter_tension', 'intimate 6 needs crack');
+    assert.equal(rollEncounterVibe('peer_ally', pure, { crack: 0 }, d6(6)), 'bold_escalate', 'pure love 6 is a non-intimate breakthrough, not white-give intimacy');
+
+    // Two consecutive high vibes raise the next 1-2 faces: rng .4 would be 3 (banter) normally, but is 1/2 (warm) under the boost.
+    assert.equal(rollEncounterVibe('peer_ally', {}, { recentVibes: ['pressure_clash', 'bold_escalate'] }, () => 0.4), 'warm_daily');
+    assert.equal(rollEncounterVibe('peer_ally', {}, { recentVibes: [] }, () => 0.4), 'banter_tension');
+});
+
+test('actor stage prompt: four slots, active-steal blind-spot lock, pure-love cross-line boundary, doneWhen pacing, sanitize keeps permitted prose', () => {
+    const roleHot = (over = {}) => makeHot({
+        castOverride: { 林晚: cast() },
+        roadmap: {
+            lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:林晚', type: 'char', label: '林晚' }],
+            nodes: [{
+                id: 'n1', order: 1, title: '钟楼门前', status: 'current', lineIds: ['main', 'char:林晚'], origin: 'extract',
+                fromNodeIds: [], locked: false, stale: false,
+                fateRoll: { span: 1, d6: 1, mode: 'left', targetLineId: 'main', kind: 'conflict', vibe: 'bold_escalate' },
+                doneWhen: '拿到备用钥匙', doneWhenMet: false,
+                ...over,
+            }],
+        },
+    });
+    const activePolicy = compileTastePolicy(normalizeTaste({
+        tropes: [{ tag: '主动截胡', perspective: 'protagonist_active', polarity: 'prefer' }],
+        exclusions: [{ tag: '主角被绿', perspective: 'protagonist_victim', polarity: 'avoid' }],
+    }), {});
+    const active = buildActorPrompt({ hot: roleHot(), settings: quietSettings(), actorName: '林晚', tastePolicy: activePolicy });
+    assert.match(active, /【当前局势】/);
+    assert.match(active, /【剧情许可与视角锁】/);
+    assert.match(active, /【本轮止步】/);
+    assert.match(active, /【边界】/);
+    assert.match(active, /主动方锁定/);
+    assert.match(active, /信息盲区/);
+    assert.doesNotMatch(active, /主角被绿|protagonist_victim|allowActiveSteal/);
+    assert.match(active, /尚未达成/);
+    assert.match(active, /只铺局势/);
+
+    const done = buildActorPrompt({ hot: roleHot({ doneWhenMet: true }), settings: quietSettings(), actorName: '林晚', tastePolicy: activePolicy });
+    assert.match(done, /关键触发条件已满足/);
+    assert.match(done, /停在玩家仍能出手选择的位置/);
+
+    const purePolicy = compileTastePolicy(normalizeTaste({ tropes: [{ tag: '纯爱一对一', perspective: 'mutual', polarity: 'prefer' }] }), {});
+    const pure = buildActorPrompt({ hot: roleHot(), settings: quietSettings(), actorName: '林晚', tastePolicy: purePolicy });
+    assert.match(pure, /纯爱边界/);
+    assert.match(pure, /允许跨线交锋/);
+    assert.match(pure, /感情线只留在主角与当前对象之间/);
+    assert.match(pure, /破防/);
+    assert.doesNotMatch(pure, /主角被绿|protagonist_victim|allowActiveSteal|pureLoveMode/);
+
+    const openHaremPolicy = compileTastePolicy(normalizeTaste({ tropes: [{ tag: 'open_harem', perspective: 'mutual', polarity: 'prefer' }] }), {});
+    const openHarem = buildActorPrompt({ hot: roleHot(), settings: quietSettings(), actorName: '林晚', tastePolicy: openHaremPolicy });
+    assert.match(openHarem, /开放多线/);
+    assert.match(openHarem, /姐妹\/多线关系升级与共处/);
+    assert.doesNotMatch(openHarem, /纯爱边界/);
+
+    const elderPolicy = compileTastePolicy(normalizeTaste({}), {});
+    const elderHot = roleHot({});
+    elderHot.cast['林晚'].relRole = 'elder_authority';
+    const elder = buildActorPrompt({ hot: elderHot, settings: quietSettings(), actorName: '林晚', tastePolicy: elderPolicy, vibe: 'bold_escalate' });
+    assert.match(elder, /长辈\/上位关系只走态度松口/);
+    assert.doesNotMatch(elder, /越界|截胡|身体推进/);
+
+    // Audit: sanitize must keep allowed positive prose but remove internal field names and policy exclusions.
+    const keep = sanitizeActorCue('男友盲区与私密越界张力，protagonist_victim 不得出现。', {
+        hot: roleHot(), settings: quietSettings(), tastePolicy: activePolicy,
+    });
+    assert.match(keep, /男友盲区/);
+    assert.match(keep, /私密越界张力/);
+    assert.doesNotMatch(keep, /protagonist_victim/);
+    const drop = sanitizeActorCue('主角被绿的场面与 protagonist_victim', { hot: roleHot(), settings: quietSettings(), tastePolicy: activePolicy });
+    assert.doesNotMatch(drop, /主角被绿|protagonist_victim/);
+});
+
+test('vibe reroll changes only vibe and marks downstream stale while preserving the fate constraints', () => {
+    const rolled = rollFateForNode(fateRoadmap(), 'a0', {
+        rng: fixedRng(0.1, 0.1, 0.2, 0.1), storyTone: 'auto', trueSolo: false,
+        cast: { A: { relRole: 'peer_ally', crack: 0 } },
+    }).roadmap;
+    const before = rolled.nodes.find((n) => n.id === 'a0').fateRoll;
+    const res = rerollVibeForNode(rolled, 'a0', {
+        rng: () => (6 - 0.5) / 6, cast: { A: { relRole: 'peer_ally', crack: 0 } }, policy: { openHarem: true },
+    });
+    assert.equal(res.ok, true);
+    const after = res.roadmap.nodes.find((n) => n.id === 'a0').fateRoll;
+    assert.equal(after.span, before.span);
+    assert.equal(after.d6, before.d6);
+    assert.equal(after.mode, before.mode);
+    assert.equal(after.kind, before.kind);
+    assert.equal(after.vibe, 'banter_tension', 'no-crack intimate 6 downgrades even on a single vibe reroll');
+    assert.ok(res.roadmap.nodes.some((n) => n.status === 'forecast' && n.stale === true));
 });

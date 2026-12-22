@@ -1370,6 +1370,8 @@ export function compileTastePolicy(cardRaw = {}, globalRaw = {}) {
     const preferPureLove = hasAny(tags(prefer).join('|'), ['纯爱', '1v1', '一对一', '双洁', '专一', '独宠', '独占']);
     const oneOnOne = preferPureLove || hasAny(exclusionTags.join('|'), ['多角', '后宫', '群像恋爱', 'NTR', 'ntr']);
     const pureLoveMode = preferPureLove;
+    const openHarem = hasAny(tags(prefer).join('|'), ['开放关系', '多线共处', '多线关系', '后宫', '姐妹共处', '共享', '全收', 'open_harem', 'harem']);
+    const allowElderEscalate = hasAny(tags(prefer).join('|'), ['年上', '长辈越界', '上位者', '以下犯上', '权力差', '上司越界', '禁忌长辈', 'elder_escalate']);
     const romanceBoundaryNote = pureLoveMode
         ? '纯爱边界：仅主线CP推进感情；其他角色可充分参与冲突、结盟、助攻、乌龙、旧账与利益博弈，严禁第三方暧昧、情敌撬墙角、移情、背德或拖沓三角误会。'
         : '';
@@ -1394,6 +1396,8 @@ export function compileTastePolicy(cardRaw = {}, globalRaw = {}) {
         forbiddenThirdParty: thirdPartyForbidden,
         oneOnOne,
         pureLoveMode,
+        openHarem,
+        allowElderEscalate,
         romanceBoundary: pureLoveMode ? 'pure_love' : '',
         romanceBoundaryNote,
         // explicit flags consumed by template/event/intimate code

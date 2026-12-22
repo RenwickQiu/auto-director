@@ -7,7 +7,8 @@
 - **真正的 DAG 路线图（含可视化树）**：路线图不是默认生成的，也不是从旧版内部时间线推导的。全新聊天在**尚未精读**时路线图为空；只有先喂入角色卡全字段、完整叙事世界书以及当前聊天已有的游玩记录（若存在），由导演提取 `roadmap` 后才会出现。主线 + 每个核心角色各占一条线；节点通过 `order` + `lineIds[]` + `fromNodeIds[]` 表达分支与多线交汇（交汇站可多亲，不会断线）；每个核心角色路线至少有一个节点，兜底节点标为 `origin: "placeholder"` 且在 UI 显示“待展开”。`status` 区分 `past / current / forecast`，未来节点滚动延伸；已发生与锁定站点不可篡改。路线图页顶部用 SVG 分层树状图绘制节点与 fromNodeIds 连线，点击节点展开详情；下面保留可编辑节点列表与回滚。支持单站/整段**轻量 LLM 重骰**（携带 `branchSeed`、`rejectedDrafts` 与保护约束）、回滚；被否节点进入 `rejectedDrafts`。精读 spine 现在强制至少 6000 输出 token、精简 storyBible/cast 输出；`castFocus=solo` 时只让模型输出原卡核心角色，避免把整张关系网写进 cast 导致 JSON 被截断；`finish_reason=length` 会明确报错而不是静默回退。
 - **跨线关系与联动重骰**：`roadmap.crossLinks[]` 采用 `{id, fromId, toId, kind, label}`（最多 16 条），两端必须存在、无自环、按拓扑顺序只指向后方；`normalizeRoadmap` 校验、`lastRoadmapUndo` 与 `applyRoadmapForecastPlan` 会保留/过滤有效边。单站重骰使用 `fromNodeIds + crossLinks` 正向 BFS，只把真正受影响的未锁 forecast 标为 `stale` 并写入 `rippleReason`；`联动重骰下游` 仅重算这些节点。SVG 树叠加跨线 Bézier 曲线、箭头和悬停说明，点击节点高亮整条上下游因果链；线路筛选高亮该线与交汇节点；节点详情提供上游/下游跳转胶囊。
 - **人物特色随机事件**：复用现有 `eventDeck`，事件牌新增可选 `ownerChars`、`traitAxis`（`coreDrive|flaw|contrast|tabooEdge|rel|memo|crossLine`）、`intensity`（`low|mid|high`）、`linkTarget`；`queue`/cue 带 `eventId`。选牌与 `tastePolicy` 联动：真正独核（`castFocusMode=solo` 或可用核心角色 ≤1）拦截 `cross` 与无关角色；纯爱模式允许非感情向跨线事件，仅过滤情敌/第三者暧昧/出轨/NTR 等感情向语义；主动截胡 + 禁止苦主视角会锁掉被动受害者方向；排除项过滤；近 3 次同角色同 `traitAxis` 的 `recentEvents` 冷却。牌堆无可用牌时直接从真实 `cast` 字段生成结构化兜底种子，不新增 LLM 请求。事件 cue 使用 `sanitizeActorCue` 清洗，`finalizeMessage` 真正演完后才把冷牌堆对应牌标 `used = true` 并写入 `recentEvents`；`mid/high`、`linkTarget` 为 `main/cross` 或手动触发时自动挂入 `origin: "random_event"` 节点并写入 `crossLinks`。路线图顶栏有手动“随机事件”按钮（绕过冷却，按选中角色线优先）。
-- **关键节点双骰命运扳道器**：每条 `char:*` 个人线在 `isPivot` 关键节点用纯 JS 掷 `1d4` 跨度（按 `storyTone` 加权，锁定站顺延到下一个未锁 forecast，地平线不足标记待延伸）+ `d6` 交汇方向（左邻/主线/独线/右邻回绕/最久未交汇盲抽；连续 2 次交汇提高独线权重，连续 2 次独线提高交汇权重）+ 跨线时的 `conflict|merge|expose|ripple` 碰撞骰。每线同时最多 1 个待兑现下游 pivot；初始建档预掷一次。结果存于节点可选字段 `isPivot` / `fateRoll`（`span,d6,mode,targetLineId,kind`），随热快照/删楼/swipe 回滚。跨线结果在下游节点挂 `lineIds`、`origin:"fate_dice"` 与 `crossLinks` 占位约束，下一次合体编剧/重推填入具体剧情；用户可在节点详情“重骰命运骰”，只重摇该节点、替换对应边并 BFS 标下游 stale。UI 用分段进度条可视化跨度/方向/碰撞和下一关键站；`solo` 事件/命运骰仅真正单核（`castFocusMode=solo` 或可用核心角色 ≤1）时降级，不再按“纯爱”一刀切禁交汇。
+- **关键节点双骰命运扳道器**：每条 `char:*` 个人线在 `isPivot` 关键节点用纯 JS 掷 `1d4` 跨度（按 `storyTone` 加权，锁定站顺延到下一个未锁 forecast，地平线不足标记待延伸）+ `d6` 交汇方向（左邻/主线/独线/右邻回绕/最久未交汇盲抽；连续 2 次交汇提高独线权重，连续 2 次独线提高交汇权重）+ 跨线时的 `conflict|merge|expose|ripple` 碰撞骰，并追加轻量 `1d6` 走向骰 `vibe`（温和日常/试探拉扯/压迫碰撞/大胆升级；连续 2 次 5–6 抬高下一次温和日常权重；未 crack 的亲密向 6 降档为试探拉扯）。每线同时最多 1 个待兑现下游 pivot；初始建档预掷一次。`relRole` 按 cast 区分同辈/长辈上位/已有伴侣/外部对手，缺省 `peer_ally`。结果存于节点可选字段 `isPivot` / `fateRoll`（`span,d6,mode,targetLineId,kind,vibe`），随热快照/删楼/swipe 回滚。跨线结果在下游节点挂 `lineIds`、`origin:"fate_dice"` 与 `crossLinks` 占位约束，下一次合体编剧/重推填入具体剧情；用户可在节点详情“重骰命运骰”或单独“重骰走向”，后者只换 `vibe`、不换跨度/方向/碰撞，并 BFS 标下游 stale。UI 用分段进度条可视化跨度/方向/走向/碰撞和下一关键站；`solo` 事件/命运骰仅真正单核（`castFocusMode=solo` 或可用核心角色 ≤1）时降级，不再按“纯爱”一刀切禁交汇。
+- **四槽舞台指令（纯后台临时注入）**：`buildActorPrompt` 统一输出【当前局势】+【剧情许可与视角锁】+【本轮止步】+【边界】。局势读取当前角色线节点、`relRole`、`fateRoll.vibe/kind`；许可与视角锁按纯爱/主动截胡/开放多线/长辈/已有伴侣给出直白方向，明确“主动方+信息盲区”或“纯爱边界·允许跨线交锋但仅限非感情向”；止步结合当前节点 `doneWhen/doneWhenMet`（未满足只铺垫/试探，满足才放开到节点可达成处并保留玩家出手权）；边界只驱动 NPC 与环境，不替玩家代打主角。`sanitizeActorCue` 只过滤内部字段名、未来节点/秘密/节奏提示与命中的 exclusions，保留经 tastePolicy 允许的正向许可描述（如信息盲区、私密越界张力）。
 - **纯爱语义边界而非禁交汇**：`compileTastePolicy` 拆分 `pureLoveMode` 与旧 `oneOnOne` 兼容字段；纯爱模式下 `cross` 事件、跨线 `crossLinks`、命运骰 1/5/6 均正常生成，并在交汇/约束中携带 `boundary:"pure_love"` / `romanceBoundary:"pure_love"`。`spine`、合体、重骰、补牌等后台 prompt 透传“纯爱边界：仅主线 CP 推进感情，其他角色可参与冲突/结盟/助攻/乌龙/旧账/利益博弈，严禁第三方暧昧、情敌撬墙角、移情、背德、拖沓三角误会”；台前演员只收到正向互动锚点，不泄露排除词。`forbiddenThirdParty` 仅过滤情敌/第三者暧昧/出轨/NTR 等感情向语义，不再拦截非感情向多角色交互；真正 `solo` 才把 1/5/6 降级为主线牵连/自身旧账/性格反差等非跨角色结果。
 - **四栏偏好学习**：`tropes`（题材与关系）/ `kinks`（情趣与玩法）/ `style`（叙事风格）/ `exclusions`（排除项）。每条包含 `perspective`（`protagonist_active / protagonist_passive / mutual / neutral`）、`polarity`（`prefer / avoid`）、`status`（`inferred / confirmed`）、`evidenceCount`、`evidence`、`pinned`、`isNew`。**主动截胡/给别人戴绿帽（主角主动方）与主角被绿/苦主（主角承受方）是不同身份的独立词条，代码层不会合并或互相覆盖。**
 - **自主低频学习**：每轮实质输入只写一条极短行为观察（纯“继续”/空输入不写，普通 Swipe 不记负面，删楼/重摇同步回滚）；`turnsSinceLearn >= 8` 或 `feedbackQueue >= 4` 时，优先并入当次合体编剧调用，否则阅读间隙做一次轻量复盘。自动推测必须得到 **≥2 个同向实质证据轮次**；`dismissedGuesses` 拦截已删推测；`confirmed` 与 `pinned` 不会被自动改写或淘汰。
@@ -49,10 +50,10 @@ auto-director/
     adapter.js       # 唯一宿主适配层：事件、独立 API（非酒馆主 API）、读卡/世界书、微标签、TauriTavern 兼容装饰
     ui.js            # 浮标 + 5 标签抽屉（路线图/导演对话/偏好学习/设置/运行日志）+ SVG 路线树
     index.js         # 入口、控制器、路线 DAG、路线重骰、tastePolicy 联动、低频学习、自动连播
-  tests/core.test.js       # 76 个纯 JS 核心不变量
+  tests/core.test.js       # 79 个纯 JS 核心不变量
   tests/controller.test.js # 16 个控制器级 mock 集成测试
   scripts/build.js         # 零依赖 ESM 单文件打包
-  dist/index.js            # 最终产物（811,158 bytes，gzip 196,237 bytes）
+  dist/index.js            # 最终产物（827,255 bytes，gzip 200,605 bytes）
 ```
 
 ## 极简 5 标签页
@@ -135,7 +136,7 @@ TauriTavern 2.5.0 的用户扩展目录：
 1. 独立 API 由浏览器直接请求，必须允许 CORS；超时/网络失败会静默降级（不弹窗、不阻塞聊天）。请求由 `AbortController` 中止。
 2. 自动连播依赖 `Generate('normal', { automatic_trigger: true })`，升级酒馆后先小号测试。
 3. 自动偏好学习受证据门槛限制，新偏好可能滞后 2~8 个实质轮次，不会单轮贴标签。
-4. 热快照目标 8KB；超长世界书/路线图/角色记忆会被压缩，路线节点长文本和完整事件牌/路线历史在冷存储；6 角色 13 节点压测保留 7 线路、6 cast、13 节点、queue3、recentEvents6 与 6 条 crossLinks（10,433 B → 8,117 B）。
+4. 热快照目标 8KB；超长世界书/路线图/角色记忆会被压缩，路线节点长文本和完整事件牌/路线历史在冷存储；6 角色 13 节点压测保留 7 线路、6 cast、13 节点、queue3、recentEvents6 与 6 条 crossLinks（10,565 B → 8,177 B）。
 5. 路线图只由精读提取产生（角色卡 + 世界书 + 已有聊天记录 → spine 输出 route DAG）；未精读前为空。`arc.l1/l2` 作为旧版兼容字段保留读取/阶段文案，但不再作为路线图的未来来源；路线未来由 `roadmap`/`roadmapForecast` 驱动。`autoExtendRoadmap` 打开时，合体编剧/重算仅在 `forecast < 2`、`flatStreak >= 2`、判定 `fail`/`crit`、LLM 返回 `driftDetected: true` 或偏好复盘到期时回写未锁定 forecast；普通 `success` 不触发路线重写。单站/整段重骰改走轻量 LLM 规划，不再只本地换标题。
 6. 持久化：单卡 `cardTaste/cardProfile` 写角色卡扩展字段（防抖），群聊回退 `chat_metadata`；旧聊天打开只展示按钮，不自动调用多批 API。仓库已推送到 GitHub 并设为公开；TauriTavern 已通过 GitHub 安装 2.1.0，实测扩展加载、拦截器注册、四标签 UI、柏宝书公共 API 可用、自动更新检查（当前 f6a4372 最新）。未配置独立 API，未发送真实 LLM 对话测试。
 
@@ -156,9 +157,9 @@ node --test --experimental-test-isolation=none tests/core.test.js
 
 当前验证：
 
-- **92 个测试全部通过**（76 个纯 JS 核心 + 16 个控制器级 mock）：关键节点命运双骰的跨度/锁定顺延/左右邻与主线/最右回绕/最久未交汇盲抽/连续交汇与独线软保底、真单核 vs 纯爱跨线、命中跨线 `boundary:"pure_love"`、纯爱随机事件允许非感情向 cross 并过滤情敌/第三方暧昧、后台 prompt 透传纯爱边界而演员 prompt 正向且不泄露排除词、fateRoll 随热快照拟合与回滚、控制器自动预掷/重骰命运骰标下游 stale、6 角色 13 节点 8KB 压测、事件 used 生命周期与 recentEvents 冷却回滚、兜底种子绑定真实 cast、sanitizeActorCue 零泄露、crossLinks DAG 防环与 forecast 过滤、BFS 精确 stale、控制器建档→随机事件入图→单站重骰→联动重骰下游、长输入/输出日志、自定义头/尾提示词、API 设置持久化、推理模型重试、柏宝书联动、GitHub 更新、拦截器顺序、swipe 淘汰、卡级防抖、DAG 多亲、重骰、tastePolicy、泄露守卫、卡级唯一主存。
+- **95 个测试全部通过**（79 个纯 JS 核心 + 16 个控制器级 mock）：关键节点命运双骰的跨度/锁定顺延/左右邻与主线/最右回绕/最久未交汇盲抽/连续交汇与独线软保底、走向骰 1d6 映射、pure love vs open_harem 在 6 点的指令差异、未 crack 降档、长辈默认不误出越界语义、连续 5–6 后的日常权重回调、真单核 vs 纯爱跨线、命中跨线 `boundary:"pure_love"`、纯爱随机事件允许非感情向 cross 并过滤情敌/第三方暧昧、后台 prompt 透传纯爱边界而演员 prompt 正向且不泄露排除词、四槽舞台指令、主动方/盲区锁定、`doneWhen` 未满足与满足时的止步差异、`sanitizeActorCue` 保留允许正向前提且过滤内部字段、fateRoll 随热快照拟合与回滚、控制器自动预掷/重骰命运骰/重骰走向并标下游 stale、6 角色 13 节点 8KB 压测、事件 used 生命周期与 recentEvents 冷却回滚、兜底种子绑定真实 cast、sanitizeActorCue 零泄露、crossLinks DAG 防环与 forecast 过滤、BFS 精确 stale、控制器建档→随机事件入图→单站重骰→联动重骰下游、长输入/输出日志、自定义头/尾提示词、API 设置持久化、推理模型重试、柏宝书联动、GitHub 更新、拦截器顺序、swipe 淘汰、卡级防抖、DAG 多亲、重骰、tastePolicy、泄露守卫、卡级唯一主存。
 - 独立 API：设置 `api.useSecondary` 固定为 true（不回退主 API），UI 表单默认可见；`callLLM` 在未填 Base URL/Model 时直接按配置错误静默降级。
-- `dist/index.js` **811,158 bytes**，gzip **196,237 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件、自定义提示词、运行日志、SVG 路线树、随机事件闭环、跨线联动、命运双骰可视化与测试支撑使原始体积增加约 124.2KB。
+- `dist/index.js` **827,255 bytes**，gzip **200,605 bytes**；`node --check` 通过。清理前 683,945 / gzip 163,842；后续新增关闭性逻辑、GitHub 自动更新、柏宝书桥接、可拖动挂件、自定义提示词、运行日志、SVG 路线树、随机事件闭环、跨线联动、命运双骰、走向骰可视化、四槽舞台指令与测试支撑使原始体积增加约 140.0KB。
 - CSS：非 `ad-` 类名 0，纯白颜色 0。
 - 用 Node ESM 宿主桩与 TauriTavern 实机验证了 5 标签页模板、路线树、自定义提示词、运行日志、API 保存、角色卡读取与 GitHub 更新；当前聊天实机数据用于确认角色卡与路线图显示。运行时无任何 npm 依赖。
 

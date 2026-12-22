@@ -9,7 +9,7 @@ import * as adapter from './adapter.js';
 import { PREFERENCE_CATEGORIES, PREFERENCE_LABELS, PERSPECTIVE_LABELS } from './taste.js';
 import { DICE_DOMAIN_LABEL, outcomeLabel } from './dice.js';
 import {
-    fateKindLabel, fateModeLabel, fateRollSummary, findFateTargetNode, fateLineLabel,
+    fateKindLabel, fateModeLabel, fateRollSummary, findFateTargetNode, fateLineLabel, vibeLabel,
 } from './fate.js';
 
 const ACT_LABELS = ['第一幕', '第二幕', '第三幕', '第四幕'];
@@ -498,6 +498,8 @@ class AutoDirectorUI {
         const kindChips = fr.kind
             ? ['conflict', 'merge', 'expose', 'ripple'].map((k) => `<span class="ad-fate-kind ${k === fr.kind ? 'ad-is-on' : ''}">${esc(fateKindLabel(k))}</span>`).join('')
             : '<span class="ad-fate-kind ad-is-muted">独线行进</span>';
+        const vibeLabels = { warm_daily: '温和日常', banter_tension: '试探拉扯', pressure_clash: '压迫碰撞', bold_escalate: '大胆升级' };
+        const vibeChips = ['warm_daily', 'banter_tension', 'pressure_clash', 'bold_escalate'].map((v) => `<span class="ad-fate-kind ad-fate-vibe ${v === fr.vibe ? 'ad-is-on' : ''}">${esc(vibeLabels[v])}</span>`).join('');
         return `<div class="ad-fate-panel">
             <div class="ad-fate-head">
                 <span class="ad-fate-title">命运骰</span>
@@ -506,6 +508,7 @@ class AutoDirectorUI {
             </div>
             <div class="ad-fate-row"><span class="ad-fate-label">跨度</span><span class="ad-fate-track">${spanBars}</span><span class="ad-fate-value">${fr.span} 站</span></div>
             <div class="ad-fate-row"><span class="ad-fate-label">方向</span><span class="ad-fate-track ad-fate-track-d6">${d6Bars}</span><span class="ad-fate-value">${esc(fateModeLabel(fr.mode))}</span></div>
+            <div class="ad-fate-row"><span class="ad-fate-label">走向</span><span class="ad-fate-kinds">${vibeChips}</span><span class="ad-fate-value">${esc(vibeLabel(fr.vibe))}</span></div>
             <div class="ad-fate-row"><span class="ad-fate-label">碰撞</span><span class="ad-fate-kinds">${kindChips}</span></div>
             <div class="ad-fate-next">${target ? `下一关键站：${esc(target.title)}` : '地平线不足，等待下一次路线延伸'}</div>
         </div>`;
@@ -649,7 +652,7 @@ class AutoDirectorUI {
                 ...downIds.map((d) => `<button type="button" class="ad-link-pill" data-ad-action="roadmap-jump" data-id="${esc(d.id)}">下游：${esc(d.title)}</button>`),
             ].join('');
             const staleDown = downIds.some((d) => d.status === 'forecast' && d.stale && !d.locked);
-            const fateAction = n.fateRoll ? `<button type="button" class="ad-mini" data-ad-action="reroll-fate-die" data-id="${esc(n.id)}">重骰命运骰</button>` : '';
+            const fateAction = n.fateRoll ? `<button type="button" class="ad-mini" data-ad-action="reroll-fate-die" data-id="${esc(n.id)}">重骰命运骰</button><button type="button" class="ad-mini" data-ad-action="reroll-vibe-die" data-id="${esc(n.id)}">重骰走向</button>` : '';
             const actions = isPast
                 ? (isOpen && (staleDown || fateAction) ? `<div class="ad-rm-actions">${fateAction}${staleDown ? '<button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button>' : ''}</div>` : '')
                 : `<div class="ad-rm-actions">
@@ -1094,6 +1097,7 @@ class AutoDirectorUI {
                 break;
             case 'roadmap-reroll-node': this._run(c.rerollRoadmapStation(id)); break;
             case 'reroll-fate-die': c.rerollFateDie(id); break;
+            case 'reroll-vibe-die': c.rerollVibeDie(id); break;
             case 'roadmap-lock': c.toggleRoadmapNodeLock(id); break;
             case 'roadmap-discuss': {
                 const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);

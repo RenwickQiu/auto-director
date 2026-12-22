@@ -1379,6 +1379,8 @@ const __ad_modules = {
         const preferPureLove = hasAny(tags(prefer).join('|'), ['纯爱', '1v1', '一对一', '双洁', '专一', '独宠', '独占']);
         const oneOnOne = preferPureLove || hasAny(exclusionTags.join('|'), ['多角', '后宫', '群像恋爱', 'NTR', 'ntr']);
         const pureLoveMode = preferPureLove;
+        const openHarem = hasAny(tags(prefer).join('|'), ['开放关系', '多线共处', '多线关系', '后宫', '姐妹共处', '共享', '全收', 'open_harem', 'harem']);
+        const allowElderEscalate = hasAny(tags(prefer).join('|'), ['年上', '长辈越界', '上位者', '以下犯上', '权力差', '上司越界', '禁忌长辈', 'elder_escalate']);
         const romanceBoundaryNote = pureLoveMode
             ? '纯爱边界：仅主线CP推进感情；其他角色可充分参与冲突、结盟、助攻、乌龙、旧账与利益博弈，严禁第三方暧昧、情敌撬墙角、移情、背德或拖沓三角误会。'
             : '';
@@ -1403,6 +1405,8 @@ const __ad_modules = {
             forbiddenThirdParty: thirdPartyForbidden,
             oneOnOne,
             pureLoveMode,
+            openHarem,
+            allowElderEscalate,
             romanceBoundary: pureLoveMode ? 'pure_love' : '',
             romanceBoundaryNote,
             // explicit flags consumed by template/event/intimate code
@@ -1749,7 +1753,9 @@ const __ad_modules = {
     const EVENT_CATS = ['main', 'bond', 'world', 'daily', 'solo', 'cross'];
     const FATE_ROLL_MODES = ['left', 'main', 'solo', 'right', 'chaos', 'solo_self', 'solo_contrast'];
     const FATE_KINDS = ['conflict', 'merge', 'expose', 'ripple'];
-    const FATE_ROLL_FIELDS = ['span', 'd6', 'mode', 'targetLineId', 'kind'];
+    const VIBE_MODES = ['warm_daily', 'banter_tension', 'pressure_clash', 'bold_escalate'];
+    const REL_ROLES = ['peer_ally', 'elder_authority', 'partner_existing', 'rival_outsider'];
+    const FATE_ROLL_FIELDS = ['span', 'd6', 'mode', 'targetLineId', 'kind', 'vibe'];
     const EVENT_TRAIT_AXES = ['coreDrive', 'flaw', 'contrast', 'tabooEdge', 'rel', 'memo', 'crossLine'];
     const EVENT_INTENSITIES = ['low', 'mid', 'high'];
     const DICE_DOMAINS = ['social', 'bond', 'escalate', 'external'];
@@ -2104,6 +2110,7 @@ const __ad_modules = {
         const r = isPlainObject(raw) ? raw : {};
         return {
             rel: STAGES.includes(r.rel) ? r.rel : 'guarded',
+            relRole: REL_ROLES.includes(r.relRole) ? r.relRole : 'peer_ally',
             aff: clampInt(r.aff, 0, 100, 20),
             guard: clampInt(r.guard, 0, 100, 80),
             gate: cleanString(r.gate, 90, ''),
@@ -2239,6 +2246,7 @@ const __ad_modules = {
             mode,
             targetLineId: cleanString(raw.targetLineId, 32, ''),
             kind: FATE_KINDS.includes(raw.kind) ? raw.kind : '',
+            vibe: VIBE_MODES.includes(raw.vibe) ? raw.vibe : '',
         };
     }
     
@@ -2272,6 +2280,9 @@ const __ad_modules = {
         if (raw.isPivot === true) node.isPivot = true;
         const fateRoll = normalizeFateRoll(raw.fateRoll);
         if (fateRoll) node.fateRoll = fateRoll;
+        const doneWhen = typeof raw.doneWhen === 'string' ? cleanString(raw.doneWhen, 80, '') : '';
+        if (doneWhen) node.doneWhen = doneWhen;
+        if (raw.doneWhenMet === true || raw.doneWhen === true || raw.done === true) node.doneWhenMet = true;
         return node;
     }
     
@@ -3176,7 +3187,7 @@ const __ad_modules = {
     
         // Tier 1 — shorten text aggressively without dropping lanes, cast, queue,
         // recent event cooldown, or roadmap topology.
-        castSqueeze(state, { voice: 4, mask: '', vibe: '', gate: 6, flaw: 5, truth: 6, memo: 0, aspects: 0 });
+        castSqueeze(state, { voice: 3, mask: '', vibe: '', gate: 6, flaw: 5, truth: 6, memo: 0, aspects: 0 });
         state.threads = state.threads.slice(0, 1).map((t) => ({ ...t, note: short(t.note, 8) }));
         state.queue = state.queue.slice(0, LIMITS.queue).map((c) => ({ ...c, cue: short(c.cue, 8) }));
         state.arc.l2 = state.arc.l2.slice(0, 2).map((n) => ({ ...n, text: short(n.text, 8) }));
@@ -4003,6 +4014,8 @@ const __ad_modules = {
     exports.EVENT_CATS = EVENT_CATS;
     exports.FATE_ROLL_MODES = FATE_ROLL_MODES;
     exports.FATE_KINDS = FATE_KINDS;
+    exports.VIBE_MODES = VIBE_MODES;
+    exports.REL_ROLES = REL_ROLES;
     exports.FATE_ROLL_FIELDS = FATE_ROLL_FIELDS;
     exports.EVENT_TRAIT_AXES = EVENT_TRAIT_AXES;
     exports.EVENT_INTENSITIES = EVENT_INTENSITIES;
@@ -4935,6 +4948,472 @@ const __ad_modules = {
     exports.BASE_WEIGHTS = BASE_WEIGHTS;
     exports.BRANCH_SEEDS = BRANCH_SEEDS;
   },
+  "fate.js": function(module, exports, __require) {
+    "use strict";
+    /**
+     * AutoDirector fate dice — pure JS, deterministic RNG friendly.
+     *
+     * A character line has at most one "pending" downstream pivot. When a line
+     * enters a pivot node, two compact dice choose (span, direction, collision
+     * kind). The result lives on the pivot node as `fateRoll`; the selected target
+     * node gets `isPivot: true` and, for cross-line results, placeholder lineIds
+     * and a crossLink. No LLM call is made here.
+     */
+    const { normalizeRoadmap, cleanString, VIBE_MODES } = __require("schema.js");
+
+    const FATE_MODE_LABELS = Object.freeze({
+        left: '左邻泳道',
+        main: '并入主线',
+        solo: '独线深化',
+        right: '右邻泳道',
+        chaos: '全图盲抽',
+        solo_self: '自身旧账',
+        solo_contrast: '性格反差',
+    });
+    const FATE_KIND_LABELS = Object.freeze({
+        conflict: '正面冲突',
+        merge: '被迫合流',
+        expose: '撞破底牌',
+        ripple: '余波反噬',
+    });
+    const VIBE_LABELS = Object.freeze({
+        warm_daily: '温和日常',
+        banter_tension: '试探拉扯',
+        pressure_clash: '压迫碰撞',
+        bold_escalate: '大胆升级',
+    });
+    const CROSS_MODES = new Set(['left', 'main', 'right', 'chaos']);
+
+    function isCrossFateMode(mode) {
+        return CROSS_MODES.has(mode);
+    }
+
+    function fateModeLabel(mode) {
+        return FATE_MODE_LABELS[mode] || '独线深化';
+    }
+
+    function fateKindLabel(kind) {
+        return FATE_KIND_LABELS[kind] || '未知碰撞';
+    }
+
+    function vibeLabel(vibe) {
+        return VIBE_LABELS[vibe] || '未定';
+    }
+
+    function clampRng(v) {
+        return Math.min(0.999999, Math.max(0, Number(v) || 0));
+    }
+
+    function weightedPick(rng, entries) {
+        const total = entries.reduce((sum, [, w]) => sum + w, 0);
+        let roll = clampRng(rng()) * total;
+        for (const [value, weight] of entries) {
+            roll -= weight;
+            if (roll < 0) return value;
+        }
+        return entries[entries.length - 1][0];
+    }
+
+    function fateCharLines(roadmap) {
+        const rm = roadmap && typeof roadmap === 'object' ? roadmap : {};
+        return (Array.isArray(rm.lines) ? rm.lines : []).filter((l) => l?.type === 'char');
+    }
+
+    function fateLineIdForSource(roadmap, node) {
+        if (!node) return '';
+        const charLines = fateCharLines(roadmap);
+        const ids = new Set(charLines.map((l) => l.id));
+        return (node.lineIds || []).find((id) => ids.has(id)) || '';
+    }
+
+    function fateLineNodes(roadmap, lineId) {
+        if (!lineId) return [];
+        return (roadmap?.nodes || []).filter((n) => (n.lineIds || []).includes(lineId))
+            .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+    }
+
+    function fateLineLabel(roadmap, lineId) {
+        if (lineId === 'main') return '主线';
+        return (roadmap?.lines || []).find((l) => l.id === lineId)?.label || cleanString(lineId || '', 24, '') || '未知线';
+    }
+
+    /**
+     * Count `span` stations forward on the source character line; locked stations
+     * are skipped until an unlocked forecast station is found. Returns null when
+     * the horizon is too short (caller shows "待延伸").
+     */
+    function findFateTargetNode(roadmap, source, span) {
+        if (!source) return null;
+        const lineId = fateLineIdForSource(roadmap, source);
+        if (!lineId) return null;
+        const downstream = fateLineNodes(roadmap, lineId).filter((n) => n.order > source.order);
+        let index = Math.max(0, (Number(span) || 1) - 1);
+        while (index < downstream.length) {
+            const node = downstream[index];
+            if (node.status === 'forecast' && !node.locked) return node;
+            index++;
+        }
+        return null;
+    }
+
+    function fatePendingForLine(roadmap, lineId) {
+        const nodes = fateLineNodes(roadmap, lineId);
+        for (const source of nodes) {
+            if (!source.fateRoll) continue;
+            const target = findFateTargetNode(roadmap, source, source.fateRoll.span);
+            if (!target) return { pending: true, extension: true, sourceId: source.id };
+            if (target.status === 'forecast') return { pending: true, extension: false, sourceId: source.id, targetNodeId: target.id };
+        }
+        return { pending: false, extension: false };
+    }
+
+    function rollFateSpan(rng, storyTone = 'auto') {
+        const weights = {
+            daily: [[1, 1], [2, 1], [3, 2], [4, 2]],
+            twist: [[1, 1], [2, 2], [3, 2], [4, 1]],
+            chaos: [[1, 2], [2, 2], [3, 1], [4, 1]],
+            auto: [[1, 1], [2, 1], [3, 1], [4, 1]],
+        }[storyTone] || [[1, 1], [2, 1], [3, 1], [4, 1]];
+        return weightedPick(rng, weights);
+    }
+
+    function rollFateD6(rng, weights = null) {
+        const w = { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, ...(weights || {}) };
+        return weightedPick(rng, [1, 2, 3, 4, 5, 6].map((n) => [n, Math.max(0, Number(w[n]) || 0)]));
+    }
+
+    function rollFateKind(rng) {
+        return weightedPick(rng, [['conflict', 1], ['merge', 1], ['expose', 1], ['ripple', 1]]);
+    }
+
+    function recentVibesFromCtx(ctx = {}) {
+        const listed = ctx.recentVibes || ctx.recent || ctx.vibes || ctx.history;
+        if (Array.isArray(listed)) return listed.filter(Boolean).slice(-2);
+        if (ctx.roadmap && ctx.lineId) {
+            return fateLineNodes(ctx.roadmap, ctx.lineId)
+                .filter((n) => n.fateRoll?.vibe)
+                .sort((a, b) => a.order - b.order).slice(-2).map((n) => n.fateRoll.vibe);
+        }
+        return [];
+    }
+
+    /**
+     * Universal 1d6 encounter vibe. High faces (5-6) two times in a row boost the
+     * next 1-2 faces so the table never becomes a permanent pressure loop.
+     * `bold_escalate` never grants intimate permission on its own: intimacy is
+     * gated by explicit policy flags, true crack state, and role whitelist.
+     */
+    function rollEncounterVibe(relRole = 'peer_ally', tastePolicy = {}, ctx = {}, rng = Math.random) {
+        const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : {};
+        const recent = recentVibesFromCtx(ctx || {});
+        const highStreak = recent.length >= 2 && recent.every((v) => v === 'pressure_clash' || v === 'bold_escalate');
+        const weights = highStreak
+            ? { 1: 2, 2: 2, 3: 1, 4: 1, 5: 1, 6: 1 }
+            : { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1 };
+        const d6 = weightedPick(rng, [1, 2, 3, 4, 5, 6].map((n) => [n, weights[n]]));
+        let vibe = d6 <= 2 ? 'warm_daily' : d6 <= 4 ? 'banter_tension' : d6 === 5 ? 'pressure_clash' : 'bold_escalate';
+        if (vibe === 'bold_escalate') {
+            const pureLove = !!policy.pureLoveMode;
+            const elder = relRole === 'elder_authority';
+            const elderAllowed = !!policy.allowElderEscalate;
+            const openHarem = !!policy.openHarem;
+            const allowSteal = !!(policy.allowActiveSteal && policy.victimPerspectiveExcluded);
+            const explicitIntimate = !pureLove && (!elder || elderAllowed) && (openHarem || allowSteal || !!policy.preferIntimacy);
+            const crack = Number(ctx?.crack ?? ctx?.actorCrack ?? ctx?.targetCrack ?? 0) || 0;
+            if (explicitIntimate && crack < 1) vibe = 'banter_tension';
+        }
+        return vibe;
+    }
+
+    function lastCrossOrderForLine(roadmap, currentNodeId, currentLineId, otherLineId) {
+        let last = 0;
+        const currentIds = new Set(fateLineNodes(roadmap, currentLineId).map((n) => n.id));
+        const otherIds = new Set(fateLineNodes(roadmap, otherLineId).map((n) => n.id));
+        for (const n of roadmap?.nodes || []) {
+            if (currentIds.has(n.id) && n.fateRoll?.targetLineId === otherLineId) last = Math.max(last, Number(n.order) || 0);
+        }
+        for (const link of roadmap?.crossLinks || []) {
+            if ((currentIds.has(link.fromId) && otherIds.has(link.toId)) || (currentIds.has(link.toId) && otherIds.has(link.fromId))) {
+                const a = roadmap.nodes.find((n) => n.id === link.fromId);
+                const b = roadmap.nodes.find((n) => n.id === link.toId);
+                last = Math.max(last, Number(a?.order) || 0, Number(b?.order) || 0);
+            }
+        }
+        return last;
+    }
+
+    function leastRecentOtherLine(roadmap, lineId) {
+        const others = fateCharLines(roadmap).filter((l) => l.id !== lineId);
+        if (!others.length) return '';
+        let best = others[0];
+        let bestOrder = lastCrossOrderForLine(roadmap, null, lineId, best.id);
+        for (const line of others.slice(1)) {
+            const order = lastCrossOrderForLine(roadmap, null, lineId, line.id);
+            if (order < bestOrder) {
+                best = line;
+                bestOrder = order;
+            }
+        }
+        return best.id;
+    }
+
+    function d6WeightsForHistory(roadmap, lineId, sourceOrder) {
+        const history = fateLineNodes(roadmap, lineId).filter((n) => n.fateRoll && n.order < sourceOrder)
+            .sort((a, b) => a.order - b.order);
+        const lastTwo = history.slice(-2);
+        if (lastTwo.length < 2) return null;
+        const modes = lastTwo.map((n) => n.fateRoll.mode);
+        if (modes.every((m) => isCrossFateMode(m))) return { 3: 2, 4: 2 }; // 2 consecutive crossovers -> boost solo
+        if (modes.every((m) => !isCrossFateMode(m))) return { 1: 2, 2: 2, 5: 2, 6: 2 }; // 2 consecutive solos -> boost cross
+        return null;
+    }
+
+    function resolveDirection(roadmap, source, d6, trueSolo) {
+        const lineId = fateLineIdForSource(roadmap, source);
+        const charLines = fateCharLines(roadmap);
+        const index = charLines.findIndex((l) => l.id === lineId);
+        if (trueSolo) {
+            if (d6 === 1 || d6 === 2) return { mode: 'main', targetLineId: 'main' };
+            if (d6 === 5) return { mode: 'solo_self', targetLineId: '' };
+            if (d6 === 6) return { mode: 'solo_contrast', targetLineId: '' };
+            return { mode: 'solo', targetLineId: '' };
+        }
+        if (d6 === 1) return { mode: 'left', targetLineId: index > 0 ? charLines[index - 1].id : 'main' };
+        if (d6 === 2) return { mode: 'main', targetLineId: 'main' };
+        if (d6 === 5) {
+            if (charLines.length > 1) return { mode: 'right', targetLineId: charLines[(index + 1) % charLines.length].id };
+            return { mode: 'main', targetLineId: 'main' };
+        }
+        if (d6 === 6) {
+            const targetLineId = leastRecentOtherLine(roadmap, lineId);
+            return targetLineId ? { mode: 'chaos', targetLineId } : { mode: 'main', targetLineId: 'main' };
+        }
+        return { mode: 'solo', targetLineId: '' };
+    }
+
+    function ensureFateCrossLink(rm, source, pureLove) {
+        const fr = source.fateRoll;
+        if (!fr || !isCrossFateMode(fr.mode) || !fr.targetLineId) return rm;
+        const target = findFateTargetNode(rm, source, fr.span);
+        if (!target) return rm;
+        const sourceLine = fateLineIdForSource(rm, source);
+        if (!fr.targetLineId || fr.targetLineId === sourceLine) return rm;
+        const nodes = rm.nodes.map((n) => {
+            if (n.id !== target.id) return n;
+            const lineIds = [...new Set([...(n.lineIds || []), fr.targetLineId])];
+            return { ...n, isPivot: true, origin: 'fate_dice', lineIds };
+        });
+        let next = normalizeRoadmap({ ...rm, nodes });
+        const linkId = `fd_${source.id}`;
+        if (next.crossLinks.some((l) => l.id === linkId || l.id.startsWith(`${linkId}_`))) return next;
+        const targetLineNodes = fateLineNodes(next, fr.targetLineId).filter((n) => n.id !== target.id);
+        if (!targetLineNodes.length) return next;
+        const peer = [...targetLineNodes].sort((a, b) => {
+            const da = Math.abs((Number(a.order) || 0) - (Number(target.order) || 0));
+            const db = Math.abs((Number(b.order) || 0) - (Number(target.order) || 0));
+            return da - db || (Number(a.order) || 0) - (Number(b.order) || 0);
+        })[0];
+        const fromId = peer.order < target.order ? peer.id : target.id;
+        const toId = peer.order < target.order ? target.id : peer.id;
+        const label = `命运骰 · 跨度${fr.span} · ${fateKindLabel(fr.kind)} × ${fateLineLabel(next, fr.targetLineId)}`;
+        const link = {
+            id: linkId, fromId, toId, kind: fr.kind || 'ripple', label,
+            boundary: pureLove ? 'pure_love' : '',
+        };
+        next = normalizeRoadmap({ ...next, crossLinks: [...next.crossLinks, link] });
+        return next;
+    }
+
+    function applyFateTargets(rm, pureLove) {
+        let next = rm;
+        for (const source of rm.nodes.filter((n) => n.fateRoll)) {
+            next = ensureFateCrossLink(next, next.nodes.find((n) => n.id === source.id) || source, pureLove);
+        }
+        return next;
+    }
+
+    function rollForNode(rmInput, nodeId, opts = {}) {
+        let rm = normalizeRoadmap(rmInput);
+        const source = rm.nodes.find((n) => n.id === nodeId);
+        if (!source) return { ok: false, roadmap: rm, reason: 'missing-node' };
+        const lineId = fateLineIdForSource(rm, source);
+        if (!lineId) return { ok: false, roadmap: rm, reason: 'missing-char-line' };
+        const storyTone = ['daily', 'twist', 'chaos', 'auto'].includes(opts.storyTone) ? opts.storyTone : 'auto';
+        const trueSolo = !!opts.trueSolo;
+        const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+        const charName = lineId.startsWith('char:') ? lineId.slice(5) : '';
+        const castEntry = charName && opts.cast && typeof opts.cast === 'object' ? opts.cast[charName] : null;
+        const relRole = castEntry?.relRole || opts.relRole || 'peer_ally';
+        const policy = opts.policy && typeof opts.policy === 'object' ? opts.policy : {};
+        const recentVibes = fateLineNodes(rm, lineId).filter((n) => n.fateRoll?.vibe && n.order < source.order)
+            .sort((a, b) => a.order - b.order).slice(-2).map((n) => n.fateRoll.vibe);
+        const weights = d6WeightsForHistory(rm, lineId, source.order);
+        const span = rollFateSpan(rng, storyTone);
+        const d6 = rollFateD6(rng, weights);
+        const direction = resolveDirection(rm, source, d6, trueSolo);
+        const kind = direction.targetLineId && isCrossFateMode(direction.mode) ? rollFateKind(rng) : '';
+        const vibe = rollEncounterVibe(relRole, policy, { crack: Number(castEntry?.crack) || 0, recentVibes }, rng);
+        const fateRoll = { span, d6, mode: direction.mode, targetLineId: direction.targetLineId || '', kind, vibe };
+        const nodes = rm.nodes.map((n) => (n.id === source.id ? { ...n, isPivot: true, fateRoll } : n));
+        let next = normalizeRoadmap({ ...rm, nodes });
+        const target = findFateTargetNode(next, next.nodes.find((n) => n.id === source.id), span);
+        if (target) {
+            const targetNodes = next.nodes.map((n) => (n.id === target.id ? {
+                ...n, isPivot: true,
+                ...(direction.targetLineId && isCrossFateMode(direction.mode) ? { origin: 'fate_dice' } : {}),
+            } : n));
+            next = normalizeRoadmap({ ...next, nodes: targetNodes });
+            next = ensureFateCrossLink(next, next.nodes.find((n) => n.id === source.id), !!opts.pureLove);
+        }
+        return { ok: true, roadmap: next, roll: fateRoll, targetNodeId: target?.id || null, lineId };
+    }
+
+    function rollFateForNode(roadmap, nodeId, opts = {}) {
+        return rollForNode(roadmap, nodeId, opts);
+    }
+
+    function startPivotForLine(rm, lineId) {
+        const nodes = fateLineNodes(rm, lineId);
+        return [...nodes].reverse().find((n) => n.status === 'current')
+            || [...nodes].reverse().find((n) => n.status === 'past')
+            || nodes.find((n) => n.status === 'forecast')
+            || null;
+    }
+
+    /**
+     * Reconcile and advance fate dice. `initial` pre-rolls one starting pivot per
+     * expanded character line. Otherwise only a current/past pivot with no pending
+     * downstream target rolls. Never rolls more than one pending target per line.
+     */
+    function advanceFateDice(roadmap, opts = {}) {
+        let rm = normalizeRoadmap(roadmap);
+        const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+        const pureLove = !!opts.pureLove;
+        const trueSolo = !!opts.trueSolo;
+        const rolled = [];
+        let changed = false;
+        const beforeReconcile = JSON.stringify(rm);
+        rm = applyFateTargets(rm, pureLove);
+        if (JSON.stringify(rm) !== beforeReconcile) changed = true;
+        for (const line of fateCharLines(rm)) {
+            const pending = fatePendingForLine(rm, line.id);
+            if (pending.pending) continue;
+            let pivot = [...fateLineNodes(rm, line.id)]
+                .filter((n) => n.isPivot && (n.status === 'current' || n.status === 'past') && !n.fateRoll)
+                .sort((a, b) => b.order - a.order)[0] || null;
+            if (!pivot && opts.initial && !fateLineNodes(rm, line.id).some((n) => n.fateRoll)) {
+                pivot = startPivotForLine(rm, line.id);
+            }
+            if (!pivot) continue;
+            if (!pivot.isPivot) {
+                rm = normalizeRoadmap({ ...rm, nodes: rm.nodes.map((n) => (n.id === pivot.id ? { ...n, isPivot: true } : n)) });
+            }
+            const res = rollForNode(rm, pivot.id, { ...opts, rng, pureLove, trueSolo });
+            if (res.ok) {
+                rm = res.roadmap;
+                changed = true;
+                rolled.push({ nodeId: pivot.id, lineId: line.id, roll: res.roll, targetNodeId: res.targetNodeId });
+            }
+        }
+        return { roadmap: rm, changed, rolled };
+    }
+
+    function markDownstreamStale(rm, sourceId, reason, extraIds = []) {
+        const nodes = rm.nodes;
+        const byId = new Map(nodes.map((n) => [n.id, n]));
+        const forward = new Map(nodes.map((n) => [n.id, new Set()]));
+        for (const n of nodes) for (const fromId of n.fromNodeIds || []) {
+            if (forward.has(fromId) && byId.has(n.id)) forward.get(fromId).add(n.id);
+        }
+        for (const link of rm.crossLinks || []) {
+            if (forward.has(link.fromId) && byId.has(link.toId)) forward.get(link.fromId).add(link.toId);
+        }
+        const queue = [sourceId];
+        const seen = new Set([sourceId]);
+        while (queue.length) {
+            const id = queue.shift();
+            for (const next of forward.get(id) || []) {
+                if (seen.has(next)) continue;
+                seen.add(next);
+                queue.push(next);
+            }
+        }
+        for (const id of extraIds) if (id) seen.add(id);
+        const nextNodes = nodes.map((n) => {
+            if (!seen.has(n.id) || n.id === sourceId) return n;
+            if (n.status !== 'forecast' || n.locked) return n;
+            return { ...n, stale: true, rippleReason: reason };
+        });
+        return normalizeRoadmap({ ...rm, nodes: nextNodes });
+    }
+
+    function rerollFateForNode(roadmap, nodeId, opts = {}) {
+        let rm = normalizeRoadmap(roadmap);
+        const source = rm.nodes.find((n) => n.id === nodeId);
+        if (!source || !source.fateRoll) return { ok: false, roadmap: rm, reason: 'no-fate-roll' };
+        const oldTarget = findFateTargetNode(rm, source, source.fateRoll.span);
+        const oldCross = rm.crossLinks.filter((l) => l.id === `fd_${nodeId}` || l.id.startsWith(`fd_${nodeId}_`));
+        // Remove this source's old fate crossLinks before placing the new result.
+        rm = normalizeRoadmap({ ...rm, crossLinks: rm.crossLinks.filter((l) => !(l.id === `fd_${nodeId}` || l.id.startsWith(`fd_${nodeId}_`))) });
+        const res = rollForNode(rm, nodeId, opts);
+        if (!res.ok) return res;
+        let next = markDownstreamStale(res.roadmap, nodeId, '命运骰已重骰', oldTarget && oldTarget.id !== res.targetNodeId ? [oldTarget.id] : []);
+        return { ok: true, roadmap: next, roll: res.roll, targetNodeId: res.targetNodeId, previousTargetNodeId: oldTarget?.id || null, replacedLinks: oldCross.length };
+    }
+
+    function rerollVibeForNode(roadmap, nodeId, opts = {}) {
+        let rm = normalizeRoadmap(roadmap);
+        const source = rm.nodes.find((n) => n.id === nodeId);
+        if (!source || !source.fateRoll) return { ok: false, roadmap: rm, reason: 'no-fate-roll' };
+        const lineId = fateLineIdForSource(rm, source);
+        if (!lineId) return { ok: false, roadmap: rm, reason: 'missing-char-line' };
+        const charName = lineId.startsWith('char:') ? lineId.slice(5) : '';
+        const castEntry = charName && opts.cast && typeof opts.cast === 'object' ? opts.cast[charName] : null;
+        const relRole = castEntry?.relRole || opts.relRole || 'peer_ally';
+        const policy = opts.policy && typeof opts.policy === 'object' ? opts.policy : {};
+        const recentVibes = fateLineNodes(rm, lineId).filter((n) => n.fateRoll?.vibe && n.order < source.order)
+            .sort((a, b) => a.order - b.order).slice(-2).map((n) => n.fateRoll.vibe);
+        const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+        const vibe = rollEncounterVibe(relRole, policy, { crack: Number(castEntry?.crack) || 0, recentVibes }, rng);
+        const next = normalizeRoadmap({
+            ...rm,
+            nodes: rm.nodes.map((n) => (n.id === nodeId ? { ...n, fateRoll: { ...n.fateRoll, vibe } } : n)),
+        });
+        const staled = markDownstreamStale(next, nodeId, '走向骰已重骰');
+        return { ok: true, roadmap: staled, roll: { ...next.nodes.find((n) => n.id === nodeId).fateRoll, vibe } };
+    }
+
+    function fateRollSummary(roll, { targetLineLabel = '' } = {}) {
+        if (!roll) return '';
+        const direction = roll.mode === 'main' || roll.mode === 'solo_self' || roll.mode === 'solo_contrast' || roll.mode === 'solo'
+            ? fateModeLabel(roll.mode)
+            : `${fateModeLabel(roll.mode)}${targetLineLabel ? ` × ${targetLineLabel}` : ''}`;
+        return `命运骰 · 跨度${roll.span} · ${direction}${roll.kind ? ` · ${fateKindLabel(roll.kind)}` : ''}`;
+    }
+
+    exports.isCrossFateMode = isCrossFateMode;
+    exports.fateModeLabel = fateModeLabel;
+    exports.fateKindLabel = fateKindLabel;
+    exports.vibeLabel = vibeLabel;
+    exports.fateCharLines = fateCharLines;
+    exports.fateLineIdForSource = fateLineIdForSource;
+    exports.fateLineNodes = fateLineNodes;
+    exports.fateLineLabel = fateLineLabel;
+    exports.findFateTargetNode = findFateTargetNode;
+    exports.fatePendingForLine = fatePendingForLine;
+    exports.rollFateSpan = rollFateSpan;
+    exports.rollFateD6 = rollFateD6;
+    exports.rollFateKind = rollFateKind;
+    exports.rollEncounterVibe = rollEncounterVibe;
+    exports.rollFateForNode = rollFateForNode;
+    exports.advanceFateDice = advanceFateDice;
+    exports.rerollFateForNode = rerollFateForNode;
+    exports.rerollVibeForNode = rerollVibeForNode;
+    exports.fateRollSummary = fateRollSummary;
+    exports.FATE_MODE_LABELS = FATE_MODE_LABELS;
+    exports.FATE_KIND_LABELS = FATE_KIND_LABELS;
+    exports.VIBE_LABELS = VIBE_LABELS;
+  },
   "engine.js": function(module, exports, __require) {
     "use strict";
     /**
@@ -4945,6 +5424,7 @@ const __ad_modules = {
     const { normalizeHotState, normalizeColdState, normalizeSettings, normalizeChoice, normalizeChoices, normalizeCheck, normalizeRoll, normalizeSceneTag, normalizeIntimateTag, normalizeCue, normalizeThread, normalizeEventCard, normalizeCastEntry, normalizeVoice, normalizeL1Node, normalizeL2Node, EVENT_TRAIT_AXES, STAGES, STAGE_INDEX, THREAD_STAGES, LIMITS, cleanString, cleanStringArray, clipText, deepClone, clampInt, clampNumber, fitSnapshot, isPlainObject } = __require("schema.js");
     const { drawTemplate, drawFallbackChoices, templatesOf, BASE_WEIGHTS } = __require("templates.js");
     const { isPositiveStyleRule } = __require("taste.js");
+    const { fateKindLabel, vibeLabel } = __require("fate.js");
     const { resolveCheck, detectRiskCheck, synthesizeAlwaysCheck, evaluateChance, isContinuationCommand, outcomeLabel, DICE_DOMAIN_LABEL, DICE_OUTCOME_DIRECTIVE } = __require("dice.js");
 
     const SHORT_INPUT_MAX = 8;
@@ -5070,6 +5550,17 @@ const __ad_modules = {
         return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
 
+    // Only explicit machine-facing names are scrubbed as "internal". Do not put
+    // ordinary stage words (or taste tags) here: allowed positive permission prose
+    // such as "信息盲区" / "私密越界张力" must survive sanitization.
+    const INTERNAL_CUE_TERMS = [
+        'protagonist_victim', 'protagonist_passive', 'protagonist_active', 'allowActiveSteal',
+        'pureLoveMode', 'forbiddenThirdParty', 'oneOnOne', 'tastePolicy', 'fateRoll', 'vibeRoll',
+        'relRole', 'doneWhen', 'doneWhenMet', 'romanceBoundary', 'isPivot', 'targetLineId',
+        'crossLinks', 'ownerChars', 'traitAxis', 'linkTarget', 'openHarem', 'allowElderEscalate',
+        'exclusionTags', 'roadmapMeta',
+    ];
+
     /**
      * Hidden director data plus banned terms. `hard` entries may be as short as one
      * character (redlines / banned words); `hidden` entries are at least 2 chars.
@@ -5105,6 +5596,7 @@ const __ad_modules = {
             const text = String(term ?? '');
             if (Array.from(text).length >= 2) hidden.add(text);
         }
+        for (const term of INTERNAL_CUE_TERMS) hidden.add(term);
         for (const r of settings.redlines) if (Array.from(r).length >= 1) hard.add(r);
         for (const w of settings.bannedWords) if (Array.from(w).length >= 1) hard.add(w);
         for (const term of extraHard || []) {
@@ -5130,14 +5622,102 @@ const __ad_modules = {
         return out.replace(/…{2,}/g, '…').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
     }
 
-    function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [] } = {}) {
+    function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [], tastePolicy = null } = {}) {
         if (!text) return '';
-        const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden });
+        const policyExclusions = Array.isArray(tastePolicy?.exclusionTags) ? tastePolicy.exclusionTags : [];
+        const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden: [...extraHidden, ...policyExclusions] });
         return scrubWithTerms(text, terms).trim();
     }
 
     function stripPunctuation(s) {
         return String(s ?? '').replace(/[\s\p{P}\p{S}]/gu, '');
+    }
+
+    const REL_ROLE_LABELS = {
+        peer_ally: '同辈/亲近',
+        elder_authority: '长辈/上位',
+        partner_existing: '已有伴侣',
+        rival_outsider: '外部对手/第三方',
+    };
+
+    function actorStageSource(hot, actor, currentNodeOverride = null) {
+        const lineId = actor ? `char:${actor.name}` : '';
+        const nodes = (hot.roadmap?.nodes || []).filter((n) => lineId && (n.lineIds || []).includes(lineId))
+            .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+        const current = (currentNodeOverride && (currentNodeOverride.id || currentNodeOverride.title) ? currentNodeOverride : null)
+            || nodes.find((n) => n.status === 'current')
+            || [...nodes].reverse().find((n) => n.status === 'past')
+            || null;
+        const fateSource = (current?.fateRoll ? current : null)
+            || [...nodes].reverse().find((n) => n.fateRoll)
+            || null;
+        return { current, fateSource };
+    }
+
+    function buildActorStageBlock({
+        actor, hot, tastePolicy, cueText, vibe, relRole, kind, romanceBoundary, currentNode, doneWhen, doneWhenMet, doneWhenText,
+    }) {
+        const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : {};
+        const pureLove = romanceBoundary === 'pure_love' || !!policy.pureLoveMode;
+        const allowSteal = !!(policy.allowActiveSteal && policy.victimPerspectiveExcluded);
+        const openHarem = !!policy.openHarem && !pureLove;
+        const role = relRole || actor?.cast?.relRole || 'peer_ally';
+        const roleLabel = REL_ROLE_LABELS[role] || REL_ROLE_LABELS.peer_ally;
+        const vibeText = vibe ? vibeLabel(vibe) : '';
+        const permission = [];
+        if (pureLove) {
+            permission.push('纯爱边界·允许跨线交锋但仅限非感情向：其他角色只参与冲突、合作、助攻、乌龙、旧账与利益博弈，感情线只留在主角与当前对象之间。');
+            if (allowSteal) permission.push('若出现竞争，由主角掌握主动与信息优势。');
+        } else if (allowSteal) {
+            permission.push('主动方锁定：允许主动截胡或越界推进，且对手处于信息盲区；主角保持主动选择与推进权，不写成被动旁观，也不由他人替主角决定。');
+        } else if (policy.allowActiveSteal) {
+            permission.push('主角保持主动选择与推进权。');
+        }
+        if (openHarem) permission.push('开放多线：允许姐妹/多线关系升级与共处，各角色保有立场、知情范围与张力。');
+        if (role === 'elder_authority') {
+            permission.push(policy.allowElderEscalate
+                ? '长辈/上位线已获准亲近升级，保持身份差与角色主动性。'
+                : '长辈/上位关系只走态度松口、交底、施压与试探，保持身份差与分寸。');
+        }
+        if (role === 'partner_existing' && !allowSteal && !openHarem) {
+            permission.push('已有伴侣关系只走信息差与立场碰撞，保持分寸。');
+        }
+        if (vibe === 'warm_daily') permission.push('当前走向为温和日常：以相处、轻量试探与关系温度为主，不抢跑结果。');
+        else if (vibe === 'banter_tension') permission.push('当前走向为试探拉扯：以口是心非、边界试探与立场碰撞为主，保持张力。');
+        else if (vibe === 'pressure_clash') permission.push('当前走向为压迫碰撞：以抓包危机、外部压力或变数逼近选择，不替玩家决定。');
+        else if (vibe === 'bold_escalate') {
+            if (pureLove) permission.push('当前走向为大胆升级：可写态度破防、助攻或底牌托付，亲密与感情线仍受纯爱边界约束。');
+            else if (role === 'elder_authority' && !policy.allowElderEscalate) permission.push('当前走向为大胆升级：可写态度松口、交底或立场破防，保持身份差与分寸。');
+            else permission.push('当前走向为大胆升级：允许态度破防或关系推进，但仍留玩家出手空间，不白给最终结果。');
+        }
+        if (!permission.length) permission.push('按当前局势自然推进，保持角色主动性与视距。');
+        if (kind) permission.push(`本轮碰撞性质：${fateKindLabel(kind)}。`);
+
+        const situation = [];
+        if (actor) situation.push(`镜头人物：${actor.name}`);
+        if (currentNode?.title) situation.push(`当前节点：${currentNode.title}`);
+        if (roleLabel) situation.push(`关系位置：${roleLabel}`);
+        if (vibeText) situation.push(`本轮走向：${vibeText}`);
+        if (cueText) situation.push(`本轮镜头：${cueText}`);
+        if (!situation.length) situation.push('局势不明，先观察再行动。');
+
+        const hasGoal = !!String(doneWhenText || '').trim() || doneWhen === true || doneWhen === false;
+        const goalMet = doneWhenMet === true || doneWhen === true
+            || (currentNode && (currentNode.doneWhenMet === true || currentNode.doneWhen === true || currentNode.done === true || currentNode.status === 'past'));
+        let stop;
+        if (hasGoal && !goalMet) {
+            stop = `【本轮止步】节点目标尚未达成${doneWhenText ? `（条件：${doneWhenText}）` : ''}：本轮只铺局势、试探、收集信息或推进半步，不直接完成节点目标，不替玩家完成关键动作。`;
+        } else if (hasGoal && goalMet) {
+            stop = `【本轮止步】关键触发条件已满足${doneWhenText ? `（条件：${doneWhenText}）` : ''}：可把局势推进到本节点能够达成的范围，但停在玩家仍能出手选择的位置，不替玩家做最后决定。`;
+        } else {
+            stop = '【本轮止步】按当前走向推进一拍，停在可接玩家下一步的位置；不连跳节点结果，不替玩家做决定。';
+        }
+        return [
+            `【当前局势】${situation.join('；')}。`,
+            `【剧情许可与视角锁】${permission.join(' ')}`,
+            stop,
+            '【边界】只驱动 NPC 与环境，不替玩家代打主角的台词、选择或决定；玩家尚未行动前不预设其动作，不总结玩家下一步。',
+        ];
     }
 
     /* ------------------------------------------------------------------ */
@@ -5149,15 +5729,21 @@ const __ad_modules = {
         cue = '', hot: hotRaw, settings: settingsRaw, actorName = null, futureQueue = [], baguNote = '',
         roll = null, shortInput = false, autoRound = false, intimateRest = false, rng = Math.random,
         stylePrefs = [], dislikes = [], tastePolicy = null,
+        vibe = null, relRole = null, kind = null, romanceBoundary = null, currentNode = null, doneWhen = null, doneWhenMet = null,
     } = {}) {
         const hot = normalizeHotState(hotRaw);
         const settings = normalizeSettings(settingsRaw || {});
+        const policyExclusions = Array.isArray(tastePolicy?.exclusionTags)
+            ? tastePolicy.exclusionTags.map((x) => String(x ?? '')).filter((x) => Array.from(x.trim()).length >= 2) : [];
         // Dislikes are director-only like redlines; include them in the scrub terms
         // so an accidental cue/voice fragment can never reveal them to the actor.
-        const extraHidden = (Array.isArray(dislikes) ? dislikes : [])
-            .map((d) => (typeof d === 'string' ? d : String(d?.rule ?? '')))
-            .filter((d) => Array.from(d.trim()).length >= 2);
-        const sanitizeCtx = { hot, settings, futureQueue, extraHidden };
+        const extraHidden = [...new Set([
+            ...(Array.isArray(dislikes) ? dislikes : [])
+                .map((d) => (typeof d === 'string' ? d : String(d?.rule ?? '')))
+                .filter((d) => Array.from(d.trim()).length >= 2),
+            ...policyExclusions,
+        ])];
+        const sanitizeCtx = { hot, settings, futureQueue, extraHidden, tastePolicy };
         const actor = actorName && hot.cast[actorName] ? { name: actorName, cast: hot.cast[actorName] } : pickActor(hot, cue);
         const termsAll = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden });
         const hardOnly = { hidden: [], hard: termsAll.hard };
@@ -5178,7 +5764,22 @@ const __ad_modules = {
             if (mask) lines.push(`【${actor.name}此刻端着的架子】${mask}`);
         }
 
-        if (cueText && stripPunctuation(cueText).length > 0) lines.push(`【本轮镜头】${cueText}`);
+        // The cue is rendered inside the four-slot stage block below; do not inject
+        // a second, unstructured cue line.
+        const stageSource = actorStageSource(hot, actor, currentNode);
+        const stageNode = currentNode || stageSource.current;
+        const fateSource = stageSource.fateSource;
+        const derivedVibe = vibe || fateSource?.fateRoll?.vibe || '';
+        const derivedKind = kind || fateSource?.fateRoll?.kind || '';
+        const derivedRole = relRole || actor?.cast?.relRole || 'peer_ally';
+        const derivedBoundary = romanceBoundary || (tastePolicy?.pureLoveMode ? 'pure_love' : '');
+        const doneWhenRaw = doneWhen !== null && doneWhen !== undefined ? doneWhen : stageNode?.doneWhen;
+        const doneWhenText = doneWhenRaw && typeof doneWhenRaw === 'string' ? scrubWithTerms(doneWhenRaw, termsAll) : '';
+        const stageLines = buildActorStageBlock({
+            actor, hot, tastePolicy, cueText, vibe: derivedVibe, relRole: derivedRole, kind: derivedKind,
+            romanceBoundary: derivedBoundary, currentNode: stageNode, doneWhen: doneWhenRaw,
+            doneWhenMet: doneWhenMet === null || doneWhenMet === undefined ? null : doneWhenMet, doneWhenText,
+        });
 
         // Positive, concrete stylePref rules only (max two). Likes/dislikes are
         // never injected here; dislikes were added to the scrub terms above.
@@ -5194,18 +5795,7 @@ const __ad_modules = {
         }
         if (safeStyleRules.length) lines.push(`【文风偏好（正向）】${safeStyleRules.join('；')}`);
 
-        // The compiled policy changes staging without exposing raw preference text.
-        if (tastePolicy?.pureLoveMode) {
-            const bits = [];
-            if (tastePolicy.allowActiveSteal) bits.push('竞争关系里让主角保持主动选择、主动推进权');
-            lines.push(`【互动边界】本次交互围绕差事立场与护短拌嘴展开，其他角色可充分参与冲突、合作、助攻与乌龙；感情线只留在主角与当前对象之间。${bits.length ? bits.join('；') + '。' : ''}`);
-        } else if (tastePolicy?.forbiddenThirdParty || tastePolicy?.allowActiveSteal) {
-            const bits = [];
-            if (tastePolicy.allowActiveSteal) bits.push('竞争关系里让主角保持主动选择、主动推进权，可以主动介入/截胡');
-            if (tastePolicy.forbiddenThirdParty) bits.push('不把主角写成被绿、苦主或被动戴绿帽的一方');
-            lines.push(`【关系站位】${bits.join('；')}。不要写成旁观受害者。`);
-        }
-        if (tastePolicy?.oneOnOne && !tastePolicy.pureLoveMode && !tastePolicy.allowActiveSteal) lines.push('【关系焦点】张力集中在既定一对一关系，不引入无关第三者抢戏。');
+        // All taste/cue staging is carried by the four-slot stage block below.
         if (tastePolicy?.preferSlowBurn) lines.push('【节奏】偏慢热：先试探、拉扯、克制，再越过边界；不要跳关。');
 
         const bag = baguNote ? scrubWithTerms(baguNote, { hidden: [], hard: termsAll.hard }) : '';
@@ -5230,9 +5820,12 @@ const __ad_modules = {
 
         if (shortInput || autoRound) lines.push(`【本轮托管】${SHORT_INPUT_AUTH}`);
 
-        // Any accidental unsafe fragment in fixed text is also scrubbed.
-        if (!lines.length) return '';
-        return scrubWithTerms(lines.join('\n'), termsAll);
+        // Any accidental unsafe fragment in fixed text is also scrubbed. The
+        // four-slot stage block is built from trusted policy fields and an already
+        // sanitized cue, so it is appended after the scrub to avoid removing
+        // permitted positive prose such as "信息盲区".
+        const scrubbed = lines.length ? scrubWithTerms(lines.join('\n'), termsAll) : '';
+        return [scrubbed, stageLines.join('\n')].filter(Boolean).join('\n');
     }
 
     function isActorPromptClean(prompt, { hot = null, settings = {}, futureQueue = [], dislikes = [] } = {}) {
@@ -6522,6 +7115,7 @@ const __ad_modules = {
     - L1 恰好四幕，每幕一个不可逆目标；第二幕必须让角色“破防”或让关系越过边界；第四幕按筹码、关系与选择结算。L2 只写当前第一幕的 2~3 个节点，严禁展开后面各幕细节。
     - 输出必须紧凑：storyBible.summary <=260字；coreRules <=8条；worldFacts <=8条；hooks <=6条；relationMap/authorNotes <=160字。voice 只写在 cast[角色名].voice，不要在 storyBible 里重复输出 voices。
     - cast 只保留当前 focus 的核心角色：castFocus=solo 时只输出原卡核心角色本身（不要把母亲/姐妹/伴侣/追求者/路人写入 cast）；ensemble 时只输出原卡的核心角色，最多 coreCastCount 个。其他人物写进 relationMap/worldFacts，不要为每个 NPC 输出 cast 或 voice。
+    - cast 条目可带可选 relRole（peer_ally|elder_authority|partner_existing|rival_outsider，缺省 peer_ally）；按原卡/世界书的关系位置判断，不要把所有角色默认写成同辈。
     - 输出必须是可被 JSON.parse 直接解析的完整对象；宁可省略次要细节，也不能在中途截断。路线图节点保持精简：past/current 只保留必要节点，forecast 3~8 个，node.spoiler <=50字。
     - 每个核心角色必须有四项 voice（每项<=80字），且 voice 只属于这个角色，不能互换。truth 可以负向，也可以正向；gate 尽量对齐 L1/L2 的真实事件。
     - secrets 写 2~4 条仅编剧可见的幕后真相/底牌；严禁写进 choices/queue/offscreen。
@@ -6530,10 +7124,10 @@ const __ad_modules = {
     - castFocus=solo 时，禁止设置情敌/第三者/无关反派；world 类事件尽量少给，改给 solo/bond/daily 的二人高浓度事件。
     - arc.customFit 是「口味 × 原卡」定制：把后面 prompt 给出的全局/当前卡画像与喜好，翻译成当前卡允许的势力、规则、道具与人物反差；不得违背 authorIntent 或强改题材底色，必须保留 surpriseSlot（约 20%~30% 意外留白）。若没有画像，也要给出贴合原卡的保底 customFit。locked 初始为 false。
     - 画像、喜好、feedback 与 dislikes 只供后台，绝不可写进 choices 或 offscreen。
-    - 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点以 fromNodeIds 数组表达 DAG（多线交汇可多亲，order 拓扑递增）；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 3~8 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。可输出紧凑 crossLinks：[{"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}]；两端必须存在于 roadmap.nodes、fromId 的 order 必须小于 toId（保持拓扑防环），最多 16 条。
+    - 路线图必须从原卡/世界书/已有游玩记录中真实提取：main + 每个核心角色各一条线；节点以 fromNodeIds 数组表达 DAG（多线交汇可多亲，order 拓扑递增）；每个角色至少一个节点；有聊天记录时要把已发生事实标 past，再给 3~8 个 forecast。绝不要凭空造过去事实。storyBible/cast 中的角色名必须与 roadmap 的角色线一致。为 current 与关键 forecast 节点提供可选 doneWhen（<=60字，达成条件；未满足时演员只铺垫/试探，满足时放开到可达成节点）。可输出紧凑 crossLinks：[{"id":"x1","fromId":"节点id","toId":"节点id","kind":"cross","label":"短标签"}]；两端必须存在于 roadmap.nodes、fromId 的 order 必须小于 toId（保持拓扑防环），最多 16 条。
     ${JSON_ONLY}
     输出格式：
-    {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":""},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":""}],"crossLinks":[]}}`;
+    {"storyBible":{"authorIntent":{"premise":"","tone":"","hookSeeds":[],"locked":false},"summary":"","coreRules":[""],"worldFacts":[""],"hooks":[""],"relationMap":"","authorNotes":""},"arc":{"l0":"","endgame":"","doom":10,"act":1,"secrets":[""],"l1":[{"id":"a1","act":1,"goal":"","done":false,"locked":false,"stale":false}],"l2":[{"id":"n1","text":"","done":false,"locked":false}],"customFit":{"tropeBlend":"","pacingStyle":"","castAngle":"","surpriseSlot":"","locked":false}},"cast":{"角色名":{"rel":"guarded","relRole":"peer_ally","aff":20,"guard":85,"gate":"","gateMet":false,"voice":{"speech":"","coreDrive":"","taboo":"","contrast":""},"flaw":"","crack":0,"truth":"","actorMask":"","vibe":"","memo":[],"aspects":[]}},"threads":[{"id":"t1","act":1,"stage":"plant","ttl":3,"note":""}],"choices":[],"pendingCheck":null,"offscreen":"","firstEvents":[],"roadmap":{"lines":[{"id":"main","type":"main","label":"主线","color":"#e2a856"},{"id":"char:角色名","type":"char","label":"角色名","color":"#7aa8e8"}],"nodes":[{"id":"st1","order":1,"title":"故事起点","spoiler":"","status":"current","lineIds":["main"],"origin":"extract","fromNodeIds":[],"locked":false,"stale":false,"branchSeed":"","triggerHint":"","doneWhen":""}],"crossLinks":[]}}`;
     
     const COMBINED_SYSTEM = `你是 AutoDirector 的剧情规划员。主 API 负责正文演出，你负责根据已发生事实规划下一步剧情并更新状态。${JSON_ONLY}
     
@@ -7783,390 +8377,6 @@ const __ad_modules = {
     exports.BAGU_NOTES = BAGU_NOTES;
     exports.BAGU_THRESHOLDS = BAGU_THRESHOLDS;
     exports.BAGU_PATTERNS = BAGU_PATTERNS;
-  },
-  "fate.js": function(module, exports, __require) {
-    "use strict";
-    /**
-     * AutoDirector fate dice — pure JS, deterministic RNG friendly.
-     *
-     * A character line has at most one "pending" downstream pivot. When a line
-     * enters a pivot node, two compact dice choose (span, direction, collision
-     * kind). The result lives on the pivot node as `fateRoll`; the selected target
-     * node gets `isPivot: true` and, for cross-line results, placeholder lineIds
-     * and a crossLink. No LLM call is made here.
-     */
-    const { normalizeRoadmap, cleanString } = __require("schema.js");
-
-    const FATE_MODE_LABELS = Object.freeze({
-        left: '左邻泳道',
-        main: '并入主线',
-        solo: '独线深化',
-        right: '右邻泳道',
-        chaos: '全图盲抽',
-        solo_self: '自身旧账',
-        solo_contrast: '性格反差',
-    });
-    const FATE_KIND_LABELS = Object.freeze({
-        conflict: '正面冲突',
-        merge: '被迫合流',
-        expose: '撞破底牌',
-        ripple: '余波反噬',
-    });
-    const CROSS_MODES = new Set(['left', 'main', 'right', 'chaos']);
-
-    function isCrossFateMode(mode) {
-        return CROSS_MODES.has(mode);
-    }
-
-    function fateModeLabel(mode) {
-        return FATE_MODE_LABELS[mode] || '独线深化';
-    }
-
-    function fateKindLabel(kind) {
-        return FATE_KIND_LABELS[kind] || '未知碰撞';
-    }
-
-    function clampRng(v) {
-        return Math.min(0.999999, Math.max(0, Number(v) || 0));
-    }
-
-    function weightedPick(rng, entries) {
-        const total = entries.reduce((sum, [, w]) => sum + w, 0);
-        let roll = clampRng(rng()) * total;
-        for (const [value, weight] of entries) {
-            roll -= weight;
-            if (roll < 0) return value;
-        }
-        return entries[entries.length - 1][0];
-    }
-
-    function fateCharLines(roadmap) {
-        const rm = roadmap && typeof roadmap === 'object' ? roadmap : {};
-        return (Array.isArray(rm.lines) ? rm.lines : []).filter((l) => l?.type === 'char');
-    }
-
-    function fateLineIdForSource(roadmap, node) {
-        if (!node) return '';
-        const charLines = fateCharLines(roadmap);
-        const ids = new Set(charLines.map((l) => l.id));
-        return (node.lineIds || []).find((id) => ids.has(id)) || '';
-    }
-
-    function fateLineNodes(roadmap, lineId) {
-        if (!lineId) return [];
-        return (roadmap?.nodes || []).filter((n) => (n.lineIds || []).includes(lineId))
-            .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
-    }
-
-    function fateLineLabel(roadmap, lineId) {
-        if (lineId === 'main') return '主线';
-        return (roadmap?.lines || []).find((l) => l.id === lineId)?.label || cleanString(lineId || '', 24, '') || '未知线';
-    }
-
-    /**
-     * Count `span` stations forward on the source character line; locked stations
-     * are skipped until an unlocked forecast station is found. Returns null when
-     * the horizon is too short (caller shows "待延伸").
-     */
-    function findFateTargetNode(roadmap, source, span) {
-        if (!source) return null;
-        const lineId = fateLineIdForSource(roadmap, source);
-        if (!lineId) return null;
-        const downstream = fateLineNodes(roadmap, lineId).filter((n) => n.order > source.order);
-        let index = Math.max(0, (Number(span) || 1) - 1);
-        while (index < downstream.length) {
-            const node = downstream[index];
-            if (node.status === 'forecast' && !node.locked) return node;
-            index++;
-        }
-        return null;
-    }
-
-    function fatePendingForLine(roadmap, lineId) {
-        const nodes = fateLineNodes(roadmap, lineId);
-        for (const source of nodes) {
-            if (!source.fateRoll) continue;
-            const target = findFateTargetNode(roadmap, source, source.fateRoll.span);
-            if (!target) return { pending: true, extension: true, sourceId: source.id };
-            if (target.status === 'forecast') return { pending: true, extension: false, sourceId: source.id, targetNodeId: target.id };
-        }
-        return { pending: false, extension: false };
-    }
-
-    function rollFateSpan(rng, storyTone = 'auto') {
-        const weights = {
-            daily: [[1, 1], [2, 1], [3, 2], [4, 2]],
-            twist: [[1, 1], [2, 2], [3, 2], [4, 1]],
-            chaos: [[1, 2], [2, 2], [3, 1], [4, 1]],
-            auto: [[1, 1], [2, 1], [3, 1], [4, 1]],
-        }[storyTone] || [[1, 1], [2, 1], [3, 1], [4, 1]];
-        return weightedPick(rng, weights);
-    }
-
-    function rollFateD6(rng, weights = null) {
-        const w = { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, ...(weights || {}) };
-        return weightedPick(rng, [1, 2, 3, 4, 5, 6].map((n) => [n, Math.max(0, Number(w[n]) || 0)]));
-    }
-
-    function rollFateKind(rng) {
-        return weightedPick(rng, [['conflict', 1], ['merge', 1], ['expose', 1], ['ripple', 1]]);
-    }
-
-    function lastCrossOrderForLine(roadmap, currentNodeId, currentLineId, otherLineId) {
-        let last = 0;
-        const currentIds = new Set(fateLineNodes(roadmap, currentLineId).map((n) => n.id));
-        const otherIds = new Set(fateLineNodes(roadmap, otherLineId).map((n) => n.id));
-        for (const n of roadmap?.nodes || []) {
-            if (currentIds.has(n.id) && n.fateRoll?.targetLineId === otherLineId) last = Math.max(last, Number(n.order) || 0);
-        }
-        for (const link of roadmap?.crossLinks || []) {
-            if ((currentIds.has(link.fromId) && otherIds.has(link.toId)) || (currentIds.has(link.toId) && otherIds.has(link.fromId))) {
-                const a = roadmap.nodes.find((n) => n.id === link.fromId);
-                const b = roadmap.nodes.find((n) => n.id === link.toId);
-                last = Math.max(last, Number(a?.order) || 0, Number(b?.order) || 0);
-            }
-        }
-        return last;
-    }
-
-    function leastRecentOtherLine(roadmap, lineId) {
-        const others = fateCharLines(roadmap).filter((l) => l.id !== lineId);
-        if (!others.length) return '';
-        let best = others[0];
-        let bestOrder = lastCrossOrderForLine(roadmap, null, lineId, best.id);
-        for (const line of others.slice(1)) {
-            const order = lastCrossOrderForLine(roadmap, null, lineId, line.id);
-            if (order < bestOrder) {
-                best = line;
-                bestOrder = order;
-            }
-        }
-        return best.id;
-    }
-
-    function d6WeightsForHistory(roadmap, lineId, sourceOrder) {
-        const history = fateLineNodes(roadmap, lineId).filter((n) => n.fateRoll && n.order < sourceOrder)
-            .sort((a, b) => a.order - b.order);
-        const lastTwo = history.slice(-2);
-        if (lastTwo.length < 2) return null;
-        const modes = lastTwo.map((n) => n.fateRoll.mode);
-        if (modes.every((m) => isCrossFateMode(m))) return { 3: 2, 4: 2 }; // 2 consecutive crossovers -> boost solo
-        if (modes.every((m) => !isCrossFateMode(m))) return { 1: 2, 2: 2, 5: 2, 6: 2 }; // 2 consecutive solos -> boost cross
-        return null;
-    }
-
-    function resolveDirection(roadmap, source, d6, trueSolo) {
-        const lineId = fateLineIdForSource(roadmap, source);
-        const charLines = fateCharLines(roadmap);
-        const index = charLines.findIndex((l) => l.id === lineId);
-        if (trueSolo) {
-            if (d6 === 1 || d6 === 2) return { mode: 'main', targetLineId: 'main' };
-            if (d6 === 5) return { mode: 'solo_self', targetLineId: '' };
-            if (d6 === 6) return { mode: 'solo_contrast', targetLineId: '' };
-            return { mode: 'solo', targetLineId: '' };
-        }
-        if (d6 === 1) return { mode: 'left', targetLineId: index > 0 ? charLines[index - 1].id : 'main' };
-        if (d6 === 2) return { mode: 'main', targetLineId: 'main' };
-        if (d6 === 5) {
-            if (charLines.length > 1) return { mode: 'right', targetLineId: charLines[(index + 1) % charLines.length].id };
-            return { mode: 'main', targetLineId: 'main' };
-        }
-        if (d6 === 6) {
-            const targetLineId = leastRecentOtherLine(roadmap, lineId);
-            return targetLineId ? { mode: 'chaos', targetLineId } : { mode: 'main', targetLineId: 'main' };
-        }
-        return { mode: 'solo', targetLineId: '' };
-    }
-
-    function ensureFateCrossLink(rm, source, pureLove) {
-        const fr = source.fateRoll;
-        if (!fr || !isCrossFateMode(fr.mode) || !fr.targetLineId) return rm;
-        const target = findFateTargetNode(rm, source, fr.span);
-        if (!target) return rm;
-        const sourceLine = fateLineIdForSource(rm, source);
-        if (!fr.targetLineId || fr.targetLineId === sourceLine) return rm;
-        const nodes = rm.nodes.map((n) => {
-            if (n.id !== target.id) return n;
-            const lineIds = [...new Set([...(n.lineIds || []), fr.targetLineId])];
-            return { ...n, isPivot: true, origin: 'fate_dice', lineIds };
-        });
-        let next = normalizeRoadmap({ ...rm, nodes });
-        const linkId = `fd_${source.id}`;
-        if (next.crossLinks.some((l) => l.id === linkId || l.id.startsWith(`${linkId}_`))) return next;
-        const targetLineNodes = fateLineNodes(next, fr.targetLineId).filter((n) => n.id !== target.id);
-        if (!targetLineNodes.length) return next;
-        const peer = [...targetLineNodes].sort((a, b) => {
-            const da = Math.abs((Number(a.order) || 0) - (Number(target.order) || 0));
-            const db = Math.abs((Number(b.order) || 0) - (Number(target.order) || 0));
-            return da - db || (Number(a.order) || 0) - (Number(b.order) || 0);
-        })[0];
-        const fromId = peer.order < target.order ? peer.id : target.id;
-        const toId = peer.order < target.order ? target.id : peer.id;
-        const label = `命运骰 · 跨度${fr.span} · ${fateKindLabel(fr.kind)} × ${fateLineLabel(next, fr.targetLineId)}`;
-        const link = {
-            id: linkId, fromId, toId, kind: fr.kind || 'ripple', label,
-            boundary: pureLove ? 'pure_love' : '',
-        };
-        next = normalizeRoadmap({ ...next, crossLinks: [...next.crossLinks, link] });
-        return next;
-    }
-
-    function applyFateTargets(rm, pureLove) {
-        let next = rm;
-        for (const source of rm.nodes.filter((n) => n.fateRoll)) {
-            next = ensureFateCrossLink(next, next.nodes.find((n) => n.id === source.id) || source, pureLove);
-        }
-        return next;
-    }
-
-    function rollForNode(rmInput, nodeId, opts = {}) {
-        let rm = normalizeRoadmap(rmInput);
-        const source = rm.nodes.find((n) => n.id === nodeId);
-        if (!source) return { ok: false, roadmap: rm, reason: 'missing-node' };
-        const lineId = fateLineIdForSource(rm, source);
-        if (!lineId) return { ok: false, roadmap: rm, reason: 'missing-char-line' };
-        const storyTone = ['daily', 'twist', 'chaos', 'auto'].includes(opts.storyTone) ? opts.storyTone : 'auto';
-        const trueSolo = !!opts.trueSolo;
-        const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
-        const weights = d6WeightsForHistory(rm, lineId, source.order);
-        const span = rollFateSpan(rng, storyTone);
-        const d6 = rollFateD6(rng, weights);
-        const direction = resolveDirection(rm, source, d6, trueSolo);
-        const kind = direction.targetLineId && isCrossFateMode(direction.mode) ? rollFateKind(rng) : '';
-        const fateRoll = { span, d6, mode: direction.mode, targetLineId: direction.targetLineId || '', kind };
-        const nodes = rm.nodes.map((n) => (n.id === source.id ? { ...n, isPivot: true, fateRoll } : n));
-        let next = normalizeRoadmap({ ...rm, nodes });
-        const target = findFateTargetNode(next, next.nodes.find((n) => n.id === source.id), span);
-        if (target) {
-            const targetNodes = next.nodes.map((n) => (n.id === target.id ? {
-                ...n, isPivot: true,
-                ...(direction.targetLineId && isCrossFateMode(direction.mode) ? { origin: 'fate_dice' } : {}),
-            } : n));
-            next = normalizeRoadmap({ ...next, nodes: targetNodes });
-            next = ensureFateCrossLink(next, next.nodes.find((n) => n.id === source.id), !!opts.pureLove);
-        }
-        return { ok: true, roadmap: next, roll: fateRoll, targetNodeId: target?.id || null, lineId };
-    }
-
-    function rollFateForNode(roadmap, nodeId, opts = {}) {
-        return rollForNode(roadmap, nodeId, opts);
-    }
-
-    function startPivotForLine(rm, lineId) {
-        const nodes = fateLineNodes(rm, lineId);
-        return [...nodes].reverse().find((n) => n.status === 'current')
-            || [...nodes].reverse().find((n) => n.status === 'past')
-            || nodes.find((n) => n.status === 'forecast')
-            || null;
-    }
-
-    /**
-     * Reconcile and advance fate dice. `initial` pre-rolls one starting pivot per
-     * expanded character line. Otherwise only a current/past pivot with no pending
-     * downstream target rolls. Never rolls more than one pending target per line.
-     */
-    function advanceFateDice(roadmap, opts = {}) {
-        let rm = normalizeRoadmap(roadmap);
-        const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
-        const pureLove = !!opts.pureLove;
-        const trueSolo = !!opts.trueSolo;
-        const rolled = [];
-        let changed = false;
-        const beforeReconcile = JSON.stringify(rm);
-        rm = applyFateTargets(rm, pureLove);
-        if (JSON.stringify(rm) !== beforeReconcile) changed = true;
-        for (const line of fateCharLines(rm)) {
-            const pending = fatePendingForLine(rm, line.id);
-            if (pending.pending) continue;
-            let pivot = [...fateLineNodes(rm, line.id)]
-                .filter((n) => n.isPivot && (n.status === 'current' || n.status === 'past') && !n.fateRoll)
-                .sort((a, b) => b.order - a.order)[0] || null;
-            if (!pivot && opts.initial && !fateLineNodes(rm, line.id).some((n) => n.fateRoll)) {
-                pivot = startPivotForLine(rm, line.id);
-            }
-            if (!pivot) continue;
-            if (!pivot.isPivot) {
-                rm = normalizeRoadmap({ ...rm, nodes: rm.nodes.map((n) => (n.id === pivot.id ? { ...n, isPivot: true } : n)) });
-            }
-            const res = rollForNode(rm, pivot.id, { ...opts, rng, pureLove, trueSolo });
-            if (res.ok) {
-                rm = res.roadmap;
-                changed = true;
-                rolled.push({ nodeId: pivot.id, lineId: line.id, roll: res.roll, targetNodeId: res.targetNodeId });
-            }
-        }
-        return { roadmap: rm, changed, rolled };
-    }
-
-    function markDownstreamStale(rm, sourceId, reason, extraIds = []) {
-        const nodes = rm.nodes;
-        const byId = new Map(nodes.map((n) => [n.id, n]));
-        const forward = new Map(nodes.map((n) => [n.id, new Set()]));
-        for (const n of nodes) for (const fromId of n.fromNodeIds || []) {
-            if (forward.has(fromId) && byId.has(n.id)) forward.get(fromId).add(n.id);
-        }
-        for (const link of rm.crossLinks || []) {
-            if (forward.has(link.fromId) && byId.has(link.toId)) forward.get(link.fromId).add(link.toId);
-        }
-        const queue = [sourceId];
-        const seen = new Set([sourceId]);
-        while (queue.length) {
-            const id = queue.shift();
-            for (const next of forward.get(id) || []) {
-                if (seen.has(next)) continue;
-                seen.add(next);
-                queue.push(next);
-            }
-        }
-        for (const id of extraIds) if (id) seen.add(id);
-        const nextNodes = nodes.map((n) => {
-            if (!seen.has(n.id) || n.id === sourceId) return n;
-            if (n.status !== 'forecast' || n.locked) return n;
-            return { ...n, stale: true, rippleReason: reason };
-        });
-        return normalizeRoadmap({ ...rm, nodes: nextNodes });
-    }
-
-    function rerollFateForNode(roadmap, nodeId, opts = {}) {
-        let rm = normalizeRoadmap(roadmap);
-        const source = rm.nodes.find((n) => n.id === nodeId);
-        if (!source || !source.fateRoll) return { ok: false, roadmap: rm, reason: 'no-fate-roll' };
-        const oldTarget = findFateTargetNode(rm, source, source.fateRoll.span);
-        const oldCross = rm.crossLinks.filter((l) => l.id === `fd_${nodeId}` || l.id.startsWith(`fd_${nodeId}_`));
-        // Remove this source's old fate crossLinks before placing the new result.
-        rm = normalizeRoadmap({ ...rm, crossLinks: rm.crossLinks.filter((l) => !(l.id === `fd_${nodeId}` || l.id.startsWith(`fd_${nodeId}_`))) });
-        const res = rollForNode(rm, nodeId, opts);
-        if (!res.ok) return res;
-        let next = markDownstreamStale(res.roadmap, nodeId, '命运骰已重骰', oldTarget && oldTarget.id !== res.targetNodeId ? [oldTarget.id] : []);
-        return { ok: true, roadmap: next, roll: res.roll, targetNodeId: res.targetNodeId, previousTargetNodeId: oldTarget?.id || null, replacedLinks: oldCross.length };
-    }
-
-    function fateRollSummary(roll, { targetLineLabel = '' } = {}) {
-        if (!roll) return '';
-        const direction = roll.mode === 'main' || roll.mode === 'solo_self' || roll.mode === 'solo_contrast' || roll.mode === 'solo'
-            ? fateModeLabel(roll.mode)
-            : `${fateModeLabel(roll.mode)}${targetLineLabel ? ` × ${targetLineLabel}` : ''}`;
-        return `命运骰 · 跨度${roll.span} · ${direction}${roll.kind ? ` · ${fateKindLabel(roll.kind)}` : ''}`;
-    }
-
-    exports.isCrossFateMode = isCrossFateMode;
-    exports.fateModeLabel = fateModeLabel;
-    exports.fateKindLabel = fateKindLabel;
-    exports.fateCharLines = fateCharLines;
-    exports.fateLineIdForSource = fateLineIdForSource;
-    exports.fateLineNodes = fateLineNodes;
-    exports.fateLineLabel = fateLineLabel;
-    exports.findFateTargetNode = findFateTargetNode;
-    exports.fatePendingForLine = fatePendingForLine;
-    exports.rollFateSpan = rollFateSpan;
-    exports.rollFateD6 = rollFateD6;
-    exports.rollFateKind = rollFateKind;
-    exports.rollFateForNode = rollFateForNode;
-    exports.advanceFateDice = advanceFateDice;
-    exports.rerollFateForNode = rerollFateForNode;
-    exports.fateRollSummary = fateRollSummary;
-    exports.FATE_MODE_LABELS = FATE_MODE_LABELS;
-    exports.FATE_KIND_LABELS = FATE_KIND_LABELS;
   },
   "lore.js": function(module, exports, __require) {
     "use strict";
@@ -10001,7 +10211,7 @@ const __ad_modules = {
     const adapter = __require("adapter.js");
     const { PREFERENCE_CATEGORIES, PREFERENCE_LABELS, PERSPECTIVE_LABELS } = __require("taste.js");
     const { DICE_DOMAIN_LABEL, outcomeLabel } = __require("dice.js");
-    const { fateKindLabel, fateModeLabel, fateRollSummary, findFateTargetNode, fateLineLabel } = __require("fate.js");
+    const { fateKindLabel, fateModeLabel, fateRollSummary, findFateTargetNode, fateLineLabel, vibeLabel } = __require("fate.js");
 
     const ACT_LABELS = ['第一幕', '第二幕', '第三幕', '第四幕'];
     const CAT_LABELS = { main: '主线', bond: '羁绊', world: '外部', daily: '日常', solo: '单人', cross: '交汇' };
@@ -10489,6 +10699,8 @@ const __ad_modules = {
             const kindChips = fr.kind
                 ? ['conflict', 'merge', 'expose', 'ripple'].map((k) => `<span class="ad-fate-kind ${k === fr.kind ? 'ad-is-on' : ''}">${esc(fateKindLabel(k))}</span>`).join('')
                 : '<span class="ad-fate-kind ad-is-muted">独线行进</span>';
+            const vibeLabels = { warm_daily: '温和日常', banter_tension: '试探拉扯', pressure_clash: '压迫碰撞', bold_escalate: '大胆升级' };
+            const vibeChips = ['warm_daily', 'banter_tension', 'pressure_clash', 'bold_escalate'].map((v) => `<span class="ad-fate-kind ad-fate-vibe ${v === fr.vibe ? 'ad-is-on' : ''}">${esc(vibeLabels[v])}</span>`).join('');
             return `<div class="ad-fate-panel">
                 <div class="ad-fate-head">
                     <span class="ad-fate-title">命运骰</span>
@@ -10497,6 +10709,7 @@ const __ad_modules = {
                 </div>
                 <div class="ad-fate-row"><span class="ad-fate-label">跨度</span><span class="ad-fate-track">${spanBars}</span><span class="ad-fate-value">${fr.span} 站</span></div>
                 <div class="ad-fate-row"><span class="ad-fate-label">方向</span><span class="ad-fate-track ad-fate-track-d6">${d6Bars}</span><span class="ad-fate-value">${esc(fateModeLabel(fr.mode))}</span></div>
+                <div class="ad-fate-row"><span class="ad-fate-label">走向</span><span class="ad-fate-kinds">${vibeChips}</span><span class="ad-fate-value">${esc(vibeLabel(fr.vibe))}</span></div>
                 <div class="ad-fate-row"><span class="ad-fate-label">碰撞</span><span class="ad-fate-kinds">${kindChips}</span></div>
                 <div class="ad-fate-next">${target ? `下一关键站：${esc(target.title)}` : '地平线不足，等待下一次路线延伸'}</div>
             </div>`;
@@ -10640,7 +10853,7 @@ const __ad_modules = {
                     ...downIds.map((d) => `<button type="button" class="ad-link-pill" data-ad-action="roadmap-jump" data-id="${esc(d.id)}">下游：${esc(d.title)}</button>`),
                 ].join('');
                 const staleDown = downIds.some((d) => d.status === 'forecast' && d.stale && !d.locked);
-                const fateAction = n.fateRoll ? `<button type="button" class="ad-mini" data-ad-action="reroll-fate-die" data-id="${esc(n.id)}">重骰命运骰</button>` : '';
+                const fateAction = n.fateRoll ? `<button type="button" class="ad-mini" data-ad-action="reroll-fate-die" data-id="${esc(n.id)}">重骰命运骰</button><button type="button" class="ad-mini" data-ad-action="reroll-vibe-die" data-id="${esc(n.id)}">重骰走向</button>` : '';
                 const actions = isPast
                     ? (isOpen && (staleDown || fateAction) ? `<div class="ad-rm-actions">${fateAction}${staleDown ? '<button type="button" class="ad-mini" data-ad-action="reroll-roadmap-downstream">联动重骰下游</button>' : ''}</div>` : '')
                     : `<div class="ad-rm-actions">
@@ -11085,6 +11298,7 @@ const __ad_modules = {
                     break;
                 case 'roadmap-reroll-node': this._run(c.rerollRoadmapStation(id)); break;
                 case 'reroll-fate-die': c.rerollFateDie(id); break;
+                case 'reroll-vibe-die': c.rerollVibeDie(id); break;
                 case 'roadmap-lock': c.toggleRoadmapNodeLock(id); break;
                 case 'roadmap-discuss': {
                     const node = this.view.hot.roadmap?.nodes?.find((n) => n.id === id);
@@ -11375,7 +11589,7 @@ const __ad_modules = {
     const { normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, isPlainObject, LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node, normalizeRoadmap, rerollRoadmapNode: rerollRoadmapNodePure, rerollRoadmapFuture: rerollRoadmapFuturePure, makeRoadmapUndo, undoRoadmap: undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes, applyRoadmapForecastPlan } = __require("schema.js");
     const { findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision, shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue, canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices, makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent } = __require("engine.js");
     const { buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory } = __require("lore.js");
-    const { advanceFateDice, rerollFateForNode } = __require("fate.js");
+    const { advanceFateDice, rerollFateForNode, rerollVibeForNode } = __require("fate.js");
     const { diagnoseBagu } = __require("bagu.js");
     const { formatBaiBaiContext, baiBaiComplete } = __require("baibai.js");
     const { drawFallbackChoices, drawTemplate } = __require("templates.js");
@@ -14026,6 +14240,7 @@ const __ad_modules = {
             return {
                 rng, storyTone: this.settings.storyTone,
                 trueSolo, pureLove: !!policy.pureLoveMode,
+                policy, cast: this.hot.cast || {},
             };
         }
     
@@ -14053,6 +14268,24 @@ const __ad_modules = {
             this.persistHot();
             this.emit();
             this.setStatus(`已重骰命运骰：跨度${result.roll.span} · 方向已更新，下游已标记待重推`, 'ok');
+            return true;
+        }
+    
+        rerollVibeDie(nodeId, { rng = Math.random } = {}) {
+            const node = this.hot.roadmap?.nodes?.find((n) => n.id === nodeId);
+            if (!node?.fateRoll) {
+                this.setStatus('这个站点当前没有可重骰的走向骰', 'warn');
+                return false;
+            }
+            const result = rerollVibeForNode(this.hot.roadmap, nodeId, this.fateOptions(rng));
+            if (!result.ok) {
+                this.setStatus('走向骰重骰失败，原结果已保留', 'warn');
+                return false;
+            }
+            this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
+            this.persistHot();
+            this.emit();
+            this.setStatus('已重骰走向骰，下游已标记待重推', 'ok');
             return true;
         }
     

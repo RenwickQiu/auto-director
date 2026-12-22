@@ -20,7 +20,7 @@ import {
 import {
     buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
 } from './lore.js';
-import { advanceFateDice, rerollFateForNode } from './fate.js';
+import { advanceFateDice, rerollFateForNode, rerollVibeForNode } from './fate.js';
 import { diagnoseBagu } from './bagu.js';
 import { formatBaiBaiContext, baiBaiComplete } from './baibai.js';
 import { drawFallbackChoices, drawTemplate } from './templates.js';
@@ -2687,6 +2687,7 @@ export class AutoDirectorApp {
         return {
             rng, storyTone: this.settings.storyTone,
             trueSolo, pureLove: !!policy.pureLoveMode,
+            policy, cast: this.hot.cast || {},
         };
     }
 
@@ -2714,6 +2715,24 @@ export class AutoDirectorApp {
         this.persistHot();
         this.emit();
         this.setStatus(`已重骰命运骰：跨度${result.roll.span} · 方向已更新，下游已标记待重推`, 'ok');
+        return true;
+    }
+
+    rerollVibeDie(nodeId, { rng = Math.random } = {}) {
+        const node = this.hot.roadmap?.nodes?.find((n) => n.id === nodeId);
+        if (!node?.fateRoll) {
+            this.setStatus('这个站点当前没有可重骰的走向骰', 'warn');
+            return false;
+        }
+        const result = rerollVibeForNode(this.hot.roadmap, nodeId, this.fateOptions(rng));
+        if (!result.ok) {
+            this.setStatus('走向骰重骰失败，原结果已保留', 'warn');
+            return false;
+        }
+        this.hot = this.fitHot({ ...this.hot, roadmap: result.roadmap });
+        this.persistHot();
+        this.emit();
+        this.setStatus('已重骰走向骰，下游已标记待重推', 'ok');
         return true;
     }
 

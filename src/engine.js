@@ -13,6 +13,7 @@ import {
 } from './schema.js';
 import { drawTemplate, drawFallbackChoices, templatesOf, BASE_WEIGHTS } from './templates.js';
 import { isPositiveStyleRule } from './taste.js';
+import { fateKindLabel, vibeLabel } from './fate.js';
 import {
     resolveCheck, detectRiskCheck, synthesizeAlwaysCheck, evaluateChance, isContinuationCommand,
     outcomeLabel, DICE_DOMAIN_LABEL, DICE_OUTCOME_DIRECTIVE,
@@ -141,6 +142,17 @@ function escapeRegex(s) {
     return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// Only explicit machine-facing names are scrubbed as "internal". Do not put
+// ordinary stage words (or taste tags) here: allowed positive permission prose
+// such as "信息盲区" / "私密越界张力" must survive sanitization.
+const INTERNAL_CUE_TERMS = [
+    'protagonist_victim', 'protagonist_passive', 'protagonist_active', 'allowActiveSteal',
+    'pureLoveMode', 'forbiddenThirdParty', 'oneOnOne', 'tastePolicy', 'fateRoll', 'vibeRoll',
+    'relRole', 'doneWhen', 'doneWhenMet', 'romanceBoundary', 'isPivot', 'targetLineId',
+    'crossLinks', 'ownerChars', 'traitAxis', 'linkTarget', 'openHarem', 'allowElderEscalate',
+    'exclusionTags', 'roadmapMeta',
+];
+
 /**
  * Hidden director data plus banned terms. `hard` entries may be as short as one
  * character (redlines / banned words); `hidden` entries are at least 2 chars.
@@ -176,6 +188,7 @@ export function collectSensitiveTerms(hotRaw, settingsRaw, { futureQueue = [], e
         const text = String(term ?? '');
         if (Array.from(text).length >= 2) hidden.add(text);
     }
+    for (const term of INTERNAL_CUE_TERMS) hidden.add(term);
     for (const r of settings.redlines) if (Array.from(r).length >= 1) hard.add(r);
     for (const w of settings.bannedWords) if (Array.from(w).length >= 1) hard.add(w);
     for (const term of extraHard || []) {
@@ -201,14 +214,102 @@ function scrubWithTerms(text, { hidden = [], hard = [] } = {}) {
     return out.replace(/…{2,}/g, '…').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-export function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [] } = {}) {
+export function sanitizeActorCue(text, { hot = null, settings = {}, futureQueue = [], extraHidden = [], tastePolicy = null } = {}) {
     if (!text) return '';
-    const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden });
+    const policyExclusions = Array.isArray(tastePolicy?.exclusionTags) ? tastePolicy.exclusionTags : [];
+    const terms = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden: [...extraHidden, ...policyExclusions] });
     return scrubWithTerms(text, terms).trim();
 }
 
 function stripPunctuation(s) {
     return String(s ?? '').replace(/[\s\p{P}\p{S}]/gu, '');
+}
+
+const REL_ROLE_LABELS = {
+    peer_ally: '同辈/亲近',
+    elder_authority: '长辈/上位',
+    partner_existing: '已有伴侣',
+    rival_outsider: '外部对手/第三方',
+};
+
+function actorStageSource(hot, actor, currentNodeOverride = null) {
+    const lineId = actor ? `char:${actor.name}` : '';
+    const nodes = (hot.roadmap?.nodes || []).filter((n) => lineId && (n.lineIds || []).includes(lineId))
+        .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+    const current = (currentNodeOverride && (currentNodeOverride.id || currentNodeOverride.title) ? currentNodeOverride : null)
+        || nodes.find((n) => n.status === 'current')
+        || [...nodes].reverse().find((n) => n.status === 'past')
+        || null;
+    const fateSource = (current?.fateRoll ? current : null)
+        || [...nodes].reverse().find((n) => n.fateRoll)
+        || null;
+    return { current, fateSource };
+}
+
+function buildActorStageBlock({
+    actor, hot, tastePolicy, cueText, vibe, relRole, kind, romanceBoundary, currentNode, doneWhen, doneWhenMet, doneWhenText,
+}) {
+    const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : {};
+    const pureLove = romanceBoundary === 'pure_love' || !!policy.pureLoveMode;
+    const allowSteal = !!(policy.allowActiveSteal && policy.victimPerspectiveExcluded);
+    const openHarem = !!policy.openHarem && !pureLove;
+    const role = relRole || actor?.cast?.relRole || 'peer_ally';
+    const roleLabel = REL_ROLE_LABELS[role] || REL_ROLE_LABELS.peer_ally;
+    const vibeText = vibe ? vibeLabel(vibe) : '';
+    const permission = [];
+    if (pureLove) {
+        permission.push('纯爱边界·允许跨线交锋但仅限非感情向：其他角色只参与冲突、合作、助攻、乌龙、旧账与利益博弈，感情线只留在主角与当前对象之间。');
+        if (allowSteal) permission.push('若出现竞争，由主角掌握主动与信息优势。');
+    } else if (allowSteal) {
+        permission.push('主动方锁定：允许主动截胡或越界推进，且对手处于信息盲区；主角保持主动选择与推进权，不写成被动旁观，也不由他人替主角决定。');
+    } else if (policy.allowActiveSteal) {
+        permission.push('主角保持主动选择与推进权。');
+    }
+    if (openHarem) permission.push('开放多线：允许姐妹/多线关系升级与共处，各角色保有立场、知情范围与张力。');
+    if (role === 'elder_authority') {
+        permission.push(policy.allowElderEscalate
+            ? '长辈/上位线已获准亲近升级，保持身份差与角色主动性。'
+            : '长辈/上位关系只走态度松口、交底、施压与试探，保持身份差与分寸。');
+    }
+    if (role === 'partner_existing' && !allowSteal && !openHarem) {
+        permission.push('已有伴侣关系只走信息差与立场碰撞，保持分寸。');
+    }
+    if (vibe === 'warm_daily') permission.push('当前走向为温和日常：以相处、轻量试探与关系温度为主，不抢跑结果。');
+    else if (vibe === 'banter_tension') permission.push('当前走向为试探拉扯：以口是心非、边界试探与立场碰撞为主，保持张力。');
+    else if (vibe === 'pressure_clash') permission.push('当前走向为压迫碰撞：以抓包危机、外部压力或变数逼近选择，不替玩家决定。');
+    else if (vibe === 'bold_escalate') {
+        if (pureLove) permission.push('当前走向为大胆升级：可写态度破防、助攻或底牌托付，亲密与感情线仍受纯爱边界约束。');
+        else if (role === 'elder_authority' && !policy.allowElderEscalate) permission.push('当前走向为大胆升级：可写态度松口、交底或立场破防，保持身份差与分寸。');
+        else permission.push('当前走向为大胆升级：允许态度破防或关系推进，但仍留玩家出手空间，不白给最终结果。');
+    }
+    if (!permission.length) permission.push('按当前局势自然推进，保持角色主动性与视距。');
+    if (kind) permission.push(`本轮碰撞性质：${fateKindLabel(kind)}。`);
+
+    const situation = [];
+    if (actor) situation.push(`镜头人物：${actor.name}`);
+    if (currentNode?.title) situation.push(`当前节点：${currentNode.title}`);
+    if (roleLabel) situation.push(`关系位置：${roleLabel}`);
+    if (vibeText) situation.push(`本轮走向：${vibeText}`);
+    if (cueText) situation.push(`本轮镜头：${cueText}`);
+    if (!situation.length) situation.push('局势不明，先观察再行动。');
+
+    const hasGoal = !!String(doneWhenText || '').trim() || doneWhen === true || doneWhen === false;
+    const goalMet = doneWhenMet === true || doneWhen === true
+        || (currentNode && (currentNode.doneWhenMet === true || currentNode.doneWhen === true || currentNode.done === true || currentNode.status === 'past'));
+    let stop;
+    if (hasGoal && !goalMet) {
+        stop = `【本轮止步】节点目标尚未达成${doneWhenText ? `（条件：${doneWhenText}）` : ''}：本轮只铺局势、试探、收集信息或推进半步，不直接完成节点目标，不替玩家完成关键动作。`;
+    } else if (hasGoal && goalMet) {
+        stop = `【本轮止步】关键触发条件已满足${doneWhenText ? `（条件：${doneWhenText}）` : ''}：可把局势推进到本节点能够达成的范围，但停在玩家仍能出手选择的位置，不替玩家做最后决定。`;
+    } else {
+        stop = '【本轮止步】按当前走向推进一拍，停在可接玩家下一步的位置；不连跳节点结果，不替玩家做决定。';
+    }
+    return [
+        `【当前局势】${situation.join('；')}。`,
+        `【剧情许可与视角锁】${permission.join(' ')}`,
+        stop,
+        '【边界】只驱动 NPC 与环境，不替玩家代打主角的台词、选择或决定；玩家尚未行动前不预设其动作，不总结玩家下一步。',
+    ];
 }
 
 /* ------------------------------------------------------------------ */
@@ -220,15 +321,21 @@ export function buildActorPrompt({
     cue = '', hot: hotRaw, settings: settingsRaw, actorName = null, futureQueue = [], baguNote = '',
     roll = null, shortInput = false, autoRound = false, intimateRest = false, rng = Math.random,
     stylePrefs = [], dislikes = [], tastePolicy = null,
+    vibe = null, relRole = null, kind = null, romanceBoundary = null, currentNode = null, doneWhen = null, doneWhenMet = null,
 } = {}) {
     const hot = normalizeHotState(hotRaw);
     const settings = normalizeSettings(settingsRaw || {});
+    const policyExclusions = Array.isArray(tastePolicy?.exclusionTags)
+        ? tastePolicy.exclusionTags.map((x) => String(x ?? '')).filter((x) => Array.from(x.trim()).length >= 2) : [];
     // Dislikes are director-only like redlines; include them in the scrub terms
     // so an accidental cue/voice fragment can never reveal them to the actor.
-    const extraHidden = (Array.isArray(dislikes) ? dislikes : [])
-        .map((d) => (typeof d === 'string' ? d : String(d?.rule ?? '')))
-        .filter((d) => Array.from(d.trim()).length >= 2);
-    const sanitizeCtx = { hot, settings, futureQueue, extraHidden };
+    const extraHidden = [...new Set([
+        ...(Array.isArray(dislikes) ? dislikes : [])
+            .map((d) => (typeof d === 'string' ? d : String(d?.rule ?? '')))
+            .filter((d) => Array.from(d.trim()).length >= 2),
+        ...policyExclusions,
+    ])];
+    const sanitizeCtx = { hot, settings, futureQueue, extraHidden, tastePolicy };
     const actor = actorName && hot.cast[actorName] ? { name: actorName, cast: hot.cast[actorName] } : pickActor(hot, cue);
     const termsAll = collectSensitiveTerms(hot, settings, { futureQueue, extraHidden });
     const hardOnly = { hidden: [], hard: termsAll.hard };
@@ -249,7 +356,22 @@ export function buildActorPrompt({
         if (mask) lines.push(`【${actor.name}此刻端着的架子】${mask}`);
     }
 
-    if (cueText && stripPunctuation(cueText).length > 0) lines.push(`【本轮镜头】${cueText}`);
+    // The cue is rendered inside the four-slot stage block below; do not inject
+    // a second, unstructured cue line.
+    const stageSource = actorStageSource(hot, actor, currentNode);
+    const stageNode = currentNode || stageSource.current;
+    const fateSource = stageSource.fateSource;
+    const derivedVibe = vibe || fateSource?.fateRoll?.vibe || '';
+    const derivedKind = kind || fateSource?.fateRoll?.kind || '';
+    const derivedRole = relRole || actor?.cast?.relRole || 'peer_ally';
+    const derivedBoundary = romanceBoundary || (tastePolicy?.pureLoveMode ? 'pure_love' : '');
+    const doneWhenRaw = doneWhen !== null && doneWhen !== undefined ? doneWhen : stageNode?.doneWhen;
+    const doneWhenText = doneWhenRaw && typeof doneWhenRaw === 'string' ? scrubWithTerms(doneWhenRaw, termsAll) : '';
+    const stageLines = buildActorStageBlock({
+        actor, hot, tastePolicy, cueText, vibe: derivedVibe, relRole: derivedRole, kind: derivedKind,
+        romanceBoundary: derivedBoundary, currentNode: stageNode, doneWhen: doneWhenRaw,
+        doneWhenMet: doneWhenMet === null || doneWhenMet === undefined ? null : doneWhenMet, doneWhenText,
+    });
 
     // Positive, concrete stylePref rules only (max two). Likes/dislikes are
     // never injected here; dislikes were added to the scrub terms above.
@@ -265,18 +387,7 @@ export function buildActorPrompt({
     }
     if (safeStyleRules.length) lines.push(`【文风偏好（正向）】${safeStyleRules.join('；')}`);
 
-    // The compiled policy changes staging without exposing raw preference text.
-    if (tastePolicy?.pureLoveMode) {
-        const bits = [];
-        if (tastePolicy.allowActiveSteal) bits.push('竞争关系里让主角保持主动选择、主动推进权');
-        lines.push(`【互动边界】本次交互围绕差事立场与护短拌嘴展开，其他角色可充分参与冲突、合作、助攻与乌龙；感情线只留在主角与当前对象之间。${bits.length ? bits.join('；') + '。' : ''}`);
-    } else if (tastePolicy?.forbiddenThirdParty || tastePolicy?.allowActiveSteal) {
-        const bits = [];
-        if (tastePolicy.allowActiveSteal) bits.push('竞争关系里让主角保持主动选择、主动推进权，可以主动介入/截胡');
-        if (tastePolicy.forbiddenThirdParty) bits.push('不把主角写成被绿、苦主或被动戴绿帽的一方');
-        lines.push(`【关系站位】${bits.join('；')}。不要写成旁观受害者。`);
-    }
-    if (tastePolicy?.oneOnOne && !tastePolicy.pureLoveMode && !tastePolicy.allowActiveSteal) lines.push('【关系焦点】张力集中在既定一对一关系，不引入无关第三者抢戏。');
+    // All taste/cue staging is carried by the four-slot stage block below.
     if (tastePolicy?.preferSlowBurn) lines.push('【节奏】偏慢热：先试探、拉扯、克制，再越过边界；不要跳关。');
 
     const bag = baguNote ? scrubWithTerms(baguNote, { hidden: [], hard: termsAll.hard }) : '';
@@ -301,9 +412,12 @@ export function buildActorPrompt({
 
     if (shortInput || autoRound) lines.push(`【本轮托管】${SHORT_INPUT_AUTH}`);
 
-    // Any accidental unsafe fragment in fixed text is also scrubbed.
-    if (!lines.length) return '';
-    return scrubWithTerms(lines.join('\n'), termsAll);
+    // Any accidental unsafe fragment in fixed text is also scrubbed. The
+    // four-slot stage block is built from trusted policy fields and an already
+    // sanitized cue, so it is appended after the scrub to avoid removing
+    // permitted positive prose such as "信息盲区".
+    const scrubbed = lines.length ? scrubWithTerms(lines.join('\n'), termsAll) : '';
+    return [scrubbed, stageLines.join('\n')].filter(Boolean).join('\n');
 }
 
 export function isActorPromptClean(prompt, { hot = null, settings = {}, futureQueue = [], dislikes = [] } = {}) {

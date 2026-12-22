@@ -7,7 +7,7 @@
  * node gets `isPivot: true` and, for cross-line results, placeholder lineIds
  * and a crossLink. No LLM call is made here.
  */
-import { normalizeRoadmap, cleanString } from './schema.js';
+import { normalizeRoadmap, cleanString, VIBE_MODES } from './schema.js';
 
 export const FATE_MODE_LABELS = Object.freeze({
     left: '左邻泳道',
@@ -24,6 +24,12 @@ export const FATE_KIND_LABELS = Object.freeze({
     expose: '撞破底牌',
     ripple: '余波反噬',
 });
+export const VIBE_LABELS = Object.freeze({
+    warm_daily: '温和日常',
+    banter_tension: '试探拉扯',
+    pressure_clash: '压迫碰撞',
+    bold_escalate: '大胆升级',
+});
 const CROSS_MODES = new Set(['left', 'main', 'right', 'chaos']);
 
 export function isCrossFateMode(mode) {
@@ -36,6 +42,10 @@ export function fateModeLabel(mode) {
 
 export function fateKindLabel(kind) {
     return FATE_KIND_LABELS[kind] || '未知碰撞';
+}
+
+export function vibeLabel(vibe) {
+    return VIBE_LABELS[vibe] || '未定';
 }
 
 function clampRng(v) {
@@ -122,6 +132,45 @@ export function rollFateD6(rng, weights = null) {
 
 export function rollFateKind(rng) {
     return weightedPick(rng, [['conflict', 1], ['merge', 1], ['expose', 1], ['ripple', 1]]);
+}
+
+function recentVibesFromCtx(ctx = {}) {
+    const listed = ctx.recentVibes || ctx.recent || ctx.vibes || ctx.history;
+    if (Array.isArray(listed)) return listed.filter(Boolean).slice(-2);
+    if (ctx.roadmap && ctx.lineId) {
+        return fateLineNodes(ctx.roadmap, ctx.lineId)
+            .filter((n) => n.fateRoll?.vibe)
+            .sort((a, b) => a.order - b.order).slice(-2).map((n) => n.fateRoll.vibe);
+    }
+    return [];
+}
+
+/**
+ * Universal 1d6 encounter vibe. High faces (5-6) two times in a row boost the
+ * next 1-2 faces so the table never becomes a permanent pressure loop.
+ * `bold_escalate` never grants intimate permission on its own: intimacy is
+ * gated by explicit policy flags, true crack state, and role whitelist.
+ */
+export function rollEncounterVibe(relRole = 'peer_ally', tastePolicy = {}, ctx = {}, rng = Math.random) {
+    const policy = tastePolicy && typeof tastePolicy === 'object' ? tastePolicy : {};
+    const recent = recentVibesFromCtx(ctx || {});
+    const highStreak = recent.length >= 2 && recent.every((v) => v === 'pressure_clash' || v === 'bold_escalate');
+    const weights = highStreak
+        ? { 1: 2, 2: 2, 3: 1, 4: 1, 5: 1, 6: 1 }
+        : { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1 };
+    const d6 = weightedPick(rng, [1, 2, 3, 4, 5, 6].map((n) => [n, weights[n]]));
+    let vibe = d6 <= 2 ? 'warm_daily' : d6 <= 4 ? 'banter_tension' : d6 === 5 ? 'pressure_clash' : 'bold_escalate';
+    if (vibe === 'bold_escalate') {
+        const pureLove = !!policy.pureLoveMode;
+        const elder = relRole === 'elder_authority';
+        const elderAllowed = !!policy.allowElderEscalate;
+        const openHarem = !!policy.openHarem;
+        const allowSteal = !!(policy.allowActiveSteal && policy.victimPerspectiveExcluded);
+        const explicitIntimate = !pureLove && (!elder || elderAllowed) && (openHarem || allowSteal || !!policy.preferIntimacy);
+        const crack = Number(ctx?.crack ?? ctx?.actorCrack ?? ctx?.targetCrack ?? 0) || 0;
+        if (explicitIntimate && crack < 1) vibe = 'banter_tension';
+    }
+    return vibe;
 }
 
 function lastCrossOrderForLine(roadmap, currentNodeId, currentLineId, otherLineId) {
@@ -240,12 +289,19 @@ function rollForNode(rmInput, nodeId, opts = {}) {
     const storyTone = ['daily', 'twist', 'chaos', 'auto'].includes(opts.storyTone) ? opts.storyTone : 'auto';
     const trueSolo = !!opts.trueSolo;
     const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+    const charName = lineId.startsWith('char:') ? lineId.slice(5) : '';
+    const castEntry = charName && opts.cast && typeof opts.cast === 'object' ? opts.cast[charName] : null;
+    const relRole = castEntry?.relRole || opts.relRole || 'peer_ally';
+    const policy = opts.policy && typeof opts.policy === 'object' ? opts.policy : {};
+    const recentVibes = fateLineNodes(rm, lineId).filter((n) => n.fateRoll?.vibe && n.order < source.order)
+        .sort((a, b) => a.order - b.order).slice(-2).map((n) => n.fateRoll.vibe);
     const weights = d6WeightsForHistory(rm, lineId, source.order);
     const span = rollFateSpan(rng, storyTone);
     const d6 = rollFateD6(rng, weights);
     const direction = resolveDirection(rm, source, d6, trueSolo);
     const kind = direction.targetLineId && isCrossFateMode(direction.mode) ? rollFateKind(rng) : '';
-    const fateRoll = { span, d6, mode: direction.mode, targetLineId: direction.targetLineId || '', kind };
+    const vibe = rollEncounterVibe(relRole, policy, { crack: Number(castEntry?.crack) || 0, recentVibes }, rng);
+    const fateRoll = { span, d6, mode: direction.mode, targetLineId: direction.targetLineId || '', kind, vibe };
     const nodes = rm.nodes.map((n) => (n.id === source.id ? { ...n, isPivot: true, fateRoll } : n));
     let next = normalizeRoadmap({ ...rm, nodes });
     const target = findFateTargetNode(next, next.nodes.find((n) => n.id === source.id), span);
@@ -351,6 +407,28 @@ export function rerollFateForNode(roadmap, nodeId, opts = {}) {
     if (!res.ok) return res;
     let next = markDownstreamStale(res.roadmap, nodeId, '命运骰已重骰', oldTarget && oldTarget.id !== res.targetNodeId ? [oldTarget.id] : []);
     return { ok: true, roadmap: next, roll: res.roll, targetNodeId: res.targetNodeId, previousTargetNodeId: oldTarget?.id || null, replacedLinks: oldCross.length };
+}
+
+export function rerollVibeForNode(roadmap, nodeId, opts = {}) {
+    let rm = normalizeRoadmap(roadmap);
+    const source = rm.nodes.find((n) => n.id === nodeId);
+    if (!source || !source.fateRoll) return { ok: false, roadmap: rm, reason: 'no-fate-roll' };
+    const lineId = fateLineIdForSource(rm, source);
+    if (!lineId) return { ok: false, roadmap: rm, reason: 'missing-char-line' };
+    const charName = lineId.startsWith('char:') ? lineId.slice(5) : '';
+    const castEntry = charName && opts.cast && typeof opts.cast === 'object' ? opts.cast[charName] : null;
+    const relRole = castEntry?.relRole || opts.relRole || 'peer_ally';
+    const policy = opts.policy && typeof opts.policy === 'object' ? opts.policy : {};
+    const recentVibes = fateLineNodes(rm, lineId).filter((n) => n.fateRoll?.vibe && n.order < source.order)
+        .sort((a, b) => a.order - b.order).slice(-2).map((n) => n.fateRoll.vibe);
+    const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+    const vibe = rollEncounterVibe(relRole, policy, { crack: Number(castEntry?.crack) || 0, recentVibes }, rng);
+    const next = normalizeRoadmap({
+        ...rm,
+        nodes: rm.nodes.map((n) => (n.id === nodeId ? { ...n, fateRoll: { ...n.fateRoll, vibe } } : n)),
+    });
+    const staled = markDownstreamStale(next, nodeId, '走向骰已重骰');
+    return { ok: true, roadmap: staled, roll: { ...next.nodes.find((n) => n.id === nodeId).fateRoll, vibe } };
 }
 
 export function fateRollSummary(roll, { targetLineLabel = '' } = {}) {

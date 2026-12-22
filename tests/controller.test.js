@@ -110,9 +110,13 @@ test('controller mock: deep read → route DAG → prepare/finalize → combined
 
     mock.chat.push({ is_user: true, is_system: false, mes: '我主动挡在她前面，试探她。', send_date: '3', extra: {}, swipe_id: 0, swipe_info: [{}] });
     app.prepareTurn('normal');
-    assert.match(mock.actorPrompt, /关系站位/);
-    assert.match(mock.actorPrompt, /主动介入\/截胡/);
-    assert.match(mock.actorPrompt, /不把主角写成被绿/);
+    assert.match(mock.actorPrompt, /【当前局势】/);
+    assert.match(mock.actorPrompt, /【剧情许可与视角锁】/);
+    assert.match(mock.actorPrompt, /【本轮止步】/);
+    assert.match(mock.actorPrompt, /【边界】/);
+    assert.match(mock.actorPrompt, /主动方锁定/);
+    assert.match(mock.actorPrompt, /信息盲区/);
+    assert.doesNotMatch(mock.actorPrompt, /主角被绿|protagonist_victim/);
 
     mock.chat.push({ is_user: false, is_system: false, mes: '林晚沉默了一拍，把钥匙串收进袖口。', send_date: '4', extra: {}, swipe_id: 0, swipe_info: [{}] });
     await app.finalizeMessage(mock.chat.length - 1, 'normal');
@@ -607,4 +611,11 @@ test('controller mock: rerolling a fate die replaces its cross link and marks do
     assert.notDeepEqual(after.fateRoll, before);
     assert.ok(app.hot.roadmap.crossLinks.some((l) => l.id === `fd_${source.id}`));
     assert.ok(app.hot.roadmap.nodes.some((n) => n.status === 'forecast' && n.stale === true), 'rerolled fate must stale its downstream');
+    const beforeVibe = after.fateRoll;
+    assert.equal(app.rerollVibeDie(source.id, { rng: () => (6 - 0.5) / 6 }), true);
+    const afterVibe = app.hot.roadmap.nodes.find((n) => n.id === source.id).fateRoll;
+    assert.equal(afterVibe.span, beforeVibe.span);
+    assert.equal(afterVibe.d6, beforeVibe.d6);
+    assert.equal(afterVibe.mode, beforeVibe.mode);
+    assert.notEqual(afterVibe.vibe, beforeVibe.vibe);
 });

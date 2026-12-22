@@ -29,7 +29,9 @@ export const THREAD_STAGES = ['plant', 'press', 'reveal'];
 export const EVENT_CATS = ['main', 'bond', 'world', 'daily', 'solo', 'cross'];
 export const FATE_ROLL_MODES = ['left', 'main', 'solo', 'right', 'chaos', 'solo_self', 'solo_contrast'];
 export const FATE_KINDS = ['conflict', 'merge', 'expose', 'ripple'];
-export const FATE_ROLL_FIELDS = ['span', 'd6', 'mode', 'targetLineId', 'kind'];
+export const VIBE_MODES = ['warm_daily', 'banter_tension', 'pressure_clash', 'bold_escalate'];
+export const REL_ROLES = ['peer_ally', 'elder_authority', 'partner_existing', 'rival_outsider'];
+export const FATE_ROLL_FIELDS = ['span', 'd6', 'mode', 'targetLineId', 'kind', 'vibe'];
 export const EVENT_TRAIT_AXES = ['coreDrive', 'flaw', 'contrast', 'tabooEdge', 'rel', 'memo', 'crossLine'];
 export const EVENT_INTENSITIES = ['low', 'mid', 'high'];
 export const DICE_DOMAINS = ['social', 'bond', 'escalate', 'external'];
@@ -384,6 +386,7 @@ export function normalizeCastEntry(name, raw) {
     const r = isPlainObject(raw) ? raw : {};
     return {
         rel: STAGES.includes(r.rel) ? r.rel : 'guarded',
+        relRole: REL_ROLES.includes(r.relRole) ? r.relRole : 'peer_ally',
         aff: clampInt(r.aff, 0, 100, 20),
         guard: clampInt(r.guard, 0, 100, 80),
         gate: cleanString(r.gate, 90, ''),
@@ -519,6 +522,7 @@ function normalizeFateRoll(raw) {
         mode,
         targetLineId: cleanString(raw.targetLineId, 32, ''),
         kind: FATE_KINDS.includes(raw.kind) ? raw.kind : '',
+        vibe: VIBE_MODES.includes(raw.vibe) ? raw.vibe : '',
     };
 }
 
@@ -552,6 +556,9 @@ function normalizeRoadmapNode(raw, index, lineIds) {
     if (raw.isPivot === true) node.isPivot = true;
     const fateRoll = normalizeFateRoll(raw.fateRoll);
     if (fateRoll) node.fateRoll = fateRoll;
+    const doneWhen = typeof raw.doneWhen === 'string' ? cleanString(raw.doneWhen, 80, '') : '';
+    if (doneWhen) node.doneWhen = doneWhen;
+    if (raw.doneWhenMet === true || raw.doneWhen === true || raw.done === true) node.doneWhenMet = true;
     return node;
 }
 
@@ -1456,7 +1463,7 @@ export function fitSnapshot(raw, budgetBytes = SNAPSHOT_BUDGET_BYTES) {
 
     // Tier 1 — shorten text aggressively without dropping lanes, cast, queue,
     // recent event cooldown, or roadmap topology.
-    castSqueeze(state, { voice: 4, mask: '', vibe: '', gate: 6, flaw: 5, truth: 6, memo: 0, aspects: 0 });
+    castSqueeze(state, { voice: 3, mask: '', vibe: '', gate: 6, flaw: 5, truth: 6, memo: 0, aspects: 0 });
     state.threads = state.threads.slice(0, 1).map((t) => ({ ...t, note: short(t.note, 8) }));
     state.queue = state.queue.slice(0, LIMITS.queue).map((c) => ({ ...c, cue: short(c.cue, 8) }));
     state.arc.l2 = state.arc.l2.slice(0, 2).map((n) => ({ ...n, text: short(n.text, 8) }));
