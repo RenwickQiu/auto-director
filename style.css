@@ -2901,7 +2901,7 @@ input.ad-input {
 .ad-rm-condition { margin:3px 0; font-size:11px; opacity:.75; }
 .ad-fate-vibe-badge { display:inline-flex; align-items:center; padding:1px 7px; border-radius:999px; border:1px solid rgba(122,168,232,.4); color:#bcd7ff; font-size:10px; white-space:nowrap; }
 
-.ad-rm-detail-label { margin: 0 0 4px; font-size: 10px; letter-spacing: .08em; opacity: .55; }
+.ad-rm-detail-label { grid-column: 1 / -1; margin: 0 0 2px; font-size: 10px; letter-spacing: .08em; opacity: .55; }
 
 /* Live story progress */
 .ad-story-progress { margin:8px 0 8px; padding:8px 10px; border:1px solid rgba(111,227,200,.22); border-radius:12px; background:linear-gradient(155deg, rgba(20,34,44,.72), rgba(10,17,26,.58)); }

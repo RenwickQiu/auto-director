@@ -7,7 +7,7 @@ import * as adapter from './adapter.js';
 import { createUI } from './ui.js';
 import {
     normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, isPlainObject,
-    LIMITS, ROADMAP_LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node,
+    LIMITS, ROADMAP_LIMITS, ROADMAP_PALETTE, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node,
     normalizeRoadmap, rerollRoadmapNode as rerollRoadmapNodePure, rerollRoadmapFuture as rerollRoadmapFuturePure,
     makeRoadmapUndo, undoRoadmap as undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes, applyRoadmapForecastPlan,
 } from './schema.js';
@@ -17,7 +17,7 @@ import {
     canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices,
     makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent,
     availableCastNames, isFocusSceneLocked, arbitrateDramaticBudget,
-    inferCoreCastSeedsFromWorld, mergeCastSeeds,
+    inferCoreCastSeedsFromWorld, mergeCastSeeds, buildLocalSmallPlotSeeds,
 } from './engine.js';
 import {
     buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory,
@@ -2178,11 +2178,11 @@ export class AutoDirectorApp {
         return true;
     }
 
-    reportDeepReadFailure(errorOrState, { fallbackApplied = false } = {}) {
+    reportDeepReadFailure(errorOrState, { fallbackApplied = false, localPlots = false } = {}) {
         const state = errorOrState?.label ? errorOrState : this.classifyApiFailure(errorOrState);
         this.apiError = { ...state, source: '生成路线图', at: Date.now() };
         this.status = {
-            text: `生成路线图失败：${state.label}${fallbackApplied ? '（已用本地兜底，但路线图未生成）' : ''}`,
+            text: `生成路线图失败：${state.label}${localPlots ? '；已用世界书随机小剧情兜底' : (fallbackApplied ? '（已用本地兜底，但路线图未生成）' : '')}`,
             kind: 'warn', at: Date.now(),
         };
         this.emit();
@@ -2409,7 +2409,12 @@ export class AutoDirectorApp {
                 const fallbackApplied = initial && this.isContext(ctx.chatId, ctx.floorId)
                     ? this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings, schedule: false })
                     : false;
-                this.reportDeepReadFailure(finalOut.error, { fallbackApplied });
+                let localPlots = false;
+                try {
+                    const localResult = this.applyLocalSmallPlots({ entries, count: 3, quiet: true, persist: true });
+                    localPlots = !!(localResult.ok && localResult.count > 0);
+                } catch { localPlots = false; }
+                this.reportDeepReadFailure(finalOut.error, { fallbackApplied, localPlots });
                 return false;
             }
             const parsed = parseSpineResponse(finalOut.result, {
@@ -3502,6 +3507,119 @@ export class AutoDirectorApp {
 
     replanOutline() {
         return this.runReplan({ changeDirection: false, reason: '重算大纲' });
+    }
+
+    /**
+     * Local small-plot generator (no API): worldbook -> random named characters
+     * -> likely small event -> attach under current node + link back to mainline.
+     */
+    applyLocalSmallPlots({ entries = [], count = 3, rng = Math.random, quiet = false, persist = true } = {}) {
+        if (!Array.isArray(entries) || !entries.length) return { ok: false, reason: 'no-worldbook' };
+        const settings = this.settings;
+        let cast = isPlainObject(this.hot.cast) ? this.hot.cast : {};
+        if (settings.castFocusMode !== 'solo') cast = mergeCastSeeds(cast, inferCoreCastSeedsFromWorld(entries));
+        const names = Object.keys(cast);
+        if (!names.length) return { ok: false, reason: 'no-cast' };
+        let rm = normalizeRoadmap(this.hot.roadmap || {});
+        if (!rm.nodes.length) {
+            const lines = [{ id: 'main', type: 'main', label: '主线', color: '#e2a856' }];
+            for (const name of names) {
+                if (lines.length >= ROADMAP_LIMITS.lines) break;
+                lines.push({ id: `char:${name}`, type: 'char', label: name, color: ROADMAP_PALETTE[lines.length % ROADMAP_PALETTE.length] });
+            }
+            const title = cleanString(this.cold.storyBible?.authorIntent?.premise || this.cold.storyBible?.summary || '当前剧情', 30, '当前剧情');
+            const spoiler = cleanString(this.cold.storyBible?.summary || this.cold.storyBible?.authorIntent?.premise || '从当前聊天记录继续。', 80, '从当前聊天记录继续。');
+            rm = normalizeRoadmap({
+                ...rm, lines,
+                nodes: [{
+                    id: 'root_local', order: 1, title, spoiler, status: 'current', lineIds: ['main'],
+                    origin: 'local_plot', fromNodeIds: [], locked: false, stale: false, branchSeed: '', triggerHint: '', doneWhen: '',
+                }],
+                crossLinks: rm.crossLinks || [],
+            });
+        } else {
+            rm = ensureCharacterRoutes(rm, names);
+        }
+        const current = rm.nodes.find((n) => n.status === 'current')
+            || rm.nodes.filter((n) => n.status === 'past').sort((a, b) => b.order - a.order)[0]
+            || rm.nodes[0];
+        if (!current) return { ok: false, reason: 'no-current' };
+        const plots = buildLocalSmallPlotSeeds({
+            entries, castNames: names, storyBible: this.cold.storyBible, count, rng,
+        });
+        if (!plots.length) return { ok: false, reason: 'no-plot' };
+        const lines = [...rm.lines];
+        for (const p of plots) {
+            if (lines.some((l) => l.id === p.lineId)) continue;
+            if (lines.length >= ROADMAP_LIMITS.lines) continue;
+            lines.push({ id: p.lineId, type: 'char', label: p.name, color: ROADMAP_PALETTE[lines.length % ROADMAP_PALETTE.length] });
+        }
+        const validPlots = plots.filter((p) => lines.some((l) => l.id === p.lineId));
+        if (!validPlots.length) return { ok: false, reason: 'no-line' };
+        const nextMain = rm.nodes.find((n) => n.order > current.order && (n.lineIds || []).includes('main') && n.status !== 'past') || null;
+        const bridgeNeeded = !nextMain;
+        const shift = validPlots.length + (bridgeNeeded ? 1 : 0);
+        const shifted = rm.nodes.map((n) => (n.order > current.order ? { ...n, order: n.order + shift } : n));
+        const stamp = Date.now().toString(36);
+        const baseOrder = current.order + 1;
+        const newNodes = validPlots.map((p, i) => ({
+            id: `lp_${stamp}_${i}`.slice(0, 16),
+            order: baseOrder + i,
+            title: p.title, spoiler: p.spoiler, status: 'forecast', lineIds: [p.lineId],
+            origin: 'local_plot', fromNodeIds: [current.id], locked: false, stale: false,
+            branchSeed: p.branchSeed, triggerHint: p.triggerHint, doneWhen: p.doneWhen,
+        }));
+        let bridgeId = null;
+        if (bridgeNeeded) {
+            bridgeId = `lm_${stamp}`.slice(0, 16);
+            const bridgeSpoiler = cleanString(this.cold.storyBible?.endgame || this.cold.storyBible?.summary || '把这次小剧情的结果带回主线，继续当前目标。', 80, '把这次小剧情的结果带回主线。');
+            newNodes.push({
+                id: bridgeId, order: baseOrder + validPlots.length,
+                title: cleanString(`${current.title}·主线推进`, 30, '主线推进'),
+                spoiler: bridgeSpoiler, status: 'forecast', lineIds: ['main'],
+                origin: 'local_plot', fromNodeIds: [current.id], locked: false, stale: false,
+                branchSeed: 'main_followup', triggerHint: '', doneWhen: '',
+            });
+        }
+        const targetId = nextMain?.id || bridgeId;
+        const links = targetId ? newNodes.filter((n) => n.id !== targetId).map((n, i) => ({
+            id: `lpl_${stamp}_${i}`.slice(0, 31), fromId: n.id, toId: targetId, kind: 'ripple', label: '回到主线',
+        })) : [];
+        const nextRm = normalizeRoadmap({
+            ...rm, lines, nodes: [...shifted, ...newNodes],
+            crossLinks: [...(rm.crossLinks || []), ...links],
+        });
+        const keptIds = new Set(nextRm.nodes.map((n) => n.id));
+        const kept = newNodes.filter((n) => keptIds.has(n.id));
+        this.hot = this.fitHot(this.syncRoadmapHot({
+            ...this.hot, cast, roadmap: nextRm,
+            castFocus: settings.castFocusMode === 'solo' ? 'solo' : 'ensemble',
+        }, { autoExtend: settings.autoExtendRoadmap }));
+        if (persist) {
+            const floor = this.stateFloor();
+            if (floor >= 0) adapter.writeSnapshotAt(floor, this.hot);
+            adapter.writeChatCold(this.cold);
+            void adapter.persistChat();
+        }
+        if (!quiet) this.setStatus(`已从世界书随机抽取 ${validPlots.length} 个角色，生成小剧情并接回主线`, 'ok');
+        this.emit();
+        return { ok: true, count: kept.length, names: validPlots.map((p) => p.name) };
+    }
+
+    async generateLocalSmallPlots({ count = 3 } = {}) {
+        if (!this.settings.enabled) {
+            this.setStatus('AutoDirector 已暂停', 'warn');
+            return false;
+        }
+        let entries = [];
+        try { entries = await adapter.readWorldEntries(); } catch { entries = []; }
+        this.lastWorldEntries = entries;
+        const res = this.applyLocalSmallPlots({ entries, count });
+        if (!res.ok) {
+            this.setStatus(res.reason === 'no-worldbook' ? '没有读到世界书，无法生成小剧情。' : '世界书里没有可用于小剧情的角色与线索。', 'warn');
+            return false;
+        }
+        return true;
     }
 
     rereadCardAndLore() {

@@ -730,6 +730,10 @@ test('UI regression: five-character card renders full titles/theme, one detail c
     assert.equal(ui.local.roadmapOpenId, 'f1', 'clicking selected node again keeps detail open');
     ui._renderDrawer = render;
     ui.local.roadmapLine = 'all';
+    ui.local.roadmapOpenId = 'f1';
+    const forecastHtml = ui._roadmapHtml();
+    assert.match(forecastHtml, /第一次违抗的试探：完整摘要内容/, 'clicking a forecast node must show its concrete spoiler');
+    assert.match(forecastHtml, /接下来预计会发生的内容/);
     ui.local.roadmapOpenId = null;
     assert.equal((html.match(/class="ad-rm-node /g) || []).length, 1, 'only one node detail card may be expanded');
     assert.match(html, /晚宴前的空白：完整摘要内容/, 'the default detail card is the current node with its full cold summary');
@@ -947,6 +951,9 @@ test('regenerate roadmap failure is visible: timeout error banner, clear status 
     assert.equal(app.apiError?.kind, 'timeout');
     assert.match(app.apiError?.message || '', /120 秒/);
     assert.match(app.status?.text || '', /生成路线图失败：请求超时/);
+    assert.ok(app.hot.roadmap.nodes.some((n) => n.origin === 'local_plot'), 'API failure must still yield local worldbook small plots');
+    assert.ok(app.hot.roadmap.nodes.length > 0);
+    assert.match(app.status?.text || '', /随机小剧情兜底/);
     const failed = [...(app.cold.runLog || [])].reverse().find((r) => r.kind === 'spine' && r.status === 'error');
     assert.ok(failed, 'failed spine request must be logged');
     assert.ok((app.cold.runLog || []).some((r) => /开始重新生成路线图/.test(r.note || '')), 'click start must be visible in run log');
@@ -965,4 +972,42 @@ test('run log retains failure rows when actor successes exceed the log cap', () 
     }
     assert.ok(app.cold.runLog.length <= LIMITS.runLog);
     assert.ok(app.cold.runLog.some((r) => r.kind === 'spine' && r.status === 'error' && r.errorKind === 'timeout'), 'failure must survive actor log flood');
+});
+
+test('local small plots attach random worldbook characters to current node and link back to mainline', () => {
+    __resetMock({ settings: fixtureSettings(), chat: baseChat() });
+    const app = new AutoDirectorApp();
+    app.settings.castFocusMode = 'auto';
+    app.cold.storyBible = { authorIntent: { premise: '主角与两位女孩的日常', tone: '温和' }, summary: '两人各自藏着小心事。', hooks: [] };
+    app.hot = normalizeHotState({
+        v: 8, castFocus: 'ensemble',
+        cast: { 桃桃: { rel: 'guarded' }, 林晚: { rel: 'guarded' } },
+        arc: { l0: '日常主线', authorIntent: { premise: '主角与两位女孩的日常', tone: '温和' } },
+        roadmap: {
+            lines: [{ id: 'main', type: 'main', label: '主线' }, { id: 'char:桃桃', type: 'char', label: '桃桃' }, { id: 'char:林晚', type: 'char', label: '林晚' }],
+            nodes: [
+                { id: 'cur', order: 1, title: '当前相处', spoiler: '正在一起度过周末。', status: 'current', lineIds: ['main', 'char:桃桃'], origin: 'extract', fromNodeIds: [] },
+                { id: 'next', order: 2, title: '主线继续', spoiler: '日常继续向前。', status: 'forecast', lineIds: ['main'], origin: 'extract', fromNodeIds: ['cur'] },
+            ],
+        },
+    });
+    app.hot = app.fitHot(app.hot);
+    const entries = [
+        { comment: '桃桃', content: '桃桃喜欢在午后吊椅上看书，最近偷偷学经济学。' },
+        { comment: '林晚', content: '林晚害怕被发现旧账，把账本藏在钟楼。' },
+    ];
+    const res = app.applyLocalSmallPlots({ entries, count: 2, rng: () => 0.3, persist: false });
+    assert.equal(res.ok, true);
+    assert.equal(res.count, 2);
+    const nodes = app.hot.roadmap.nodes;
+    const plots = nodes.filter((n) => n.origin === 'local_plot');
+    assert.equal(plots.length, 2);
+    for (const p of plots) {
+        assert.deepEqual(p.fromNodeIds, ['cur']);
+        const text = app.cold.roadmapTexts?.[p.id] || {};
+        assert.ok((p.spoiler || text.spoiler || '').length >= 12, 'small plot must contain a concrete prediction');
+        assert.ok((p.triggerHint || text.triggerHint || '').includes('世界书线索'));
+        assert.ok(app.hot.roadmap.crossLinks.some((l) => l.fromId === p.id && l.toId === 'next' && l.label === '回到主线'));
+    }
+    assert.ok(nodes.some((n) => n.id === 'next' && n.order > plots[0].order), 'mainline remains after the small plots');
 });

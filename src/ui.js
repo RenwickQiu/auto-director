@@ -615,6 +615,7 @@ class AutoDirectorUI {
                 n.origin === 'placeholder' ? '待展开' : '',
                 n.origin === 'random_event' ? '随机事件' : '',
                 n.origin === 'fate_dice' ? '命运骰' : '',
+                n.origin === 'local_plot' ? '随机小剧情' : '',
                 n.fateSuspended ? '待重绑' : '',
             ].filter(Boolean).join(' · ');
             return `<button type="button" class="ad-git-card ad-git-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''} ${dimMap.get(n.id) ? 'ad-git-dim' : ''}" style="top:${y + (rowH - cardH) / 2}px;left:${leftW}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${open ? 'true' : 'false'}">
@@ -734,7 +735,7 @@ class AutoDirectorUI {
                 <div class="ad-rm-body">
                     <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="true">
                         <span class="ad-rm-title">${esc(this._roadmapText(n, 'title') || n.title)}</span>
-                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${this._roadmapIsMerge(n, rm.crossLinks || []) ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.fateSuspended ? '<span class="ad-pill ad-is-warn">命运待重绑</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                        <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${this._roadmapIsMerge(n, rm.crossLinks || []) ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.origin === 'local_plot' ? '<span class="ad-pill ad-is-new">随机小剧情</span>' : ''}${n.fateSuspended ? '<span class="ad-pill ad-is-warn">命运待重绑</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                     </button>
                     ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
                     <div class="ad-rm-section-label">${statusExplain}的内容</div>
@@ -787,6 +788,7 @@ class AutoDirectorUI {
                 <label class="ad-check"><input type="checkbox" data-ad-toggle="spoilerBlur" ${settings.spoilerBlur ? 'checked' : ''}><span>隐藏未来剧透</span></label>
                 <span class="ad-inline-actions">
                     <button type="button" class="ad-btn ad-btn-small" data-ad-action="roll-random-event" ${this.view.busyKind || !settings.enabled ? 'disabled' : ''}>随机事件</button>
+                    <button type="button" class="ad-btn ad-btn-small" data-ad-action="local-small-plots" ${this.view.busyKind ? 'disabled' : ''}>随机小剧情</button>
                     <button type="button" class="ad-btn ad-btn-small" data-ad-action="regenerate-roadmap" ${this.view.busyKind ? 'disabled' : ''}>${this.view.busyKind === 'deep' ? '重新生成中…' : '重新生成路线图'}</button>
                     <button type="button" class="ad-btn ad-btn-small" data-ad-action="reroll-roadmap-future" ${this.view.busyKind ? 'disabled' : ''}>重骰后续</button>
                     ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
@@ -1135,6 +1137,7 @@ class AutoDirectorUI {
                 break;
             case 'reread-card': this._run(c.rereadCardAndLore()); break;
             case 'regenerate-roadmap': this._run(c.regenerateRoadmap()); break;
+            case 'local-small-plots': this._run(c.generateLocalSmallPlots()); break;
             case 'bootstrap-roadmap': this._run(c.startDeepRead()); break;
             case 'toggle-author-lock': c.toggleAuthorIntentLock(); break;
             case 'send-director': this._sendDirector(); break;

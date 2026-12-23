@@ -24,7 +24,7 @@ import {
     resolveCastFocus, shouldRunDirector, getEventCandidates, getEventDeficits, needsEventRefill, appendEventCards,
     getAutoTurnLimit, buildTemplateVars, makeFallbackCue, isShortInput, readMessageSnapshot, rollCharacterRandomEvent,
     arbitrateDramaticBudget, availableCastNames, isFocusSceneLocked, inferCoreCastCountFromWorld,
-    inferCoreCastSeedsFromWorld, mergeCastSeeds,
+    inferCoreCastSeedsFromWorld, mergeCastSeeds, buildLocalSmallPlotSeeds,
 } from '../src/engine.js';
 import { baiBaiCastSeeds } from '../src/baibai.js';
 import {
@@ -2681,4 +2681,22 @@ test('worldbook + BaiBaiBook npcs seed all named personal characters beyond the 
     for (const name of ['沈曼青', '顾婉婷', '顾雅琳', '顾诗涵', '顾语汐', '顾正雄', '林宇轩', '钱鸿飞', '赵立峰', '陈子昂', '顾思蕊']) {
         assert.ok(merged[name], `${name} must get a cast entry`);
     }
+});
+
+test('local small-plot seeds randomly pick worldbook characters and predict concrete likely events', () => {
+    const entries = [
+        { comment: '桃桃', content: '桃桃喜欢在周末午后坐在吊椅上看书。她最近偷偷学经济学，想做出一份能帮上顾宁的工作计划。' },
+        { comment: '顾宁', content: '顾宁是主角。' },
+        { comment: '林晚', content: '林晚害怕别人发现她欠下的人情，总是把账本藏在旧钟楼。' },
+    ];
+    const seeds = buildLocalSmallPlotSeeds({
+        entries, castNames: ['桃桃', '林晚'], storyBible: { hooks: [] }, count: 2,
+        rng: fixedRng(0.2, 0.1, 0.3, 0.7, 0.4, 0.6, 0.8, 0.9),
+    });
+    assert.equal(seeds.length, 2);
+    assert.ok(seeds.every((s) => ['桃桃', '林晚'].includes(s.name)), 'only worldbook-named cast are picked');
+    assert.ok(seeds.every((s) => s.title && s.spoiler.length >= 12 && s.lineId === `char:${s.name}`));
+    assert.ok(seeds.some((s) => /桃桃|林晚/.test(s.spoiler)));
+    assert.ok(seeds.every((s) => s.branchSeed && s.doneWhen));
+    assert.ok(seeds.some((s) => /吊椅|经济学|账本|人情/.test(s.triggerHint)), 'worldbook clue feeds the prediction');
 });

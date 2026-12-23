@@ -5342,7 +5342,7 @@ const __ad_modules = {
      * intimate anti-repeat, local d100 decisions, Galgame choices and the leak guard.
      */
     const { normalizeHotState, normalizeColdState, normalizeSettings, normalizeChoice, normalizeChoices, normalizeCheck, normalizeRoll, normalizeSceneTag, normalizeIntimateTag, normalizeCue, normalizeThread, normalizeEventCard, normalizeCastEntry, normalizeVoice, normalizeL1Node, normalizeL2Node, EVENT_TRAIT_AXES, REL_ROLES, STAGES, STAGE_INDEX, THREAD_STAGES, LIMITS, cleanString, cleanStringArray, clipText, deepClone, clampInt, clampNumber, fitSnapshot, isPlainObject } = __require("schema.js");
-    const { drawTemplate, drawFallbackChoices, templatesOf, BASE_WEIGHTS } = __require("templates.js");
+    const { drawTemplate, drawFallbackChoices, templatesOf, BASE_WEIGHTS, drawBranchSeed } = __require("templates.js");
     const { isPositiveStyleRule } = __require("taste.js");
     const { fateKindLabel, vibeLabel } = __require("fate.js");
     const { resolveCheck, detectRiskCheck, synthesizeAlwaysCheck, evaluateChance, isContinuationCommand, outcomeLabel, DICE_DOMAIN_LABEL, DICE_OUTCOME_DIRECTIVE } = __require("dice.js");
@@ -5449,6 +5449,65 @@ const __ad_modules = {
             cast[name] = normalizeCastEntry(name, item?.seed || {});
         }
         return cast;
+    }
+
+    /**
+     * Local small-plot seeds: read the worldbook, randomly pick a few named
+     * characters, turn one of their worldbook facts into a likely small event,
+     * and return branch nodes that can attach to the current mainline. No API call.
+     */
+    function buildLocalSmallPlotSeeds({
+        entries = [], castNames = [], storyBible = null, count = 3, rng = Math.random,
+    } = {}) {
+        const names = [...new Set((Array.isArray(castNames) ? castNames : []).map((n) => cleanString(n, 24, '')).filter(Boolean))];
+        if (!names.length) return [];
+        const labelOf = (e) => String(e?.comment || e?.title || e?.name || '');
+        const contentOf = (e) => String(e?.content || '');
+        const inWorldbook = names.filter((name) => entries.some((e) => labelOf(e).includes(name) || contentOf(e).includes(name)));
+        const pool = [...(inWorldbook.length ? inWorldbook : names)];
+        for (let i = pool.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.max(0, Math.min(0.999999, Number(rng()) || 0)) * (i + 1));
+            [pool[i], pool[j]] = [pool[j], pool[i]];
+        }
+        const limit = Math.max(1, Math.min(Number(count) || 3, pool.length));
+        const keywords = /喜欢|讨厌|害怕|担心|想要|秘密|隐瞒|习惯|最近|计划|工作|家人|朋友|关系|总是|从不|在意|后悔|承诺|约定/;
+        const usedKeys = [];
+        const out = [];
+        for (const name of pool) {
+            if (out.length >= limit) break;
+            const relatedEntries = entries.filter((e) => labelOf(e).includes(name) || contentOf(e).includes(name));
+            const sentences = relatedEntries
+                .flatMap((e) => contentOf(e).split(/[。！？!?；;\n]/))
+                .map((s) => s.replace(/\s+/g, ' ').trim())
+                .filter((s) => s.length >= 6 && s.length <= 90);
+            const preferred = sentences.filter((s) => keywords.test(s));
+            const hookText = (Array.isArray(storyBible?.hooks) ? storyBible.hooks : [])
+                .filter((h) => String(h).includes(name)).map((h) => String(h).replace(/\s+/g, ' ').trim());
+            const cluePool = [...preferred, ...sentences, ...hookText];
+            const clue = cleanString(cluePool.length ? cluePool[Math.floor(Math.max(0, Math.min(0.999999, Number(rng()) || 0)) * cluePool.length)] : (labelOf(relatedEntries[0]) || name), 26, name);
+            const seed = drawBranchSeed({ rng, avoidKeys: usedKeys });
+            usedKeys.push(seed.key);
+            const phrase = {
+                stance_flip: `${name}可能因“${clue}”临时改变立场，和主角短暂对立。`,
+                secret_alliance: `${name}可能借“${clue}”向主角提出一次秘密交换。`,
+                old_debt: `${name}的旧事可能被“${clue}”牵出，被迫向主角解释。`,
+                rival_arrives: `${name}可能因“${clue}”迎来外部访客，原本的安排被打断。`,
+                external_crisis: `“${clue}”可能把外部压力带给${name}，不得不找主角商量。`,
+                active_probe: `${name}可能用“${clue}”试探主角的真实态度。`,
+                price_bargain: `${name}可能为“${clue}”与主角谈条件，关系变成交换。`,
+                witness_hook: `${name}可能因“${clue}”被旁人看见，秘密多了一条泄漏路径。`,
+            }[seed.key] || `${name}可能因“${clue}”遇见一次意外，需要主角回应。`;
+            out.push({
+                name,
+                lineId: `char:${name}`,
+                title: cleanString(`${name}·${seed.title}`, 30, `${name}·${seed.title}`),
+                spoiler: cleanString(phrase, 80, phrase),
+                triggerHint: cleanString(`世界书线索：${clue}`, 80, ''),
+                doneWhen: cleanString(`主角回应${name}的这次小剧情，并回到主线`, 80, ''),
+                branchSeed: seed.key,
+            });
+        }
+        return out;
     }
 
     function castImportance(entry) {
@@ -6970,6 +7029,7 @@ const __ad_modules = {
     exports.inferCoreCastNamesFromWorld = inferCoreCastNamesFromWorld;
     exports.inferCoreCastCountFromWorld = inferCoreCastCountFromWorld;
     exports.mergeCastSeeds = mergeCastSeeds;
+    exports.buildLocalSmallPlotSeeds = buildLocalSmallPlotSeeds;
     exports.availableCastNames = availableCastNames;
     exports.isFocusSceneLocked = isFocusSceneLocked;
     exports.arbitrateDramaticBudget = arbitrateDramaticBudget;
@@ -11000,6 +11060,7 @@ const __ad_modules = {
                     n.origin === 'placeholder' ? '待展开' : '',
                     n.origin === 'random_event' ? '随机事件' : '',
                     n.origin === 'fate_dice' ? '命运骰' : '',
+                    n.origin === 'local_plot' ? '随机小剧情' : '',
                     n.fateSuspended ? '待重绑' : '',
                 ].filter(Boolean).join(' · ');
                 return `<button type="button" class="ad-git-card ad-git-${esc(n.status || 'forecast')} ${open ? 'ad-is-open' : ''} ${n.locked ? 'ad-is-locked' : ''} ${n.stale ? 'ad-is-stale' : ''} ${dimMap.get(n.id) ? 'ad-git-dim' : ''}" style="top:${y + (rowH - cardH) / 2}px;left:${leftW}px" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="${open ? 'true' : 'false'}">
@@ -11119,7 +11180,7 @@ const __ad_modules = {
                     <div class="ad-rm-body">
                         <button type="button" class="ad-rm-summary" data-ad-action="roadmap-toggle" data-id="${esc(n.id)}" aria-expanded="true">
                             <span class="ad-rm-title">${esc(this._roadmapText(n, 'title') || n.title)}</span>
-                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${this._roadmapIsMerge(n, rm.crossLinks || []) ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.fateSuspended ? '<span class="ad-pill ad-is-warn">命运待重绑</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
+                            <span class="ad-rm-badges"><span class="ad-pill">${esc(statusLabel[n.status] || n.status)}</span>${this._roadmapIsMerge(n, rm.crossLinks || []) ? '<span class="ad-pill ad-is-merge">交汇</span>' : ''}${n.isPivot ? '<span class="ad-pill ad-is-fate">关键节点</span>' : ''}${n.fateRoll ? '<span class="ad-pill ad-is-fate">命运骰</span>' : ''}${n.origin === 'placeholder' ? '<span class="ad-pill ad-is-placeholder">待展开</span>' : ''}${n.origin === 'reroll' ? '<span class="ad-pill ad-is-new">已重骰</span>' : ''}${n.origin === 'random_event' ? '<span class="ad-pill ad-is-new">随机事件</span>' : ''}${n.origin === 'fate_dice' ? '<span class="ad-pill ad-is-new">命运骰</span>' : ''}${n.origin === 'local_plot' ? '<span class="ad-pill ad-is-new">随机小剧情</span>' : ''}${n.fateSuspended ? '<span class="ad-pill ad-is-warn">命运待重绑</span>' : ''}${n.stale ? '<span class="ad-pill ad-is-warn">待重推</span>' : ''}${n.locked ? '<span class="ad-pill ad-is-lock">锁定</span>' : ''}</span>
                         </button>
                         ${linkPills ? `<div class="ad-rm-links">${linkPills}</div>` : ''}
                         <div class="ad-rm-section-label">${statusExplain}的内容</div>
@@ -11172,6 +11233,7 @@ const __ad_modules = {
                     <label class="ad-check"><input type="checkbox" data-ad-toggle="spoilerBlur" ${settings.spoilerBlur ? 'checked' : ''}><span>隐藏未来剧透</span></label>
                     <span class="ad-inline-actions">
                         <button type="button" class="ad-btn ad-btn-small" data-ad-action="roll-random-event" ${this.view.busyKind || !settings.enabled ? 'disabled' : ''}>随机事件</button>
+                        <button type="button" class="ad-btn ad-btn-small" data-ad-action="local-small-plots" ${this.view.busyKind ? 'disabled' : ''}>随机小剧情</button>
                         <button type="button" class="ad-btn ad-btn-small" data-ad-action="regenerate-roadmap" ${this.view.busyKind ? 'disabled' : ''}>${this.view.busyKind === 'deep' ? '重新生成中…' : '重新生成路线图'}</button>
                         <button type="button" class="ad-btn ad-btn-small" data-ad-action="reroll-roadmap-future" ${this.view.busyKind ? 'disabled' : ''}>重骰后续</button>
                         ${cold.lastRoadmapUndo ? '<button type="button" class="ad-btn ad-btn-small ad-btn-quiet" data-ad-action="undo-roadmap">回滚</button>' : ''}
@@ -11520,6 +11582,7 @@ const __ad_modules = {
                     break;
                 case 'reread-card': this._run(c.rereadCardAndLore()); break;
                 case 'regenerate-roadmap': this._run(c.regenerateRoadmap()); break;
+                case 'local-small-plots': this._run(c.generateLocalSmallPlots()); break;
                 case 'bootstrap-roadmap': this._run(c.startDeepRead()); break;
                 case 'toggle-author-lock': c.toggleAuthorIntentLock(); break;
                 case 'send-director': this._sendDirector(); break;
@@ -11877,8 +11940,8 @@ const __ad_modules = {
      */
     const adapter = __require("adapter.js");
     const { createUI } = __require("ui.js");
-    const { normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, isPlainObject, LIMITS, ROADMAP_LIMITS, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node, normalizeRoadmap, rerollRoadmapNode: rerollRoadmapNodePure, rerollRoadmapFuture: rerollRoadmapFuturePure, makeRoadmapUndo, undoRoadmap: undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes, applyRoadmapForecastPlan } = __require("schema.js");
-    const { findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision, shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue, canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices, makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent, availableCastNames, isFocusSceneLocked, arbitrateDramaticBudget, inferCoreCastSeedsFromWorld, mergeCastSeeds } = __require("engine.js");
+    const { normalizeHotState, normalizeColdState, normalizeSettings, fitSnapshot, deepClone, defaultHotState, normalizeRoll, isPlainObject, LIMITS, ROADMAP_LIMITS, ROADMAP_PALETTE, cleanString, normalizeVoice, repairJson, applyDirectorPatches, undoDirectorPatches, normalizeL2Node, normalizeRoadmap, rerollRoadmapNode: rerollRoadmapNodePure, rerollRoadmapFuture: rerollRoadmapFuturePure, makeRoadmapUndo, undoRoadmap: undoRoadmapPure, roadmapForecastCount, archiveRoadmapPast, ensureCharacterRoutes, applyRoadmapForecastPlan } = __require("schema.js");
+    const { findLatestSnapshot, buildActorPrompt, postGenerationUpdate, decideTurnRoll, applyTurnDecision, shouldRunDirector, needsBootstrap, resolveCastFocus, getRecentAssistantTexts, buildRecentDialogue, canAutoContinue, getAutoTurnLimit, applyL1Reroll, applyDirectorResponse, sanitizeChoices, makeFallbackCue, pickActor, evaluateIntimateRest, rollCharacterRandomEvent, availableCastNames, isFocusSceneLocked, arbitrateDramaticBudget, inferCoreCastSeedsFromWorld, mergeCastSeeds, buildLocalSmallPlotSeeds } = __require("engine.js");
     const { buildDeepRead, buildWorldSkeleton, selectSummaryEntries, summarizeExternalMemory } = __require("lore.js");
     const { advanceFateDice, rerollFateForNode, rerollVibeForNode, findFateTargetNode } = __require("fate.js");
     const { diagnoseBagu } = __require("bagu.js");
@@ -14020,11 +14083,11 @@ const __ad_modules = {
             return true;
         }
     
-        reportDeepReadFailure(errorOrState, { fallbackApplied = false } = {}) {
+        reportDeepReadFailure(errorOrState, { fallbackApplied = false, localPlots = false } = {}) {
             const state = errorOrState?.label ? errorOrState : this.classifyApiFailure(errorOrState);
             this.apiError = { ...state, source: '生成路线图', at: Date.now() };
             this.status = {
-                text: `生成路线图失败：${state.label}${fallbackApplied ? '（已用本地兜底，但路线图未生成）' : ''}`,
+                text: `生成路线图失败：${state.label}${localPlots ? '；已用世界书随机小剧情兜底' : (fallbackApplied ? '（已用本地兜底，但路线图未生成）' : '')}`,
                 kind: 'warn', at: Date.now(),
             };
             this.emit();
@@ -14251,7 +14314,12 @@ const __ad_modules = {
                     const fallbackApplied = initial && this.isContext(ctx.chatId, ctx.floorId)
                         ? this.applyBootstrapFallback({ info, deep, focus: effectiveFocus, skeleton, targetFloor: ctx.floorId, settings, schedule: false })
                         : false;
-                    this.reportDeepReadFailure(finalOut.error, { fallbackApplied });
+                    let localPlots = false;
+                    try {
+                        const localResult = this.applyLocalSmallPlots({ entries, count: 3, quiet: true, persist: true });
+                        localPlots = !!(localResult.ok && localResult.count > 0);
+                    } catch { localPlots = false; }
+                    this.reportDeepReadFailure(finalOut.error, { fallbackApplied, localPlots });
                     return false;
                 }
                 const parsed = parseSpineResponse(finalOut.result, {
@@ -15344,6 +15412,119 @@ const __ad_modules = {
     
         replanOutline() {
             return this.runReplan({ changeDirection: false, reason: '重算大纲' });
+        }
+    
+        /**
+         * Local small-plot generator (no API): worldbook -> random named characters
+         * -> likely small event -> attach under current node + link back to mainline.
+         */
+        applyLocalSmallPlots({ entries = [], count = 3, rng = Math.random, quiet = false, persist = true } = {}) {
+            if (!Array.isArray(entries) || !entries.length) return { ok: false, reason: 'no-worldbook' };
+            const settings = this.settings;
+            let cast = isPlainObject(this.hot.cast) ? this.hot.cast : {};
+            if (settings.castFocusMode !== 'solo') cast = mergeCastSeeds(cast, inferCoreCastSeedsFromWorld(entries));
+            const names = Object.keys(cast);
+            if (!names.length) return { ok: false, reason: 'no-cast' };
+            let rm = normalizeRoadmap(this.hot.roadmap || {});
+            if (!rm.nodes.length) {
+                const lines = [{ id: 'main', type: 'main', label: '主线', color: '#e2a856' }];
+                for (const name of names) {
+                    if (lines.length >= ROADMAP_LIMITS.lines) break;
+                    lines.push({ id: `char:${name}`, type: 'char', label: name, color: ROADMAP_PALETTE[lines.length % ROADMAP_PALETTE.length] });
+                }
+                const title = cleanString(this.cold.storyBible?.authorIntent?.premise || this.cold.storyBible?.summary || '当前剧情', 30, '当前剧情');
+                const spoiler = cleanString(this.cold.storyBible?.summary || this.cold.storyBible?.authorIntent?.premise || '从当前聊天记录继续。', 80, '从当前聊天记录继续。');
+                rm = normalizeRoadmap({
+                    ...rm, lines,
+                    nodes: [{
+                        id: 'root_local', order: 1, title, spoiler, status: 'current', lineIds: ['main'],
+                        origin: 'local_plot', fromNodeIds: [], locked: false, stale: false, branchSeed: '', triggerHint: '', doneWhen: '',
+                    }],
+                    crossLinks: rm.crossLinks || [],
+                });
+            } else {
+                rm = ensureCharacterRoutes(rm, names);
+            }
+            const current = rm.nodes.find((n) => n.status === 'current')
+                || rm.nodes.filter((n) => n.status === 'past').sort((a, b) => b.order - a.order)[0]
+                || rm.nodes[0];
+            if (!current) return { ok: false, reason: 'no-current' };
+            const plots = buildLocalSmallPlotSeeds({
+                entries, castNames: names, storyBible: this.cold.storyBible, count, rng,
+            });
+            if (!plots.length) return { ok: false, reason: 'no-plot' };
+            const lines = [...rm.lines];
+            for (const p of plots) {
+                if (lines.some((l) => l.id === p.lineId)) continue;
+                if (lines.length >= ROADMAP_LIMITS.lines) continue;
+                lines.push({ id: p.lineId, type: 'char', label: p.name, color: ROADMAP_PALETTE[lines.length % ROADMAP_PALETTE.length] });
+            }
+            const validPlots = plots.filter((p) => lines.some((l) => l.id === p.lineId));
+            if (!validPlots.length) return { ok: false, reason: 'no-line' };
+            const nextMain = rm.nodes.find((n) => n.order > current.order && (n.lineIds || []).includes('main') && n.status !== 'past') || null;
+            const bridgeNeeded = !nextMain;
+            const shift = validPlots.length + (bridgeNeeded ? 1 : 0);
+            const shifted = rm.nodes.map((n) => (n.order > current.order ? { ...n, order: n.order + shift } : n));
+            const stamp = Date.now().toString(36);
+            const baseOrder = current.order + 1;
+            const newNodes = validPlots.map((p, i) => ({
+                id: `lp_${stamp}_${i}`.slice(0, 16),
+                order: baseOrder + i,
+                title: p.title, spoiler: p.spoiler, status: 'forecast', lineIds: [p.lineId],
+                origin: 'local_plot', fromNodeIds: [current.id], locked: false, stale: false,
+                branchSeed: p.branchSeed, triggerHint: p.triggerHint, doneWhen: p.doneWhen,
+            }));
+            let bridgeId = null;
+            if (bridgeNeeded) {
+                bridgeId = `lm_${stamp}`.slice(0, 16);
+                const bridgeSpoiler = cleanString(this.cold.storyBible?.endgame || this.cold.storyBible?.summary || '把这次小剧情的结果带回主线，继续当前目标。', 80, '把这次小剧情的结果带回主线。');
+                newNodes.push({
+                    id: bridgeId, order: baseOrder + validPlots.length,
+                    title: cleanString(`${current.title}·主线推进`, 30, '主线推进'),
+                    spoiler: bridgeSpoiler, status: 'forecast', lineIds: ['main'],
+                    origin: 'local_plot', fromNodeIds: [current.id], locked: false, stale: false,
+                    branchSeed: 'main_followup', triggerHint: '', doneWhen: '',
+                });
+            }
+            const targetId = nextMain?.id || bridgeId;
+            const links = targetId ? newNodes.filter((n) => n.id !== targetId).map((n, i) => ({
+                id: `lpl_${stamp}_${i}`.slice(0, 31), fromId: n.id, toId: targetId, kind: 'ripple', label: '回到主线',
+            })) : [];
+            const nextRm = normalizeRoadmap({
+                ...rm, lines, nodes: [...shifted, ...newNodes],
+                crossLinks: [...(rm.crossLinks || []), ...links],
+            });
+            const keptIds = new Set(nextRm.nodes.map((n) => n.id));
+            const kept = newNodes.filter((n) => keptIds.has(n.id));
+            this.hot = this.fitHot(this.syncRoadmapHot({
+                ...this.hot, cast, roadmap: nextRm,
+                castFocus: settings.castFocusMode === 'solo' ? 'solo' : 'ensemble',
+            }, { autoExtend: settings.autoExtendRoadmap }));
+            if (persist) {
+                const floor = this.stateFloor();
+                if (floor >= 0) adapter.writeSnapshotAt(floor, this.hot);
+                adapter.writeChatCold(this.cold);
+                void adapter.persistChat();
+            }
+            if (!quiet) this.setStatus(`已从世界书随机抽取 ${validPlots.length} 个角色，生成小剧情并接回主线`, 'ok');
+            this.emit();
+            return { ok: true, count: kept.length, names: validPlots.map((p) => p.name) };
+        }
+    
+        async generateLocalSmallPlots({ count = 3 } = {}) {
+            if (!this.settings.enabled) {
+                this.setStatus('AutoDirector 已暂停', 'warn');
+                return false;
+            }
+            let entries = [];
+            try { entries = await adapter.readWorldEntries(); } catch { entries = []; }
+            this.lastWorldEntries = entries;
+            const res = this.applyLocalSmallPlots({ entries, count });
+            if (!res.ok) {
+                this.setStatus(res.reason === 'no-worldbook' ? '没有读到世界书，无法生成小剧情。' : '世界书里没有可用于小剧情的角色与线索。', 'warn');
+                return false;
+            }
+            return true;
         }
     
         rereadCardAndLore() {

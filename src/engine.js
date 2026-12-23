@@ -11,7 +11,7 @@ import {
     STAGES, STAGE_INDEX, THREAD_STAGES, LIMITS, cleanString, cleanStringArray, clipText, deepClone,
     clampInt, clampNumber, fitSnapshot, isPlainObject,
 } from './schema.js';
-import { drawTemplate, drawFallbackChoices, templatesOf, BASE_WEIGHTS } from './templates.js';
+import { drawTemplate, drawFallbackChoices, templatesOf, BASE_WEIGHTS, drawBranchSeed } from './templates.js';
 import { isPositiveStyleRule } from './taste.js';
 import { fateKindLabel, vibeLabel } from './fate.js';
 import {
@@ -121,6 +121,65 @@ export function mergeCastSeeds(castRaw, seeds = [], { limit = LIMITS.cast } = {}
         cast[name] = normalizeCastEntry(name, item?.seed || {});
     }
     return cast;
+}
+
+/**
+ * Local small-plot seeds: read the worldbook, randomly pick a few named
+ * characters, turn one of their worldbook facts into a likely small event,
+ * and return branch nodes that can attach to the current mainline. No API call.
+ */
+export function buildLocalSmallPlotSeeds({
+    entries = [], castNames = [], storyBible = null, count = 3, rng = Math.random,
+} = {}) {
+    const names = [...new Set((Array.isArray(castNames) ? castNames : []).map((n) => cleanString(n, 24, '')).filter(Boolean))];
+    if (!names.length) return [];
+    const labelOf = (e) => String(e?.comment || e?.title || e?.name || '');
+    const contentOf = (e) => String(e?.content || '');
+    const inWorldbook = names.filter((name) => entries.some((e) => labelOf(e).includes(name) || contentOf(e).includes(name)));
+    const pool = [...(inWorldbook.length ? inWorldbook : names)];
+    for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.max(0, Math.min(0.999999, Number(rng()) || 0)) * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    const limit = Math.max(1, Math.min(Number(count) || 3, pool.length));
+    const keywords = /喜欢|讨厌|害怕|担心|想要|秘密|隐瞒|习惯|最近|计划|工作|家人|朋友|关系|总是|从不|在意|后悔|承诺|约定/;
+    const usedKeys = [];
+    const out = [];
+    for (const name of pool) {
+        if (out.length >= limit) break;
+        const relatedEntries = entries.filter((e) => labelOf(e).includes(name) || contentOf(e).includes(name));
+        const sentences = relatedEntries
+            .flatMap((e) => contentOf(e).split(/[。！？!?；;\n]/))
+            .map((s) => s.replace(/\s+/g, ' ').trim())
+            .filter((s) => s.length >= 6 && s.length <= 90);
+        const preferred = sentences.filter((s) => keywords.test(s));
+        const hookText = (Array.isArray(storyBible?.hooks) ? storyBible.hooks : [])
+            .filter((h) => String(h).includes(name)).map((h) => String(h).replace(/\s+/g, ' ').trim());
+        const cluePool = [...preferred, ...sentences, ...hookText];
+        const clue = cleanString(cluePool.length ? cluePool[Math.floor(Math.max(0, Math.min(0.999999, Number(rng()) || 0)) * cluePool.length)] : (labelOf(relatedEntries[0]) || name), 26, name);
+        const seed = drawBranchSeed({ rng, avoidKeys: usedKeys });
+        usedKeys.push(seed.key);
+        const phrase = {
+            stance_flip: `${name}可能因“${clue}”临时改变立场，和主角短暂对立。`,
+            secret_alliance: `${name}可能借“${clue}”向主角提出一次秘密交换。`,
+            old_debt: `${name}的旧事可能被“${clue}”牵出，被迫向主角解释。`,
+            rival_arrives: `${name}可能因“${clue}”迎来外部访客，原本的安排被打断。`,
+            external_crisis: `“${clue}”可能把外部压力带给${name}，不得不找主角商量。`,
+            active_probe: `${name}可能用“${clue}”试探主角的真实态度。`,
+            price_bargain: `${name}可能为“${clue}”与主角谈条件，关系变成交换。`,
+            witness_hook: `${name}可能因“${clue}”被旁人看见，秘密多了一条泄漏路径。`,
+        }[seed.key] || `${name}可能因“${clue}”遇见一次意外，需要主角回应。`;
+        out.push({
+            name,
+            lineId: `char:${name}`,
+            title: cleanString(`${name}·${seed.title}`, 30, `${name}·${seed.title}`),
+            spoiler: cleanString(phrase, 80, phrase),
+            triggerHint: cleanString(`世界书线索：${clue}`, 80, ''),
+            doneWhen: cleanString(`主角回应${name}的这次小剧情，并回到主线`, 80, ''),
+            branchSeed: seed.key,
+        });
+    }
+    return out;
 }
 
 function castImportance(entry) {
